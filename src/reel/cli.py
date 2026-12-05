@@ -6,6 +6,7 @@ from click.core import Context
 from reel import __version__
 from reel.channel import ReelError, find_channel, init_channel
 from reel.pipeline import check_channel
+from reel.positioning import approve_g1, read_active_g1_revision, read_g1_draft
 from reel.video import new_video, tick_video, video_status
 
 
@@ -25,11 +26,37 @@ def main() -> None:
 
 @main.command("init")
 @click.argument("directory", type=click.Path(path_type=Path, file_okay=False), default=".")
-@click.option("--pack", required=True, help="Copy this pack from the kit.")
-def init(directory: Path, pack: str) -> None:
+@click.option("--pack", help="Copy this pack from the kit.")
+def init(directory: Path, pack: str | None) -> None:
     """Initialize a channel in an empty directory."""
     init_channel(directory, pack)
     click.echo(f"Initialized channel in {directory.resolve()}")
+
+
+@main.group()
+def g1() -> None:
+    """Review and approve channel positioning."""
+
+
+@g1.command("show")
+def show_g1() -> None:
+    """Show the draft and the exact revision to submit for approval."""
+    root = find_channel()
+    draft = read_g1_draft(root)
+    active = read_active_g1_revision(root)
+    contents = draft.contents.decode("utf-8")
+    click.echo(contents, nl=not contents.endswith("\n"))
+    click.echo(f"G1 revision: {draft.revision}")
+    click.echo(f"Active revision: {active or 'none'}")
+
+
+@g1.command("approve")
+@click.argument("revision")
+@click.option("--by", "owner", required=True, help="Name of the channel owner approving this revision.")
+def approve_positioning(revision: str, owner: str) -> None:
+    """Approve the reviewed revision and apply it to new videos."""
+    approve_g1(find_channel(), revision, owner)
+    click.echo(f"Approved and applied G1 revision {revision}.")
 
 
 @main.command()

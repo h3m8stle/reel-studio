@@ -14,11 +14,15 @@ stops at human gates. The core never knows what a video is about.
 
 ## Run the demo pipeline
 
-Run these commands from a directory where `demo-channel` can be created.
+Run these commands from this repository, where `demo-channel` can be created.
 
 ```bash
 reel init --pack demo demo-channel
+cp examples/demo-positioning.yaml demo-channel/g1/positioning.yaml
 cd demo-channel
+reel g1 show
+# Paste the revision printed by g1 show in place of REVISION_FROM_SHOW.
+reel g1 approve REVISION_FROM_SHOW --by "Demo Owner"
 printf 'Make a scene about rain.\n' > idea.md
 reel check
 reel new rain --pipeline demo.text --brief idea.md
@@ -27,8 +31,19 @@ reel status rain
 ```
 
 The `write` stage copies the brief to `videos/rain/artifacts/write/script.md`.
-The channel keeps its identity in `channel.md`, its harness settings in
-`channel.yaml` and its editable copy of the demo pack in `packs/demo/`.
+The channel keeps its harness settings in `channel.yaml`, its active G1 revision
+in `g1/active`, and its editable copy of the demo pack in `packs/demo/`.
+
+For a real channel, `reel init <directory>` creates a channel and a blank
+`g1/positioning.yaml` draft before any packs are installed. Fill in the draft,
+review it with `reel g1 show`, and approve its revision as in the demo. An
+existing channel can start by creating the `g1/` directory and copying the
+[blank draft](src/reel/templates/positioning.yaml) to `g1/positioning.yaml`.
+Keep detailed research notes in `g1/research.md`. Editing the draft leaves the
+current approval active. `reel g1 show` reports both revisions. `reel new` records
+the active approved revision in the new video's `state.json`. For v1, the approved
+positioning revision is the source of channel identity. `channel.md` remains an
+optional notes file and Reel does not read it for production.
 
 Each pack declares named pipelines in `pack.yaml`. The CLI qualifies a pipeline
 name with its pack, as in `demo.text`. A `command` stage declares its argument list,

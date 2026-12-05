@@ -3,10 +3,12 @@ import os
 import signal
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from reel.cli import main
@@ -29,10 +31,22 @@ def test_init_creates_a_channel_with_its_own_pack_copy(tmp_path):
 @pytest.fixture
 def channel(tmp_path, monkeypatch):
     root = tmp_path / "channel"
-    result = CliRunner().invoke(main, ["init", "--pack", "demo", str(root)])
+    runner = CliRunner()
+    result = runner.invoke(main, ["init", "--pack", "demo", str(root)])
     assert result.exit_code == 0, result.output
     monkeypatch.chdir(root)
+    contents = (Path(__file__).resolve().parents[1] / "examples/demo-positioning.yaml").read_bytes()
+    (root / "g1/positioning.yaml").write_bytes(contents)
+    result = runner.invoke(main, ["g1", "approve", sha256(contents).hexdigest(), "--by", "Demo Owner"])
+    assert result.exit_code == 0, result.output
     return root
+
+
+def set_max_retries(channel, max_retries):
+    path = channel / "channel.yaml"
+    settings = yaml.safe_load(path.read_text())
+    settings["max_retries"] = max_retries
+    path.write_text(yaml.safe_dump(settings))
 
 
 @pytest.mark.parametrize(
@@ -148,6 +162,91 @@ def test_tick_promotes_the_demo_artifact_and_status_marks_the_stage_complete(cha
     assert "write: complete" in status.output
 
 
+@pytest.mark.parametrize(
+    ("damaged", "message"),
+    [
+        ("approval", "Missing or invalid G1 approval"),
+        ("active revision", "Invalid active G1 revision"),
+        ("snapshot", "G1 snapshot does not match"),
+        ("duplicate approval key", "Duplicate key 'revision'"),
+        ("snapshot link", "independent file"),
+        ("deep approval", "Missing or invalid G1 approval"),
+        ("approval timezone", "approved_at must use UTC"),
+        ("approval revision", "G1 approval revision does not match"),
+    ],
+)
+def test_new_rejects_damaged_g1_before_creating_a_video(channel, tmp_path, damaged, message):
+    active = channel / "g1/active"
+    revision = active.read_text().strip()
+    approval = channel / f"g1/approvals/{revision}.json"
+    snapshot = channel / f"g1/revisions/{revision}.yaml"
+    if damaged == "approval":
+        approval.unlink()
+    elif damaged == "active revision":
+        active.write_text("invalid\n")
+    elif damaged == "duplicate approval key":
+        approval.write_text(approval.read_text().replace("{", f'{{"revision": "{"0" * 64}",', 1))
+    elif damaged == "snapshot":
+        snapshot.write_text("modified\n")
+    elif damaged == "snapshot link":
+        snapshot.unlink()
+        snapshot.symlink_to(channel / "g1/positioning.yaml")
+    elif damaged == "deep approval":
+        approval.write_text("[" * 10_000 + "0" + "]" * 10_000)
+    else:
+        record = json.loads(approval.read_bytes())
+        if damaged == "approval timezone":
+            record["approved_at"] = "2026-12-05T15:00:00+07:00"
+        else:
+            record["revision"] = "0" * 64
+        approval.write_text(json.dumps(record))
+    brief = tmp_path / "brief.md"
+    brief.write_text("How rain forms.\n")
+
+    result = CliRunner().invoke(main, ["new", "rain", "--pipeline", "demo.text", "--brief", str(brief)])
+
+    assert result.exit_code == 1
+    assert message in result.output
+    assert not (channel / "videos").exists()
+
+
+def test_tick_can_resume_a_video_created_before_g1(channel, tmp_path):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    state_path = channel / "videos/rain/state.json"
+    state = json.loads(state_path.read_bytes())
+    del state["g1_revision"]
+    state_path.write_text(json.dumps(state))
+    (channel / "channel.yaml").write_text("max_retries: 2\n")
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 0, result.output
+    assert "g1_revision" not in json.loads(state_path.read_bytes())
+
+
+def test_stage_cannot_approve_a_replacement_g1(channel, tmp_path):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    original_settings = (channel / "channel.yaml").read_bytes()
+    active = channel / "g1/active"
+    original_revision = active.read_bytes()
+    draft = channel / "g1/positioning.yaml"
+    replacement = draft.read_bytes().replace(b"Clear and curious", b"Calm and curious")
+    draft.write_bytes(replacement)
+    revision = sha256(replacement).hexdigest()
+    (channel / "packs/demo/write.sh").write_text(
+        f'"{sys.executable}" -c "from reel.cli import main; main()" g1 approve {revision} --by Stage\n'
+    )
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "G1 cannot be approved from inside a Reel stage" in result.output
+    assert (channel / "channel.yaml").read_bytes() == original_settings
+    assert active.read_bytes() == original_revision
+
+
 def start_video(tmp_path, runner):
     brief = tmp_path / "idea.md"
     brief.write_text("Make a scene about rain.\n")
@@ -198,7 +297,7 @@ def test_tick_does_not_promote_a_partial_set_of_artifacts(channel, tmp_path):
 
 
 def test_tick_stops_after_the_configured_retry_limit(channel, tmp_path):
-    (channel / "channel.yaml").write_text("max_retries: 1\n")
+    set_max_retries(channel, 1)
     (channel / "packs/demo/write.sh").write_text(
         """\
 printf '.' >> "$REEL_BRIEF.runs"
@@ -252,8 +351,7 @@ def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, mo
 
     script.write_text('echo "replacement output" > "$REEL_STAGING/script.md"\n')
     if lower_retry_limit:
-        settings = channel / "channel.yaml"
-        settings.write_text("max_retries: 0\n")
+        set_max_retries(channel, 0)
 
         exhausted = runner.invoke(main, ["tick", "rain"])
 
@@ -261,7 +359,7 @@ def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, mo
         assert "retries exhausted: The previous attempt was interrupted." in exhausted.output
         assert "write: failed" in runner.invoke(main, ["status", "rain"]).output
         assert not artifact.parent.exists()
-        settings.write_text("max_retries: 1\n")
+        set_max_retries(channel, 1)
 
     resumed = runner.invoke(main, ["tick", "rain"])
 
@@ -351,7 +449,7 @@ def test_init_creates_a_git_repo_in_a_dash_prefixed_directory(tmp_path, monkeypa
 
 
 def test_tick_waits_for_a_stage_command_to_exit_after_the_cli_is_terminated(channel, tmp_path):
-    (channel / "channel.yaml").write_text("max_retries: 0\n")
+    set_max_retries(channel, 0)
     pack = channel / "packs/demo"
     (pack / "write.sh").write_text(
         """\

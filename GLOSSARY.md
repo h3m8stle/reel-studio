@@ -37,6 +37,10 @@ language, tone, formats, priority platform, editorial boundaries, and operationa
 limits—used to select a pack and supply each video's channel identity.
 _Avoid_: strategy, channel brief, brand guide
 
+**Positioning revision**:
+A specific version of the channel's **Positioning**. An approved revision supplies
+the **Channel identity** for videos that start under it.
+
 ## Making a video
 
 **Video**:

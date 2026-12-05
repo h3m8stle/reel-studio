@@ -7,6 +7,7 @@ from typing import Annotated
 from pydantic import StringConstraints, TypeAdapter, ValidationError
 
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
+G1Revision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 NAME_ADAPTER = TypeAdapter(Name)
 
 
@@ -24,12 +25,15 @@ def validate_name(name: str, kind: str) -> None:
         ) from error
 
 
-def init_channel(root: Path, pack: str) -> None:
-    validate_name(pack, "pack")
+def init_channel(root: Path, pack: str | None = None) -> None:
     root = root.resolve()
-    resource = files("reel").joinpath("packs", pack)
-    if not resource.is_dir():
-        raise ReelError(f"Pack {pack!r} does not ship with the kit.")
+    resources = files("reel")
+    resource = None
+    if pack is not None:
+        validate_name(pack, "pack")
+        resource = resources.joinpath("packs", pack)
+        if not resource.is_dir():
+            raise ReelError(f"Pack {pack!r} does not ship with the kit.")
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise ReelError(f"Channel directory is not empty: {root}")
@@ -42,8 +46,13 @@ def init_channel(root: Path, pack: str) -> None:
     identity = f"# {root.name}\n\nDescribe your channel here.\n"
     (root / "channel.md").write_text(identity, encoding="utf-8")
     (root / "channel.yaml").write_text("max_retries: 2\n", encoding="utf-8")
-    with as_file(resource) as source:
-        copytree(source, root / "packs" / pack)
+    positioning = root / "g1"
+    positioning.mkdir()
+    template = resources.joinpath("templates", "positioning.yaml")
+    (positioning / "positioning.yaml").write_bytes(template.read_bytes())
+    if resource is not None:
+        with as_file(resource) as source:
+            copytree(source, root / "packs" / resource.name)
 
 
 def find_channel() -> Path:

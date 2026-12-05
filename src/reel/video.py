@@ -1,17 +1,19 @@
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from hashlib import file_digest, sha256
 from json import dumps
-from os import environ, fsync
+from os import environ
 from pathlib import Path
 from shutil import copyfile, rmtree
 from subprocess import DEVNULL, STDOUT, run
-from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Literal, Self
 
 from pydantic import Field, ValidationError
 
-from reel.channel import Name, ReelError, validate_name
+from reel.channel import G1Revision, Name, ReelError, validate_name
 from reel.pipeline import ChannelSettings, Config, ResolvedPipeline, Stage, StrictModel, load_pipeline
+from reel.positioning import IN_STAGE_ENV, active_g1_revision
+from reel.storage import write_atomically
 
 
 class VideoSettings(Config):
@@ -27,6 +29,7 @@ class StageState(StrictModel):
 
 class VideoState(StrictModel):
     schema_version: Literal[1]
+    g1_revision: G1Revision | None = None
     stages: dict[Name, StageState]
 
     @classmethod
@@ -40,16 +43,9 @@ class VideoState(StrictModel):
     def save(self, video: Path) -> None:
         staging = video / ".staging"
         staging.mkdir(exist_ok=True)
-        with NamedTemporaryFile(dir=staging, mode="w", encoding="utf-8", delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
-                stream.write(self.model_dump_json(indent=2) + "\n")
-                stream.flush()
-                fsync(stream.fileno())
-                stream.close()
-                temporary.replace(video / "state.json")
-            finally:
-                temporary.unlink(missing_ok=True)
+        exclude = {"g1_revision"} if self.g1_revision is None else None
+        contents = self.model_dump_json(indent=2, exclude=exclude) + "\n"
+        write_atomically(video / "state.json", contents.encode("utf-8"), staging=staging)
 
 
 def stage_action(progress: StageState, max_retries: int) -> Literal["skip", "run", "exhausted"]:
@@ -67,6 +63,7 @@ def video_path(root: Path, name: str) -> Path:
 
 def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
     ChannelSettings.read(root / "channel.yaml")
+    revision = active_g1_revision(root)
     resolved = load_pipeline(root, pipeline)
     video = video_path(root, name)
     if video.exists() or video.is_symlink():
@@ -78,7 +75,11 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
         copyfile(brief, draft / "brief.md")
         (draft / "video.yaml").write_text(f"pipeline: {dumps(pipeline)}\n", encoding="utf-8")
         (draft / ".gitignore").write_text("/.staging/\n", encoding="utf-8")
-        VideoState(schema_version=1, stages={stage.id: StageState() for stage in resolved.stages}).save(draft)
+        VideoState(
+            schema_version=1,
+            g1_revision=revision,
+            stages={stage.id: StageState() for stage in resolved.stages},
+        ).save(draft)
         draft.rename(video)
 
 
@@ -177,6 +178,7 @@ def run_stage(
                 cwd=pack_dir,
                 env={
                     **environ,
+                    IN_STAGE_ENV: "1",
                     "REEL_BRIEF": str(video / "brief.md"),
                     "REEL_INPUTS": dumps(inputs),
                     "REEL_STAGING": str(work),
