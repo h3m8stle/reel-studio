@@ -1,0 +1,49 @@
+name: Bug report
+description: Behaviour that differs from the design or the documentation
+title: "[Bug] "
+labels: ["fix"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands run and the relevant channel configuration.
+      value: |
+        1.
+        2.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Paste the output or log, with tokens and private paths removed.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of done
+      value: |
+        - [ ] A test reproduces the bug and fails before the fix
+        - [ ] The test passes after the fix; `uv run pytest` passes
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: macOS 15 / Ubuntu 24.04, Python 3.12, reel 0.1.0
