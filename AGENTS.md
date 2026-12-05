@@ -3,6 +3,13 @@
 `reel` is a Python 3.12 CLI that orchestrates AI video production for a channel.
 Package in `src/reel/`, tests in `tests/`, managed with `uv`.
 
+## Python engineering
+
+Read the [Python engineering rules](docs/agents/python-engineering.md) before
+adding or moving files or directories under `src/reel/` or `tests/`, and
+before implementing or reviewing Python changes. The guide covers layout, CLI
+and harness boundaries, tests, and performance evidence.
+
 ## Commands
 
 ```bash

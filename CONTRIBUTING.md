@@ -83,6 +83,14 @@ repo and nowhere else. Set them up once per machine for each agent you use.
 Do not also install the skills globally (`agy plugin install`, a copy in `~/.agents/skills`, ...):
 every skill would then appear twice in this repo and leak into other projects.
 
+### Shared skill discovery
+
+The Vercel `find-skills` skill ships with the repository. Codex and Antigravity
+read [the shared skill](.agents/skills/find-skills/SKILL.md) directly. Claude Code
+uses the relative symlink at `.claude/skills/find-skills`, which requires
+a checkout that preserves Git symlinks. The [skill lock](skills-lock.json) records
+the upstream commit and content hash. See the [license](docs/agents/licenses/find-skills.txt).
+
 ## Dependencies
 
 Dependabot opens a weekly grouped pull request for Python packages and one for
