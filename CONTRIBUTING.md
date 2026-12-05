@@ -68,6 +68,21 @@ Install the git hooks once so they run before every commit (and check each commi
 uv run pre-commit install
 ```
 
+## Agent skills
+
+The agent workflow in `AGENTS.md` uses [Matt Pocock's skills](https://github.com/mattpocock/skills).
+They are turned on for this project only, never globally: each agent below loads them inside this
+repo and nowhere else. Set them up once per machine for each agent you use.
+
+| Agent | Set up | Turned on here by | Update |
+|---|---|---|---|
+| Claude Code | Accept the prompt to install `mattpocock-skills` when you first open the repo | `.claude/settings.json` | Automatic |
+| Codex | `codex plugin marketplace add mattpocock/skills` and `codex plugin add mattpocock-skills@mattpocock`, then set `enabled = false` under `[plugins."mattpocock-skills@mattpocock"]` in `~/.codex/config.toml`; trust the repo when Codex asks | `.codex/config.toml` | Automatic, at startup |
+| Antigravity CLI (`agy`) | `git clone --depth 1 https://github.com/mattpocock/skills.git .agents/vendor/mattpocock-skills` (ignored by git) | `.agents/skills.json` | `git -C .agents/vendor/mattpocock-skills pull` |
+
+Do not also install the skills globally (`agy plugin install`, a copy in `~/.agents/skills`, ...):
+every skill would then appear twice in this repo and leak into other projects.
+
 ## Dependencies
 
 Dependabot opens a weekly grouped pull request for Python packages and one for

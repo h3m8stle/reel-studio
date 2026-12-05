@@ -54,6 +54,10 @@ Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents
 
 ### Skill workflow
 
+Skills are named here as in Claude Code and Antigravity CLI (`/to-spec`); in Codex, call
+them with `$` (`$to-spec`). The skills are turned on for this project only;
+setup per tool is in `CONTRIBUTING.md`.
+
 1. `/grill-with-docs`: settle the plan with the owner before any code.
 2. `/to-spec`: publish the agreed plan as a spec issue.
 3. `/to-tickets`: split the spec into one issue per vertical slice.
