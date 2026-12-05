@@ -1,0 +1,29 @@
+# Fill in this draft, then run reel g1 show to review it.
+goal: ""
+audience: ""
+niche: ""
+editorial_angle: ""
+viewer_promise: ""
+language: ""
+voice: ""
+formats: [] # Choose short, long, or both.
+priority_platform: ""
+series:
+  - name: ""
+    structure: ""
+example_topics: ["", ""]
+boundaries:
+  allowed: [""]
+  prohibited: []
+  separate_review: []
+operating_constraints: "" # Describe limits and anything to measure in the pilot.
+research:
+  scope: ""
+  uncertainty: ""
+depends_on_revenue: false
+# If the plan depends on revenue, add monetization details.
+# monetization:
+#   goal: ""
+#   official_source: ""
+#   checked_on: 2026-01-01
+#   outstanding_conditions: []

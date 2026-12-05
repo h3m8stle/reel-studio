@@ -18,6 +18,13 @@ class UniqueKeysLoader(yaml.SafeLoader):
         super().__init__(stream)
         self.checked_mappings: set[MappingNode] = set()
 
+    def construct_object(self, node: Node, deep: bool = False) -> object:
+        try:
+            return super().construct_object(node, deep)
+        except (AttributeError, LookupError, ValueError) as error:
+            message = f"Invalid value for YAML tag {node.tag}: {error}"
+            raise ConstructorError(None, None, message, node.start_mark) from error
+
     def flatten_mapping(self, node: MappingNode) -> None:
         if node not in self.checked_mappings:
             # Check each source mapping before inherited keys can enter it.
@@ -46,9 +53,13 @@ class StrictModel(BaseModel):
 class Config(StrictModel):
     @classmethod
     def read(cls, path: Path) -> Self:
+        return cls.parse(path.read_bytes(), path)
+
+    @classmethod
+    def parse(cls, contents: bytes, path: Path) -> Self:
         try:
             # Use the same safe constructors as safe_load while rejecting duplicate keys.
-            data: object = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeysLoader)
+            data: object = yaml.load(contents.decode("utf-8"), Loader=UniqueKeysLoader)
             return cls.model_validate(data)
         except (ValueError, yaml.YAMLError) as error:
             raise ReelError(f"Invalid configuration in {path}: {error}") from error
@@ -166,9 +177,12 @@ def load_pipeline(root: Path, qualified_name: str) -> ResolvedPipeline:
 
 def check_channel(root: Path) -> None:
     ChannelSettings.read(root / "channel.yaml")
-    pack_dirs = sorted(
-        path for path in (root / "packs").iterdir() if path.is_dir() and not path.name.startswith(".")
-    )
+    try:
+        pack_dirs = sorted(
+            path for path in (root / "packs").iterdir() if path.is_dir() and not path.name.startswith(".")
+        )
+    except FileNotFoundError:
+        pack_dirs = []
     if not pack_dirs:
         raise ReelError("The channel has no packs.")
     for pack_dir in pack_dirs:

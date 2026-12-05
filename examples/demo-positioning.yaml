@@ -1,0 +1,24 @@
+goal: Teach a small observation about familiar weather in each episode.
+audience: Curious viewers who want a quick explanation.
+niche: Everyday weather
+editorial_angle: Start with something the viewer can observe at home.
+viewer_promise: One observation and a plain-language explanation.
+language: English
+voice: Clear and curious
+formats: [short]
+priority_platform: YouTube Shorts
+series:
+  - name: Look Outside
+    structure: Ask a question, show one observation, then explain it.
+example_topics:
+  - Why rain beads on some surfaces
+  - Why clouds look darker before rain
+boundaries:
+  allowed: [Everyday weather observations]
+  prohibited: [Emergency forecasts]
+  separate_review: []
+operating_constraints: Editing time is unknown and will be measured in the pilot.
+research:
+  scope: Reviewed two sample videos about everyday weather.
+  uncertainty: The sample is too small to assess audience demand.
+depends_on_revenue: false
