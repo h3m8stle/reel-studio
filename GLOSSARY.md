@@ -28,8 +28,14 @@ _Avoid_: project, workspace
 
 **Channel identity**:
 The description of a channel (subject, tone, topics it refuses) that every agent stage
-is given.
+is given, read from the video's pinned G1 positioning revision.
 _Avoid_: profile, persona, branding
+
+**Positioning**:
+The channel's approved editorial definition—audience, niche, angle, viewer promise,
+language, tone, formats, priority platform, editorial boundaries, and operational
+limits—used to select a pack and supply each video's channel identity.
+_Avoid_: strategy, channel brief, brand guide
 
 ## Making a video
 
@@ -105,5 +111,29 @@ artifact from being promoted.
 _Avoid_: test, validation, DoD
 
 **Gate**:
-A point where the pipeline stops until the owner approves or rejects what was made.
+A point where work stops until the owner approves or rejects what was made before
+continuing—covering channel-level positioning approval (G1) as well as stops inside a
+pipeline (such as G2 and G3).
 _Avoid_: checkpoint, review step, approval
+
+**G1**:
+The channel positioning gate where the owner reviews and approves a channel positioning
+revision before production starts; each video pins the approved G1 revision recorded when
+it begins.
+_Avoid_: positioning review, channel gate
+
+**G2**:
+The script gate where the owner reviews and approves a video's script in context before
+assembly or rendering begins.
+_Avoid_: script review, copy gate
+
+**G3**:
+The final gate where the owner reviews and approves the finished video—voiceover, visuals,
+subtitles, and meaning—before handoff.
+_Avoid_: final review, QA gate, publish gate
+
+**Handoff**:
+Releasing an approved output across a boundary—passing an approved G1 positioning revision
+into pack selection and production, or releasing a G3-approved final for publishing;
+videos not yet handed off remain subject to pending G1 boundary reviews.
+_Avoid_: delivery, release, publish

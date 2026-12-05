@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   pull_request:
   push:
@@ -10,6 +13,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  commits:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Check commit messages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          uv run cz check \
+            --message-length-limit 72 \
+            --allowed-prefixes Revert \
+            --rev-range "${BASE_SHA}..${HEAD_SHA}"
+          uv run --no-project python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          rev_range = f"{os.environ['BASE_SHA']}..{os.environ['HEAD_SHA']}"
+          output = subprocess.check_output(
+              ["git", "log", "--format=%H\t%s", rev_range],
+              text=True,
+          )
+          too_long = [
+              f"{sha[:12]} ({len(subject)} chars): {subject}"
+              for line in output.splitlines()
+              if line
+              for sha, subject in [line.split("\t", 1)]
+              if len(subject) > 72
+          ]
+          if too_long:
+              print("Commit subjects exceeding 72 characters:", file=sys.stderr)
+              for entry in too_long:
+                  print(f"  - {entry}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -23,14 +71,55 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
 
-  test:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv build --wheel --out-dir dist
+      - name: Verify wheel contents and CLI smoke test
+        run: |
+          uv run --no-project python - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              members = set(zf.namelist())
+          assert "reel/cli.py" in members, "reel/cli.py missing from wheel"
+          packs_root = Path("src/reel/packs")
+          if packs_root.exists():
+              expected = {
+                  path.relative_to("src").as_posix()
+                  for path in packs_root.rglob("*")
+                  if path.is_file() and "__pycache__" not in path.parts
+              }
+              missing = sorted(expected - members)
+              assert not missing, f"Pack resources missing from wheel: {missing}"
+          PY
+          uv run --isolated --no-project --with dist/*.whl reel --version
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: command -v ffmpeg >/dev/null || brew install ffmpeg
       - run: uv sync --locked
       - run: uv run pytest -q --cov --cov-report=term
