@@ -1,0 +1,10 @@
+pipelines:
+  text:
+    stages:
+      - id: write
+        executor: command
+        command: [sh, write.sh]
+        uses: [write.sh]
+        produces:
+          script:
+            path: script.md
