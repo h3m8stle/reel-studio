@@ -23,6 +23,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
     "ruff>=0.17.6",
+    "types-jsonschema>=4.26.0.20261006",
     "types-pyyaml>=6.0.12.20261122",
 ]
 
@@ -38,13 +39,22 @@ line-length = 110
 target-version = "py312"
 
 [tool.ruff.lint]
-# pycodestyle, pyflakes, import order, bugbear, pyupgrade
-select = ["E", "W", "F", "I", "B", "UP"]
+# pycodestyle, pyflakes, import order, bugbear, pyupgrade, pep8-naming, pytest-style, bandit
+select = ["E", "W", "F", "I", "B", "UP", "N", "PT", "S"]
+# ADR-0002 single-user CLI harness invokes trusted PATH tools with list[str] + shell=False.
+ignore = ["S404", "S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+# UniqueKeysLoader subclasses yaml.SafeLoader; Ruff S506 only recognizes literal SafeLoader names.
+# Guarded by tests/test_pipeline.py (subclass check, unsafe tag rejection, and AST loader check).
+"src/reel/pipeline.py" = ["S506"]
+"tests/**" = ["S101"]
 
 [tool.commitizen]
 name = "cz_conventional_commits"
 
 [tool.mypy]
+# Keep strict typing on src/; tests/ uses untyped pytest functions without tests/__init__.py.
 files = ["src"]
 strict = true
 plugins = ["pydantic.mypy"]
