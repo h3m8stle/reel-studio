@@ -1,7 +1,8 @@
 # Python engineering rules
 
 Apply these rules within the issue's scope. Check the relevant
-[domain decisions](domain.md) before changing a pipeline contract.
+[domain decisions](domain.md) before changing a pipeline contract. For
+performance work, also read [Python performance changes](python-performance.md).
 
 ## CLI and harness boundaries
 
@@ -13,49 +14,70 @@ Apply these rules within the issue's scope. Check the relevant
   pack-specific stages, prompts, and rendering choices in the pack. See
   [ADR-0009](../adr/0009-shorts-and-longs-share-the-scene-model.md).
 - Validate external data when it enters the harness. Load channel YAML with
-  `yaml.safe_load`, then validate the result with the model or schema that owns
-  the contract. Keep path resolution and other I/O explicit at their call sites.
-  Preserve supported inputs and choose coercion deliberately per field.
+  `yaml.safe_load` or a `yaml.SafeLoader` subclass, then validate the result
+  with the model or schema that owns the contract. Keep path resolution and
+  other I/O explicit at their call sites. Preserve supported inputs and choose
+  coercion deliberately per field.
 - Use the existing function or type that owns a decision. Add a seam at a real
   I/O or variation boundary, where a caller needs to substitute behavior. Keep
   agent-specific subprocess details in the adapters behind the common interface
   from [ADR-0010](../adr/0010-one-agent-interface-with-several-adapters.md).
 
+## Security boundaries
+
+Follow the single-user trust model in [ADR-0002](../adr/0002-no-sandbox.md)
+(no OS sandbox) while enforcing cheap, deterministic guards at every boundary:
+
+- **Path and symlink containment.** Every harness-managed path or identifier
+  resolved under a channel, pack, video, or staging directory (YAML `uses` and
+  `produces`, plus pack, pipeline, and video names from YAML or the CLI) must
+  be relative, free of `..` traversal and control characters, and resolve
+  inside its containing directory so symlinks cannot escape. User-chosen
+  external CLI paths (such as the target directory for `reel init` or the
+  source file for `reel new --brief`) may be absolute or outside the channel;
+  resolve them explicitly at the CLI boundary and pass them after `--` to any
+  external tool.
+- **Subprocess and flag injection.** Always pass `list[str]` with `shell=False`
+  to `subprocess` APIs, and insert `--` before user-supplied names or paths
+  when invoking external tools (for example, `git init -- <dir>`).
+- **Safe deserialization.** Only load YAML with `yaml.safe_load` or a
+  `yaml.SafeLoader` subclass, and validate parsed data strictly
+  (`extra="forbid"` on Pydantic models, or the owning JSON Schema).
+- **Secrets and log hygiene.** Never commit secrets, and never dump
+  `os.environ` into `state.json`, artifacts, or error logs.
+- **Gate integrity.** Enforce an explicit environment marker on running stage
+  subprocesses so `reel approve` and `reel reject` refuse invocations from
+  inside a running stage. See
+  [ADR-0007](../adr/0007-approvals-without-dev-tty.md).
+
 ## Where code belongs
 
-Use these paths relative to the repository root. Entries marked `*` and their
-contents belong to the command-pipeline slice. Extend those files when present
-in your checkout. Introduce them when the current issue owns that
-responsibility.
+Use these paths relative to the repository root:
 
 ```text
 src/reel/
 ├── __init__.py                    # Package metadata
 ├── cli.py                         # Click commands, options, output, and exit codes
-├── channel.py                     # * Channel discovery and initialization
-├── pipeline.py                    # * Pack and pipeline declarations and validation
-├── video.py                       # * Video state, tick, and stage orchestration
-└── packs/                         # * Bundled packs
+├── <responsibility>.py            # One module per harness responsibility
+└── packs/                         # Bundled packs
     └── <pack>/                    # One directory per pack
         ├── pack.yaml              # Bundled pack declaration
-        └── …                      # Prompts and tools specific to this pack
+        └── …                      # Prompts, schemas, and tools for this pack
 tests/
-├── test_cli.py                    # CLI behavior
-├── test_command_pipeline.py       # * Command pipeline integration
+├── test_cli.py                    # CLI contract tests
+├── test_<responsibility>.py       # Unit/integration tests per responsibility
 └── test_package.py                # Package metadata
 ```
 
 1. **Existing file.** Trace the command or stage to its owner and extend that
-   file for the same responsibility. A `reel status` option goes in
-   `src/reel/cli.py`. Once the video module is present, video state changes go
-   in `src/reel/video.py`. Keep stage decisions on the harness side of the CLI
-   boundary.
+   file for the same responsibility. CLI options and output stay in
+   `src/reel/cli.py`; harness decisions belong in the module that owns that
+   domain concept.
 2. **New file.** Give a distinct responsibility a named module at
    `src/reel/<responsibility>.py` and put its unit tests in
    `tests/test_<responsibility>.py`. For example, use `src/reel/fingerprint.py`
    and `tests/test_fingerprint.py` when fingerprint policy needs its own
-   module. Put CLI or command-pipeline integration coverage in the
-   corresponding test file from the map.
+   module.
 3. **New folder.** Keep one Python module as one file. Add a package at
    `src/reel/<responsibility>/` with `__init__.py` when the current issue
    needs multiple related Python modules under that owner. Put a bundled
@@ -71,8 +93,9 @@ tests/
   site unless it is part of a public interface or an adapter.
 - Use the narrowest scope for variables. Name values by role and units where
   relevant, such as `staging_dir`, `artifact_hash`, and `timeout_seconds`.
-  Use `snake_case` for functions, variables, and modules, and `UPPER_CASE` for
-  module constants.
+  Follow PEP 8 naming (`snake_case` for functions, variables, and modules;
+  `UPPER_CASE` for module constants; `CapWords` for classes), enforced by Ruff
+  `N`.
 - Use a `CapWords` class when it owns state and behavior, groups a domain
   value with invariants, or implements an actual adapter contract. Prefer a
   dataclass for an internal record and Pydantic where external data needs
@@ -85,7 +108,6 @@ tests/
   eligibility decision. Evaluate downstream stages against current state after
   upstream artifacts are promoted. Test eligibility directly without spawning
   an agent or writing artifacts.
-
 - Run executors in staging. Inspect their results and run blocking checks before
   promoting artifacts. Preserve the previous official artifacts if execution or
   a check fails. If changing promotion or state writes, account for interruption
@@ -112,30 +134,12 @@ tests/
   the process or adapter boundary so tests exercise the harness without invoking
   paid agents or renderers.
 - Type values passed into the harness and narrow external inputs at the
-  boundary before using them. Use
-  [CONTRIBUTING.md](../../CONTRIBUTING.md) for checks and `pyproject.toml` for
-  tool settings.
-
-## Performance changes
-
-- Measure the affected workload before changing it. Pick a metric that matches
-  the claim, such as CLI elapsed time, stages rerun, bytes read for hashing, or
-  peak memory during artifact handling. Use subprocess timing for CLI startup
-  and profile the representative Python path when the bottleneck is unclear.
-  For startup work, check whether command-specific imports are on the measured
-  path before moving them to command execution.
-- Compare before and after on the same input, Python version, locked
-  environment, and machine. Record the command, fixture path or creation
-  steps, fixture size, cache state, repeat count, and results in the PR. Before
-  each trial, restore the starting channel state and artifacts from the fixture.
-  For a warm workload, prepare the same warmed state for each trial. Report the
-  median and spread for repeated timings. Use a deterministic executor when
-  measuring harness overhead and include real executor costs when the claim
-  concerns end-to-end run time.
-- Reuse work only when the relevant artifact, fingerprint, or check-result
-  identity still matches the ADR. Keep correctness assertions for the optimized
-  path and its invalidation case. Check CI with stable behavior or work counts
-  where possible and keep wall-clock comparisons in reproducible measurements.
+  boundary before using them. Import `yaml` and `jsonschema` normally using the
+  installed dev type stubs (`types-PyYAML`, `types-jsonschema`) rather than
+  bypassing `mypy` with `import_module` or `Any`. `mypy` checks `src/` in strict
+  mode; Ruff enforces lint, naming (`N`), pytest style (`PT`), and security
+  (`S`) rules configured in `pyproject.toml`. See
+  [CONTRIBUTING.md](../../CONTRIBUTING.md) for checks.
 
 ## Design check before review
 
@@ -149,6 +153,8 @@ tests/
    For changes to stage execution or promotion, trace both successful and
    failed execution and verify the visible effects on artifacts and state.
 
-Ruff and mypy automate lint and type checks. Review the choices above in the diff.
+Ruff and `mypy` automate lint, naming, pytest style, security, and type checks.
+Review the choices above in the diff.
 
-See the [research notes](python-research.md) for the tool behavior behind these rules.
+See the [research notes](python-research.md) for the tool behavior behind these
+rules.

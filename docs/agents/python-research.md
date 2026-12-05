@@ -76,9 +76,9 @@
 
 - PEP 8 defines naming conventions for modules, functions, variables, constants,
   and classes. `reel` uses those conventions with names from the glossary.
-  Ruff can enforce naming through its `N` rule family. The current selection in
-  `pyproject.toml` does not include that family, so naming and ownership belong
-  in review alongside the configured lint and type checks.
+  `pyproject.toml` enables Ruff's `N` (naming), `PT` (pytest style), and
+  selective `S` (security) rule families so mechanical checks run
+  automatically, leaving design and ownership for review.
   [PEP 8 naming conventions](https://peps.python.org/pep-0008/#naming-conventions),
   [Ruff rule catalog](https://docs.astral.sh/ruff/rules/)
 

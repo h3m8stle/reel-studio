@@ -16,13 +16,10 @@ Infer the repo from `git remote -v`; `gh` does this automatically when run insid
 
 ## Repo conventions
 
-Before creating an issue, read `.github/AGENT_GUIDE.md`: use the `feature.yml` / `bug.yml`
-template headings in English, and write the title and body in Vietnamese. Add one kind
-label (`feat`, `fix`, ...) plus area labels, alongside any triage label.
-
-When a skill brings its own issue template (`/to-spec`, `/to-tickets`), put its content
-under the repo template's headings instead: the repo template wins. Keep the skill's
-parent and blocking links (sub-issues, `Blocked by`) and record them under **Depends on**.
+Follow `.github/AGENT_GUIDE.md` for issue/PR templates and language rules,
+`CONTRIBUTING.md` for labels, and `AGENTS.md` (Skills versus repo templates)
+when a skill brings its own format. Keep parent and blocking links (sub-issues,
+`Blocked by`) and record them under **Depends on**.
 
 ## Pull requests as a triage surface
 

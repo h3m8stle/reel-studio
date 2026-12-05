@@ -42,6 +42,12 @@ body:
         - [ ] The test passes after the fix; `uv run pytest` passes
     validations:
       required: true
+  - type: checkboxes
+    id: risk
+    attributes:
+      label: Risk
+      options:
+        - label: Touches CI, dependencies, `AGENTS.md` or security-sensitive code
   - type: input
     id: environment
     attributes:
