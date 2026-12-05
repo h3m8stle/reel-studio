@@ -16,6 +16,7 @@ reel = "reel.cli:main"
 
 [dependency-groups]
 dev = [
+    "commitizen>=4.20.1",
     "mypy>=2.4.1",
     "pre-commit>=4.7.0",
     "pytest>=8",
@@ -38,6 +39,9 @@ target-version = "py312"
 [tool.ruff.lint]
 # pycodestyle, pyflakes, import order, bugbear, pyupgrade
 select = ["E", "W", "F", "I", "B", "UP"]
+
+[tool.commitizen]
+name = "cz_conventional_commits"
 
 [tool.mypy]
 files = ["src"]
