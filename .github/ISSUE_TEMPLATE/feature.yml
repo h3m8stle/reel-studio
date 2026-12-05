@@ -1,0 +1,59 @@
+name: Feature / Module
+description: Propose a new feature or module
+title: "[Feature] "
+labels: ["feat"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What problem this solves, and for whom.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Modules, files and reel commands involved. End with what is out of scope.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context & references
+      description: Files to change, reference code (for example in the previous repository), specs and links.
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: What must not be done, for example no new dependency or no change to channel file formats.
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of done
+      description: A checklist that shows when the work is finished.
+      value: |
+        - [ ]
+        - [ ] Tests added; `uv run pytest` passes
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: How to verify
+      description: Commands or manual steps that prove the work is done.
+  - type: checkboxes
+    id: risk
+    attributes:
+      label: Risk
+      options:
+        - label: Touches CI, dependencies, `AGENTS.md` or security-sensitive code
+  - type: textarea
+    id: depends
+    attributes:
+      label: Depends on
+      description: Issues or pull requests that must land first (for example "after #1").
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
