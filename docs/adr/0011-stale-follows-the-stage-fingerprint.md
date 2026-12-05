@@ -19,10 +19,10 @@ check result is kept against the artifact hash and the check's own definition ha
 `reel approve` runs again, on the artifacts being approved, exactly the blocking checks
 whose result is no longer current.
 
-The channel identity (`channel.md`) is given to every agent stage but is not part of the
-fingerprint either: editing it shapes the videos made afterwards, and a video already in
-progress picks it up only when the owner rejects or retries a stage. Otherwise fixing a
-word in `channel.md` would redo every agent stage of every video.
+Channel identity is outside stage fingerprints. Each video keeps the approved G1
+(channel positioning) revision recorded when production starts under
+[ADR-0014](0014-videos-keep-their-approved-positioning.md), which replaces the
+earlier rule of picking up channel identity changes on reject or retry.
 
 ## Considered Options
 
