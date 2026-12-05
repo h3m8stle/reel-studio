@@ -83,9 +83,15 @@ _Avoid_: output, render, export
 A named file or folder a stage makes, identified by the hash of its content.
 _Avoid_: output, asset, product
 
+**Fingerprint**:
+Everything a stage ran on, taken when it ran: its input artifacts, its own definition
+(the files and settings it uses) and the agent chosen for it. A stage whose fingerprint
+now differs from the recorded one is stale.
+_Avoid_: checksum, signature, version
+
 **Stale**:
-The state of an artifact whose inputs (upstream artifacts or the pack) changed since
-it was made, so it must be made again.
+The state of an artifact, and of the stage that made it, whose fingerprint changed
+since it was made, so it must be made again; so is everything made from it.
 _Avoid_: outdated, dirty, invalid
 
 **Promote**:
