@@ -36,3 +36,40 @@ uv run pre-commit run --all-files     # everything CI checks
 - Never: merge a pull request, push to `main`, commit secrets, edit `uv.lock` by hand,
   skip or weaken a check (`--no-verify`, `# type: ignore`, `noqa`) to get green.
 - Ask first: add or upgrade a dependency, change CI, change a channel file format.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `hungify/reel-studio`, through the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default roles, each label named after its role (`needs-triage`, `needs-info`,
+`ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### Skill workflow
+
+1. `/grill-with-docs`: settle the plan with the owner before any code.
+2. `/to-spec`: publish the agreed plan as a spec issue.
+3. `/to-tickets`: split the spec into one issue per vertical slice.
+4. `/implement #<issue>`: once per issue, on its own `feat/<issue>-<slug>` branch (see
+   Workflow above), then one pull request.
+5. The owner reviews and merges the pull request.
+
+Do not use `/implement-spec`: it builds a whole spec on one integration branch, which
+breaks one issue, one pull request.
+
+### Skills versus repo templates
+
+Repo rules win when a skill brings its own format:
+
+- Issues from `/to-spec`, `/to-tickets` and `/triage` use `.github/ISSUE_TEMPLATE/`
+  headings and follow `.github/AGENT_GUIDE.md`, in place of the skill's issue template.
+- Pull request bodies, including from `/pr`, use `.github/pull_request_template.md`.
+  The `/pr` skill's diagrams may go inside **Changes**; its own headings are not used.
+- Issue and pull request titles and bodies are in Vietnamese, as in Language above.
