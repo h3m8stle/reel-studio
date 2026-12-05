@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Literal, Self
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -65,7 +65,15 @@ class Config(StrictModel):
             raise ReelError(f"Invalid configuration in {path}: {error}") from error
 
 
+class Check(StrictModel):
+    artifact: Name
+    command: list[str] = Field(min_length=1)
+    uses: list[str] = Field(default_factory=list)
+    blocking: bool = True
+
+
 class ChannelSettings(Config):
+    checks: dict[Name, Check] = Field(default_factory=dict)
     max_retries: int = Field(default=2, ge=0)
 
 
@@ -132,17 +140,77 @@ class Pipeline(StrictModel):
 
 class Pack(Config):
     pipelines: dict[Name, Pipeline] = Field(min_length=1)
+    checks: dict[Name, Check] = Field(default_factory=dict)
+
+    def artifact_names(self) -> set[str]:
+        return {
+            name
+            for pipeline in self.pipelines.values()
+            for stage in pipeline.stages
+            for name in stage.produces
+        }
+
+
+@dataclass(frozen=True)
+class DeclaredCheck:
+    owner: str
+    name: str
+    directory: Path
+    definition: Check
+
+    @property
+    def label(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+    @property
+    def key(self) -> str:
+        return f"{self.label}/{self.definition.artifact}"
+
+    def used_files(self) -> tuple[tuple[str, Path], ...]:
+        files = []
+        root = self.directory.resolve()
+        for name in sorted(set(self.definition.uses)):
+            path = self.directory / relative_path(name)
+            if not path.is_file() or not path.resolve().is_relative_to(root):
+                raise ReelError(f"Check {self.label} uses missing or invalid file {name!r}.")
+            files.append((name, path))
+        return tuple(files)
+
+    def validate(self) -> None:
+        command = self.definition.command
+        if not command[0] or any("\x00" in argument for argument in command):
+            raise ReelError(f"Check {self.label} has an invalid command.")
+        self.used_files()
+
+
+def declared_checks(root: Path, owner: str, definitions: dict[str, Check]) -> tuple[DeclaredCheck, ...]:
+    return tuple(
+        DeclaredCheck(owner, name, root, definition) for name, definition in sorted(definitions.items())
+    )
+
+
+def pack_checks(pack_dir: Path, pack: Pack) -> tuple[DeclaredCheck, ...]:
+    return declared_checks(pack_dir, f"pack {pack_dir.name}", pack.checks)
+
+
+def validate_pack_checks(pack: Pack, checks: tuple[DeclaredCheck, ...]) -> None:
+    artifacts = pack.artifact_names()
+    for check in checks:
+        check.validate()
+        if check.definition.artifact not in artifacts:
+            raise ReelError(f"Check {check.label} targets unknown artifact {check.definition.artifact!r}.")
 
 
 @dataclass(frozen=True)
 class ResolvedPipeline:
     pack_dir: Path
     stages: tuple[Stage, ...]
+    checks: tuple[DeclaredCheck, ...] = ()
 
 
 def relative_path(value: str) -> Path:
     path = Path(value)
-    invalid_character = any(char in value for char in "\x00\r\n")
+    invalid_character = any(category(char) == "Cc" for char in value)
     if path.is_absolute() or not path.parts or ".." in path.parts or invalid_character:
         raise ReelError(f"Expected a relative path inside its directory, got {value!r}.")
     return path
@@ -169,14 +237,21 @@ def load_pipeline(root: Path, qualified_name: str) -> ResolvedPipeline:
     validate_name(pack, "pack")
     validate_name(name, "pipeline")
     pack_dir = root / "packs" / pack
-    pipeline = load_pack(pack_dir).pipelines.get(name)
+    manifest = load_pack(pack_dir)
+    pipeline = manifest.pipelines.get(name)
     if pipeline is None:
         raise ReelError(f"Unknown pipeline {qualified_name!r}.")
-    return resolve_pipeline(pack_dir, name, pipeline)
+    resolved = resolve_pipeline(pack_dir, name, pipeline)
+    checks = pack_checks(pack_dir, manifest)
+    validate_pack_checks(manifest, checks)
+    return ResolvedPipeline(pack_dir, resolved.stages, checks)
 
 
-def check_channel(root: Path) -> None:
-    ChannelSettings.read(root / "channel.yaml")
+def check_channel(root: Path) -> list[str]:
+    settings = ChannelSettings.read(root / "channel.yaml")
+    checks = declared_checks(root, "channel", settings.checks)
+    for check in checks:
+        check.validate()
     try:
         pack_dirs = sorted(
             path for path in (root / "packs").iterdir() if path.is_dir() and not path.name.startswith(".")
@@ -185,7 +260,17 @@ def check_channel(root: Path) -> None:
         pack_dirs = []
     if not pack_dirs:
         raise ReelError("The channel has no packs.")
+    artifacts: set[str] = set()
     for pack_dir in pack_dirs:
         validate_name(pack_dir.name, "pack")
-        for name, pipeline in load_pack(pack_dir).pipelines.items():
+        pack = load_pack(pack_dir)
+        for name, pipeline in pack.pipelines.items():
             resolve_pipeline(pack_dir, name, pipeline)
+        validate_pack_checks(pack, pack_checks(pack_dir, pack))
+        artifacts.update(pack.artifact_names())
+    return [
+        f"Check {check.label} targets artifact {check.definition.artifact!r}, "
+        "which no installed pack produces."
+        for check in checks
+        if check.definition.artifact not in artifacts
+    ]
