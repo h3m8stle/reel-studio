@@ -1,7 +1,9 @@
 import hashlib
 import json
 from pathlib import Path
+from shutil import copytree
 
+import pytest
 from click.testing import CliRunner
 
 from reel.cli import main
@@ -430,10 +432,10 @@ def test_pack_enforces_symlink_containment_rollback_stage_guard_and_running_vide
     tick_during_swap = None
     real_install = pack_module.PackSwap.install
 
-    def check_tick_blocked_during_swap(self, prepared, digest):
+    def check_tick_blocked_during_swap(self, prepared, digest, **kwargs):
         nonlocal tick_during_swap
         tick_during_swap = runner.invoke(main, ["tick", "busy"])
-        return real_install(self, prepared, digest)
+        return real_install(self, prepared, digest, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(pack_module.PackSwap, "install", check_tick_blocked_during_swap)
@@ -447,8 +449,6 @@ def test_pack_enforces_symlink_containment_rollback_stage_guard_and_running_vide
 
 def test_pack_recovers_interrupted_swap_and_guards_non_regular_files_and_symlinks(tmp_path, monkeypatch):
     from os import mkfifo
-
-    import pytest
 
     from reel import pack as pack_module
     from reel.channel import ReelError
@@ -561,3 +561,148 @@ def test_pack_recovers_interrupted_swap_and_guards_non_regular_files_and_symlink
     assert not journal.exists()
     assert (empty_channel / "packs/demo/icon.bin").read_bytes() == b"\x00kit-icon"
     assert not (empty_channel / "packs/demo/removed.bin").exists()
+
+
+@pytest.fixture
+def demo_pack_update(tmp_path, monkeypatch):
+    from reel import pack as pack_module
+
+    kit = tmp_path / "kit"
+    demo = kit / "demo"
+    copytree(Path(pack_module.__file__).parent / "packs/demo", demo)
+    monkeypatch.setattr(pack_module, "kit_packs_dir", lambda: kit)
+    runner = CliRunner()
+    channel = tmp_path / "channel"
+    initialized = runner.invoke(main, ["init", "--pack", "demo", str(channel)])
+    assert initialized.exit_code == 0, initialized.output
+    monkeypatch.chdir(channel)
+    return runner, channel, demo
+
+
+def test_pack_update_preserves_an_edit_saved_after_the_initial_scan(demo_pack_update, monkeypatch):
+    from reel import pack as pack_module
+
+    runner, channel, demo = demo_pack_update
+    script = channel / "packs/demo/write.sh"
+    marker = channel / "packs/.installed/demo"
+    baseline = marker.read_bytes()
+    (demo / "write.sh").write_bytes(b"echo kit-v2\n")
+    original_diff = pack_module.format_pack_diff
+
+    def save_edit_then_diff(*args):
+        script.write_bytes(b"echo saved-local-edit\n")
+        return original_diff(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pack_module, "format_pack_diff", save_edit_then_diff)
+        update = runner.invoke(main, ["pack", "update", "demo"])
+
+    assert update.exit_code == 1, update.output
+    assert "has local edits" in update.output
+    assert "-echo saved-local-edit" in update.output
+    assert script.read_bytes() == b"echo saved-local-edit\n"
+    assert marker.read_bytes() == baseline
+    assert not (channel / "packs/.swap-demo").exists()
+    forced = runner.invoke(main, ["pack", "update", "demo", "--force"])
+    assert forced.exit_code == 0, forced.output
+    assert script.read_bytes() == b"echo kit-v2\n"
+
+
+@pytest.mark.parametrize(
+    ("replacement", "expected_hunk"),
+    [
+        (
+            b"after",
+            "@@ -1 +1 @@\n-before\n\\ No newline at end of file\n+after\n\\ No newline at end of file\n",
+        ),
+        (b"before\n", "@@ -1 +1 @@\n-before\n\\ No newline at end of file\n+before\n"),
+    ],
+)
+def test_pack_update_diff_counts_only_file_lines(demo_pack_update, replacement, expected_hunk):
+    runner, _, demo = demo_pack_update
+    (demo / "note.txt").write_bytes(b"before")
+    first_update = runner.invoke(main, ["pack", "update", "demo"])
+    assert first_update.exit_code == 0, first_update.output
+    (demo / "note.txt").write_bytes(replacement)
+
+    updated = runner.invoke(main, ["pack", "update", "demo"])
+
+    assert updated.exit_code == 0, updated.output
+    assert expected_hunk + "Updated pack" in updated.output
+
+
+@pytest.mark.parametrize("linked_parent", ["videos", "videos/evil", "videos/evil/.staging"])
+def test_pack_update_rejects_video_paths_outside_the_channel(demo_pack_update, tmp_path, linked_parent):
+    runner, channel, demo = demo_pack_update
+    (demo / "write.sh").write_bytes(b"echo kit-v2\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = channel / linked_parent
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside, target_is_directory=True)
+    if linked_parent == "videos":
+        (outside / "evil").mkdir()
+    script = channel / "packs/demo/write.sh"
+    before = script.read_bytes()
+
+    update = runner.invoke(main, ["pack", "update", "demo"])
+
+    assert update.exit_code == 1, update.output
+    assert "outside the channel" in update.output or "must not use a symbolic link" in update.output
+    assert script.read_bytes() == before
+    assert not list(outside.rglob("tick.lock"))
+
+
+def test_check_can_run_while_a_pack_baseline_is_being_recorded(demo_pack_update, monkeypatch):
+    from reel import storage
+
+    runner, channel, _ = demo_pack_update
+    (channel / "packs/.installed/demo").unlink()
+    observed = []
+    original_tempfile = storage.NamedTemporaryFile
+
+    def check_with_empty_temporary_file(*args, **kwargs):
+        stream = original_tempfile(*args, **kwargs)
+        observed.append(runner.invoke(main, ["check"]))
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "NamedTemporaryFile", check_with_empty_temporary_file)
+        updated = runner.invoke(main, ["pack", "update", "demo"])
+
+    assert updated.exit_code == 0, updated.output
+    assert len(observed) == 1
+    assert observed[0].exit_code == 0, observed[0].output
+    assert (channel / "packs/.installed/demo").is_file()
+
+
+@pytest.mark.parametrize("has_baseline", [True, False])
+def test_pack_update_recovers_after_publishing_the_new_digest(demo_pack_update, monkeypatch, has_baseline):
+    runner, channel, demo = demo_pack_update
+    marker = channel / "packs/.installed/demo"
+    if not has_baseline:
+        marker.unlink()
+    script = channel / "packs/demo/write.sh"
+    (demo / "write.sh").write_bytes(b"echo kit-v2\n")
+    real_replace = Path.replace
+
+    def interrupt_after_marker_replace(self, target):
+        result = real_replace(self, target)
+        if target == marker:
+            raise KeyboardInterrupt
+        return result
+
+    args = ["pack", "update", "demo"]
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt_after_marker_replace)
+        interrupted = runner.invoke(main, args if has_baseline else [*args, "--force"])
+    assert interrupted.exit_code == 1, interrupted.output
+
+    retried = runner.invoke(main, args)
+
+    assert retried.exit_code == 0, retried.output
+    assert "keeping local edits" not in retried.output
+    assert script.read_bytes() == b"echo kit-v2\n"
+    assert not (channel / "packs/.swap-demo").exists()
+    checked = runner.invoke(main, ["check"])
+    assert checked.exit_code == 0, checked.output

@@ -188,7 +188,7 @@ def write_installed_digest(root: Path, packs_dir: Path, pack: str, digest: str) 
     installed_dir = validate_installed_dir(root, packs_dir)
     installed_dir.mkdir(exist_ok=True)
     marker = independent_file(channel_path(root, installed_dir) / pack, "Installed pack digest")
-    write_atomically(marker, (digest + "\n").encode("ascii"))
+    write_atomically(marker, (digest + "\n").encode("ascii"), staging=packs_dir)
 
 
 def read_installed_digest(marker: Path) -> str | None:
@@ -216,17 +216,25 @@ class PackSwap:
     def journal(self) -> Path:
         return self.packs_dir / f"{SWAP_PREFIX}{self.pack}"
 
-    def install(self, prepared: Path, digest: str) -> None:
+    def install(
+        self, prepared: Path, digest: str, *, expected_digest: str | None = None
+    ) -> dict[str, PackEntry] | None:
         self.recover()
         self.journal.mkdir()
         candidate = self.journal / "candidate"
         copytree(prepared, candidate)
         ready = self.journal / "ready"
         # Until this marker exists, neither the channel pack nor its digest marker has moved.
-        ready.touch()
+        write_atomically(ready, (digest + "\n").encode("ascii"))
         try:
             if self.target.exists():
-                self.target.rename(self.journal / "previous")
+                previous = self.journal / "previous"
+                self.target.rename(previous)
+                if expected_digest is not None:
+                    entries = scan_pack_tree(previous, allow_non_regular=True)
+                    if compute_pack_digest(entries) != expected_digest:
+                        self.recover()
+                        return entries
             candidate.rename(self.target)
             write_installed_digest(self.root, self.packs_dir, self.pack, digest)
             ready.unlink()
@@ -234,6 +242,7 @@ class PackSwap:
             self.recover()
             raise
         discard_artifacts(self.journal)
+        return None
 
     def recover(self) -> None:
         if not self.journal.exists() and not self.journal.is_symlink():
@@ -244,12 +253,28 @@ class PackSwap:
         if ready.exists():
             candidate = self.journal / "candidate"
             previous = self.journal / "previous"
-            if not candidate.exists() and self.target.exists():
-                self.target.rename(candidate)
-            if previous.exists():
-                previous.rename(self.target)
+            # Publishing the digest commits the swap once the candidate is in place.
+            candidate_installed = not candidate.exists() and self.target.exists()
+            if not (candidate_installed and self.digest_was_published(ready)):
+                if candidate_installed:
+                    self.target.rename(candidate)
+                if previous.exists():
+                    previous.rename(self.target)
             ready.unlink()
         discard_artifacts(self.journal)
+
+    def digest_was_published(self, ready: Path) -> bool:
+        marker = installed_marker_path(self.root, self.packs_dir, self.pack)
+        try:
+            installed = read_regular_bytes_nofollow(marker)
+        except FileNotFoundError:
+            return False
+        expected = read_regular_bytes_nofollow(ready)
+        if not expected:
+            # Older journals used an empty ready marker.
+            entries = scan_pack_tree(self.target, allow_non_regular=True)
+            expected = (compute_pack_digest(entries) + "\n").encode("ascii")
+        return installed == expected
 
 
 def check_installed_pack_digests(root: Path) -> None:
@@ -286,13 +311,8 @@ def decode_text_lines(contents: bytes) -> list[str] | None:
         text = contents.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    if not text:
-        return []
-    lines = text.splitlines(keepends=True)
-    if not lines[-1].endswith(("\n", "\r")):
-        lines[-1] += "\n"
-        lines.append("\\ No newline at end of file\n")
-    return lines
+    *lines, final_line = text.split("\n")
+    return [line + "\n" for line in lines] + ([final_line] if final_line else [])
 
 
 def append_pair_diff(
@@ -308,7 +328,10 @@ def append_pair_diff(
     if not left_lines and not right_lines:
         chunks.append(f"--- {left_label}\n+++ {right_label}\n")
         return
-    chunks.extend(unified_diff(left_lines, right_lines, fromfile=left_label, tofile=right_label))
+    for line in unified_diff(left_lines, right_lines, fromfile=left_label, tofile=right_label):
+        chunks.append(line)
+        if not line.endswith("\n"):
+            chunks.append("\n\\ No newline at end of file\n")
 
 
 def format_pack_diff(
@@ -442,5 +465,10 @@ def update_pack(root: Path, pack: str, *, force: bool = False) -> PackUpdateResu
             return PackUpdateResult(outcome="conflict", diff=diff)
 
         with hold_pack_video_locks(root, pack):
-            swap.install(prepared, kit_digest)
+            conflicting_entries = swap.install(
+                prepared, kit_digest, expected_digest=None if force else channel_digest
+            )
+        if conflicting_entries is not None:
+            diff = format_pack_diff(pack, target, conflicting_entries, prepared, kit_entries)
+            return PackUpdateResult(outcome="conflict", diff=diff)
         return PackUpdateResult(outcome="updated", diff=diff)

@@ -151,18 +151,22 @@ def video_uses_pack(video_dir: Path, pack: str) -> bool:
 
 @contextmanager
 def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
-    videos_dir = root / "videos"
+    videos_dir = channel_path(root, root / "videos")
     if not videos_dir.is_dir():
         yield
         return
     locked_fds: list[int] = []
     try:
-        for video_dir in sorted(videos_dir.iterdir(), key=lambda item: item.name):
-            if not video_dir.is_dir() or not video_uses_pack(video_dir, pack):
+        for entry in sorted(videos_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            video_dir = channel_path(root, entry)
+            if not video_uses_pack(video_dir, pack):
                 continue
             staging = video_dir / ".staging"
             if staging.is_symlink():
                 raise ReelError("Video staging must not use a symbolic link.")
+            staging = channel_path(root, staging)
             staging.mkdir(exist_ok=True)
             lock_path = staging / "tick.lock"
             fd = open_fd(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
@@ -173,7 +177,7 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
             except BlockingIOError as error:
                 close(fd)
                 raise ReelError(
-                    f"Cannot update pack {pack!r} while video {video_dir.name!r} is running."
+                    f"Cannot update pack {pack!r} while video {entry.name!r} is running."
                 ) from error
             except BaseException:
                 close(fd)
