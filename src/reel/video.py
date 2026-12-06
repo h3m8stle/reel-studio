@@ -43,6 +43,13 @@ from reel.gates import (
     review_gate,
     snapshot_rejected_artifacts,
 )
+from reel.integrity import (
+    ArtifactGuard,
+    GuardedArtifact,
+    GuardSnapshot,
+    OfficialArtifactsChangedError,
+    guarded_artifacts,
+)
 from reel.pipeline import (
     AgentStage,
     ChannelSettings,
@@ -463,6 +470,7 @@ def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> str | None
     with lock_video(video) as lock_fd:
         state = VideoState.load(video)
         recover_promotions(video, state)
+        recover_agent_guards(video, state)
         settings = ChannelSettings.read(root / "channel.yaml")
         video_settings = VideoSettings.read(video / "video.yaml")
         pipeline = video_pipeline(root, video_settings, state, validate_checks=True)
@@ -500,6 +508,7 @@ def decide_gate(
     with lock_video(video) as lock_fd:
         state = VideoState.load(video)
         recover_promotions(video, state)
+        recover_agent_guards(video, state)
         # Approval validates the blocking checks for the artifacts at this gate.
         # The check command validates declarations across the channel and all installed packs.
         video_settings = VideoSettings.read(video / "video.yaml")
@@ -554,6 +563,34 @@ def decide_gate(
         state.save(video)
 
 
+def rerun_changed_media(state: VideoState, changed: tuple[GuardedArtifact, ...], agent_stage_id: str) -> None:
+    for artifact in changed:
+        if artifact.media and artifact.stage in state.stages:
+            progress = state.stages[artifact.stage]
+            if progress.status == "complete":
+                progress.status = "pending"
+                progress.error = f"Stage {agent_stage_id!r} changed {artifact.path}; it runs again."
+
+
+def recover_agent_guards(video: Path, state: VideoState) -> None:
+    for stage_id in state.stages:
+        guard = ArtifactGuard(video, stage_id)
+        changed = guard.recover()
+        if changed:
+            rerun_changed_media(state, changed, stage_id)
+            state.save(video)
+        # Discard only after state records the media to make again.
+        guard.discard()
+
+
+def verify_official_artifacts(guard: ArtifactGuard, snapshot: GuardSnapshot, stage: AgentStage) -> None:
+    result = guard.verify_and_restore(snapshot)
+    if result.changed or result.journal_altered:
+        # Keep the journal until run_pipeline has recorded the failure.
+        raise OfficialArtifactsChangedError(stage.agent, result)
+    guard.discard()
+
+
 def recover_promotions(video: Path, state: VideoState) -> None:
     for stage_id, progress in state.stages.items():
         promotion = Promotion(video, stage_id)
@@ -578,10 +615,12 @@ def run_pipeline(
     warn: Callable[[str], None],
 ) -> str | None:
     paths = stage_input_paths(video, pipeline)
+    guarded = guarded_artifacts(pipeline)
     approved_gates: list[int] = []
     for index, stage in enumerate(pipeline.stages):
         progress = state.stages[stage.id]
         promotion = Promotion(video, stage.id)
+        guard = ArtifactGuard(video, stage.id)
         inputs = stage_inputs(video, pipeline, stage, paths, video_params)
         current = progress.fingerprint == inputs.fingerprint
         review = stage_gate_review(video, pipeline, state, index, current=current)
@@ -627,6 +666,8 @@ def run_pipeline(
                     stage,
                     promotion,
                     inputs,
+                    guard=guard,
+                    guarded=guarded,
                     g1_revision=state.g1_revision,
                     gate=gate,
                     lock_fd=lock_fd,
@@ -639,7 +680,13 @@ def run_pipeline(
                 if not isinstance(error, StagePrerequisiteError):
                     progress.failures += 1
                 progress.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
-                state.save(video)
+                if isinstance(error, OfficialArtifactsChangedError):
+                    rerun_changed_media(state, error.changed, stage.id)
+                    state.save(video)
+                    # Discard only after state records the failure and the media to make again.
+                    guard.discard()
+                else:
+                    state.save(video)
                 limit = " — retries exhausted" if stage_action(progress, max_retries) == "exhausted" else ""
                 raise ReelError(f"Stage {stage.id!r} failed{limit}: {error}") from error
             progress.status = "complete"
@@ -679,6 +726,8 @@ def run_stage(
     promotion: Promotion,
     inputs: StageInputs,
     *,
+    guard: ArtifactGuard,
+    guarded: tuple[GuardedArtifact, ...],
     g1_revision: G1Revision | None,
     gate: GateState | None,
     lock_fd: int,
@@ -720,7 +769,19 @@ def run_stage(
                     used_files=inputs.used_files,
                     previous=previous,
                 )
-                exit_code = AGENT_ADAPTERS[stage.agent].run(stage.model, prompt, work, log, lock_fd)
+                adapter = AGENT_ADAPTERS[stage.agent]
+                # The prompt names official artifacts by absolute path and Codex runs
+                # without a sandbox, so verify them afterwards instead of trusting the
+                # prompt. Command stages are pack code trusted like the harness
+                # (ADR-0002), and hashing every artifact, media included, before each
+                # render would slow Long videos, so only agent stages are guarded.
+                snapshot = guard.capture(guarded)
+                try:
+                    exit_code = adapter.run(stage.model, prompt, work, log, lock_fd)
+                except (ReelError, OSError):
+                    verify_official_artifacts(guard, snapshot, stage)
+                    raise
+                verify_official_artifacts(guard, snapshot, stage)
                 try:
                     check_agent_blocked(work)
                 except InvalidBlockerError as error:
