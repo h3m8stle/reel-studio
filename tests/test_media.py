@@ -58,10 +58,11 @@ def approve(runner, gate):
     invoke(runner, "approve", "rain", gate, revision)
 
 
-def install_probe(tmp_path, monkeypatch, metadata, *, diagnostic=""):
+def install_probe(tmp_path, monkeypatch, metadata, *, diagnostic="", status=0):
     probe = tmp_path / "ffprobe"
     probe.write_text(
-        f"#!/bin/sh\nprintf '%s' {quote(diagnostic)} >&2\nprintf '%s' {quote(dumps(metadata))}\n",
+        f"#!/bin/sh\nprintf '%s' {quote(diagnostic)} >&2\n"
+        f"printf '%s' {quote(dumps(metadata))}\nexit {status}\n",
         encoding="utf-8",
     )
     probe.chmod(0o700)
@@ -175,22 +176,29 @@ def test_builtin_media_check_blocks_promotion(channel, tmp_path, monkeypatch, ch
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="ffmpeg and ffprobe are needed for the generated media fixture",
 )
-@pytest.mark.parametrize("suffix", ["mp4", "mov", "wav"])
-def test_builtin_checks_verify_real_media(channel, tmp_path, suffix):
+@pytest.mark.parametrize("sample_type", ["mp4", "mov", "mov-isom", "wav"])
+def test_builtin_checks_verify_real_media(channel, tmp_path, sample_type):
     manifest = configure_media(channel)
     pack = yaml.safe_load(manifest.read_text())
     pack_dir = manifest.parent
+    suffix = "mov" if sample_type == "mov-isom" else sample_type
     sample = pack_dir / f"sample.{suffix}"
     inputs = ["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono"]
     expected_format = "mp4" if suffix == "mov" else suffix
     checks = {"format": {"kind": "format", "format": expected_format}, "audio": {"kind": "audio_present"}}
     if suffix != "wav":
-        inputs += ["-f", "lavfi", "-i", "color=s=32x18:r=10", "-c:v", "mpeg4"]
+        codec = "qtrle" if sample_type == "mov-isom" else "mpeg4"
+        inputs += ["-f", "lavfi", "-i", "color=s=32x18:r=10", "-c:v", codec]
+        if sample_type == "mov-isom":
+            inputs += ["-brand", "isom"]
         checks["aspect"] = {"kind": "aspect_ratio", "width": 16, "height": 9}
     subprocess.run(["ffmpeg", "-v", "error", *inputs, "-t", "1", str(sample)], check=True)
     checks["duration"] = {"kind": "duration", "min_seconds": 1, "max_seconds": 1}
     stage = pack["pipelines"]["text"]["stages"][1]
-    stage["command"] = ["sh", "-c", f'cp sample.{suffix} "$REEL_STAGING/voice[1].wav"']
+    if suffix == "mov":
+        sample = sample.rename(sample.with_suffix(".mp4"))
+    stage["produces"]["voice"]["path"] = f"voice[1]{sample.suffix}"
+    stage["command"] = ["sh", "-c", f'cp {sample.name} "$REEL_STAGING/voice[1]{sample.suffix}"']
     pack["checks"] = {name: {"artifact": "voice", "builtin": check} for name, check in checks.items()}
     manifest.write_text(yaml.safe_dump(pack))
     runner = CliRunner()
@@ -247,8 +255,13 @@ def test_clone_status_reports_missing_media_after_a_failed_rerender(channel, tmp
     assert "Missing artifacts: artifacts/voice/voice[1].wav." in status
 
 
-@pytest.mark.parametrize(("major", "compatible"), [("MSNV", "MSNVisomiso2avc1"), ("zzzz", "zzzziso2mp41")])
-def test_builtin_accepts_an_mp4_compatible_brand(channel, tmp_path, monkeypatch, major, compatible):
+@pytest.mark.parametrize(
+    ("major", "compatible", "sample_entry"),
+    [("MSNV", "MSNVisomiso2avc1", None), ("zzzz", "zzzziso2mp41", None), ("isom", "isom", "avc1")],
+)
+def test_builtin_accepts_mp4_brands_and_sample_entries(
+    channel, tmp_path, monkeypatch, major, compatible, sample_entry
+):
     manifest = configure_media(channel)
     pack = yaml.safe_load(manifest.read_text())
     pack["checks"] = {"format": {"artifact": "voice", "builtin": {"kind": "format", "format": "mp4"}}}
@@ -261,8 +274,82 @@ def test_builtin_accepts_an_mp4_compatible_brand(channel, tmp_path, monkeypatch,
                 "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
                 "tags": {"major_brand": major, "compatible_brands": compatible},
             },
+            "streams": [{"codec_type": "video", "codec_tag_string": sample_entry}] if sample_entry else [],
         },
     )
     runner = CliRunner()
     start_video(tmp_path, runner)
     assert "Waiting for gate 'voice-review'" in invoke(runner, "tick", "rain")
+
+
+def configure_probe_check(channel, check):
+    manifest = configure_media(channel)
+    pack = yaml.safe_load(manifest.read_text())
+    pack["checks"] = {"probe": {"artifact": "voice", "builtin": check}}
+    manifest.write_text(yaml.safe_dump(pack))
+
+
+def test_builtin_retries_when_probe_fails_then_recovers(channel, tmp_path, monkeypatch):
+    configure_probe_check(channel, {"kind": "audio_present"})
+    install_probe(tmp_path, monkeypatch, {}, diagnostic="temporary probe failure", status=1)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "could not be completed" in failed.output
+    assert "temporary probe failure" in failed.output
+
+    install_probe(tmp_path, monkeypatch, {"streams": [{"codec_type": "audio"}]})
+    assert "Waiting for gate 'voice-review'" in invoke(runner, "tick", "rain")
+
+
+def test_builtin_rejects_coercible_probe_metadata(channel, tmp_path, monkeypatch):
+    configure_probe_check(channel, {"kind": "aspect_ratio", "width": 16, "height": 9})
+    stream = {"codec_type": "video", "width": "16", "height": 9, "ignored": {"anything": True}}
+    install_probe(tmp_path, monkeypatch, {"streams": [stream]})
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "ffprobe returned invalid metadata" in failed.output
+
+    stream["width"] = 16
+    install_probe(tmp_path, monkeypatch, {"streams": [stream]})
+    assert "Waiting for gate 'voice-review'" in invoke(runner, "tick", "rain")
+
+
+@pytest.mark.parametrize(
+    ("rotation", "expected_ratio", "matches"),
+    [(45, (1, 1), True), (45, (16, 9), False), (90, (3, 8), True), (180, (8, 3), True)],
+)
+def test_builtin_applies_rotation_to_pixel_adjusted_dimensions(
+    channel, tmp_path, monkeypatch, rotation, expected_ratio, matches
+):
+    width, height = expected_ratio
+    configure_probe_check(channel, {"kind": "aspect_ratio", "width": width, "height": height})
+    install_probe(
+        tmp_path,
+        monkeypatch,
+        {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 16,
+                    "height": 9,
+                    "sample_aspect_ratio": "3:2",
+                    "side_data_list": [{"side_data_type": "Display Matrix", "rotation": rotation}],
+                },
+            ],
+        },
+    )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    if matches:
+        assert result.exit_code == 0, result.output
+        assert "Waiting for gate 'voice-review'" in result.output
+    else:
+        assert result.exit_code == 1, result.output
+        assert "display aspect ratio is 1:1, expected 16:9" in result.output

@@ -30,7 +30,7 @@ from reel.pipeline import (
 from reel.stage_environment import IN_STAGE_ENV
 
 CHECK_TIMEOUT = 120
-MEDIA_CHECK_VERSION = 2
+MEDIA_CHECK_VERSION = 3
 
 
 class CheckResult(StrictModel):
@@ -145,9 +145,12 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
         end = log.seek(0, 2)
         log.seek(max(0, end - 1000))
         output = log.read(1000).decode("utf-8", errors="replace").strip()
-        if status == 1:
+        if isinstance(definition, BuiltinCheck):
+            reason = f"ffprobe exited with status {status}"
+        elif status == 1:
             return CheckOutcome("rejected", output)
-        reason = f"command exited with status {status}"
+        else:
+            reason = f"command exited with status {status}"
         return CheckOutcome("error", f"{reason}: {output}" if output else reason)
 
 

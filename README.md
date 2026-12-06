@@ -140,9 +140,10 @@ checks:
     builtin: {kind: audio_present}
 ```
 
-The format check supports `mp4` and `wav` and inspects the file contents. The
-aspect ratio is measured on the main video stream with pixel aspect ratio and
-rotation applied. Duration bounds are inclusive and can use either
+The format check supports `mp4` and `wav` and inspects the file contents. An
+MP4 candidate with only a generic ISO brand must also have compatible audio
+and video sample entries. The aspect ratio is measured on the bounding frame
+of the main video stream after applying pixel aspect ratio and rotation. Duration bounds are inclusive and can use either
 `min_seconds`, `max_seconds`, or both. The audio check accepts any audio stream,
 including a silent track.
 
