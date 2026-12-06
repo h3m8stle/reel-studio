@@ -20,11 +20,11 @@ from typing import Literal
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
+from pydantic import Field
 
-from reel.channel import ReelError
-from reel.gates import CrossReviewState, Escalation
+from reel.channel import ReelError, Sha256Hex
 from reel.integrity import ArtifactCopy, DirectoryCopy, read_copy, write_copy
-from reel.pipeline import BLOCKED_FILENAME, RubricSeverities, Severity, relative_path
+from reel.pipeline import BLOCKED_FILENAME, RubricSeverities, Severity, StrictModel, relative_path
 
 # Defaults to tune on real Shorts; making them channel settings needs the owner's approval.
 MAX_REVIEWS = 5
@@ -72,6 +72,67 @@ REVIEW_SCHEMA: dict[str, object] = {
 REVIEW_VALIDATOR = Draft202012Validator(REVIEW_SCHEMA)
 
 
+type Escalation = Literal["round_cap", "run_cap", "no_progress", "cannot_judge", "reviewer_failed"]
+
+ESCALATION_TEXT: dict[Escalation, str] = {
+    "round_cap": f"the cap of {MAX_REVIEWS} reviews was reached",
+    "run_cap": f"the cap of {MAX_RUNS} agent runs was reached",
+    "no_progress": "the same defects came back after a rerun",
+    "cannot_judge": "the reviewer could not judge a required rubric item",
+    "reviewer_failed": "the reviewer failed past its retries",
+}
+
+
+class DefectKey(StrictModel):
+    """A defect as the owner accepts it: by code and whitespace-normalised excerpt."""
+
+    code: str
+    excerpt: str
+
+    def as_list(self) -> list[str]:
+        return [self.code, self.excerpt]
+
+
+class Acceptance(StrictModel):
+    """An owner's `reel approve --accept-defects`, kept with the revision it approved."""
+
+    revision: str
+    reason: str
+    escalation: Escalation | None
+    defects: list[DefectKey] = Field(default_factory=list)
+
+
+class CrossReviewState(StrictModel):
+    """The cross-review loop of one gate cycle (ADR-0017). Only owner actions reset it."""
+
+    # Maker runs caused by a review; separate from `failures` and `review_round`.
+    rounds: int = Field(default=0, ge=0)
+    # Agent runs of the maker and its reviewer in this cycle, retries included.
+    runs: int = Field(default=0, ge=0)
+    # Verdict key of the review that caused the last maker rerun.
+    triggered_by: Sha256Hex | None = None
+    # Why the gate opened with blocking defects open, or without a review.
+    escalation: Escalation | None = None
+    # Set with each round and cleared when the maker's rerun completes, so only that
+    # rerun receives the defects; any other maker run starts a fresh review.
+    round_pending: bool = False
+    # Kept across cycles: an accepted defect raised again costs no round.
+    acceptances: list[Acceptance] = Field(default_factory=list)
+
+    @property
+    def accepted(self) -> tuple[DefectKey, ...]:
+        keys = {(key.code, key.excerpt): key for item in self.acceptances for key in item.defects}
+        return tuple(keys[name] for name in sorted(keys))
+
+    def reset_cycle(self) -> None:
+        """Start a new gate cycle after an owner action, keeping accepted defects."""
+        self.rounds = 0
+        self.runs = 0
+        self.triggered_by = None
+        self.escalation = None
+        self.round_pending = False
+
+
 class InvalidReviewError(ReelError):
     """The review file does not satisfy the cross-review contract."""
 
@@ -95,6 +156,10 @@ class Defect:
         return self.code, normalize_whitespace(self.excerpt), self.target
 
     @property
+    def key(self) -> DefectKey:
+        return DefectKey(code=self.code, excerpt=normalize_whitespace(self.excerpt))
+
+    @property
     def blocking(self) -> bool:
         return self.status == "open" and self.severity != "minor"
 
@@ -114,6 +179,8 @@ class Defect:
 class Review:
     defects: tuple[Defect, ...]
     cannot_judge: tuple[str, ...]
+    # Defects the owner accepted on an earlier revision; they no longer block.
+    accepted: tuple[DefectKey, ...] = ()
 
     @property
     def open_defects(self) -> tuple[Defect, ...]:
@@ -121,7 +188,11 @@ class Review:
 
     @property
     def blocking(self) -> tuple[Defect, ...]:
-        return tuple(defect for defect in self.defects if defect.blocking)
+        return tuple(defect for defect in self.defects if defect.blocking and defect.key not in self.accepted)
+
+    @property
+    def minor(self) -> tuple[Defect, ...]:
+        return tuple(defect for defect in self.open_defects if defect.severity == "minor")
 
     @property
     def verdict_key(self) -> str:
@@ -138,6 +209,7 @@ class ReviewerRun:
     target: str
     # The open defects of the review that caused the last maker rerun, from the second review on.
     previous: tuple[Defect, ...] | None
+    owner_note: str | None = None
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -147,8 +219,12 @@ def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def parse_review(contents: bytes, severities: RubricSeverities) -> Review:
-    """Read a review file against its schema and the rubric's severity table."""
+def parse_review(contents: bytes, severities: RubricSeverities, *, frozen: bool = False) -> Review:
+    """Read a review file against its schema and the rubric's severity table.
+
+    A frozen review was validated against the rubric of its time, which may have
+    changed since; it is read for display without the rubric's rules.
+    """
     try:
         data = loads(contents.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
     except (UnicodeDecodeError, JSONDecodeError) as error:
@@ -162,6 +238,20 @@ def parse_review(contents: bytes, severities: RubricSeverities) -> Review:
     for entry in data["defects"]:
         code = entry["code"]
         fixed = severities.severities.get(code)
+        if frozen:
+            given: Severity | None = entry.get("severity")
+            defects.append(
+                Defect(
+                    code,
+                    given or fixed or "major",
+                    entry["location"],
+                    entry["excerpt"],
+                    entry["suggestion"],
+                    entry["target"],
+                    entry.get("status", "open"),
+                )
+            )
+            continue
         if fixed is None:
             raise InvalidReviewError(
                 f"The review file uses a defect code the rubric does not define: {code!r}."
@@ -287,3 +377,88 @@ def copy_reviewer_inputs(
         write_copy(read_copy(source), target)
         copied_files[name] = target
     return ReviewerInputs(copied_artifacts, copied_files)
+
+
+@dataclass(frozen=True)
+class CrossReviewSummary:
+    """What `reel status` and `reel gate show` report about a gate's cross-review."""
+
+    verdict: Literal["clear", "blocking", "escalated", "not_reviewed", "frozen"]
+    escalation: Escalation | None
+    rounds: int
+    reviews: int
+    runs: int
+    blocking: tuple[Defect, ...] = ()
+    minor: tuple[Defect, ...] = ()
+    cannot_judge: tuple[str, ...] = ()
+    accepted: tuple[Acceptance, ...] = ()
+    error: str | None = None
+
+
+def summarize_cross_review(
+    record: CrossReviewState | None,
+    review: Review | None,
+    severities: RubricSeverities | None,
+    *,
+    frozen: bool = False,
+) -> CrossReviewSummary:
+    """Summarise a gate's cross-review from its record and its current review, if any."""
+    record = record or CrossReviewState()
+    escalation = record.escalation
+    if escalation is not None:
+        verdict: Literal["clear", "blocking", "escalated", "not_reviewed", "frozen"] = "escalated"
+    elif review is None:
+        verdict = "not_reviewed"
+    elif frozen:
+        verdict = "frozen"
+    else:
+        verdict = "blocking" if review.blocking else "clear"
+    reviews = record.rounds + (1 if review is not None else 0)
+    unjudged = review.cannot_judge if review is not None else ()
+    required = severities.required if severities is not None else []
+    return CrossReviewSummary(
+        verdict,
+        escalation,
+        record.rounds,
+        reviews,
+        record.runs,
+        review.blocking if review is not None else (),
+        review.minor if review is not None else (),
+        tuple(f"{item} (required)" if item in required else item for item in unjudged),
+        tuple(record.acceptances),
+    )
+
+
+def describe_defect(defect: Defect) -> str:
+    return f"[{defect.severity}] {defect.code} at {defect.location}: {defect.excerpt!r} - {defect.suggestion}"
+
+
+def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> list[str]:
+    """Format a cross-review summary; minor defects only in the detailed view."""
+    if summary.error is not None:
+        return [f"Cross-review: cannot read the review: {summary.error}"]
+    if summary.escalation is not None:
+        verdict = f"waiting for the owner, {ESCALATION_TEXT[summary.escalation]} ({summary.escalation})"
+    else:
+        verdict = {
+            "clear": "clear",
+            "blocking": "blocking defects open; the stage runs again",
+            "not_reviewed": "not reviewed yet",
+            "escalated": "waiting for the owner",
+            "frozen": "frozen while the gate is approved",
+        }[summary.verdict]
+    lines = [
+        f"Cross-review: {verdict}",
+        f"Review rounds: {summary.rounds}/{MAX_ROUNDS}, reviews: {summary.reviews}/{MAX_REVIEWS}, "
+        f"agent runs: {summary.runs}/{MAX_RUNS}",
+    ]
+    lines.extend(f"Blocking defect: {describe_defect(defect)}" for defect in summary.blocking)
+    if detailed:
+        lines.extend(f"Minor defect: {describe_defect(defect)}" for defect in summary.minor)
+    lines.extend(f"Cannot judge: {item}" for item in summary.cannot_judge)
+    for acceptance in summary.accepted:
+        for key in acceptance.defects:
+            lines.append(f"Accepted by owner: {key.code} {key.excerpt!r} ({acceptance.reason})")
+        if not acceptance.defects:
+            lines.append(f"Accepted by owner: {acceptance.escalation} ({acceptance.reason})")
+    return lines

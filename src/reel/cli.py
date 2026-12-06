@@ -5,6 +5,7 @@ from click.core import Context
 
 from reel import __version__
 from reel.channel import ReelError, find_channel, init_channel
+from reel.cross_review import describe_cross_review
 from reel.gates import GateReview
 from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
@@ -142,6 +143,9 @@ def show_review(review: GateReview, *, detailed: bool = False) -> None:
         click.echo(f"Review issue: {review.error}")
     if review.note:
         click.echo(f"Last rejection: {review.note}")
+    if review.cross_review is not None:
+        for line in describe_cross_review(review.cross_review, detailed=detailed):
+            click.echo(f"  {line}")
 
 
 @main.group()
@@ -161,9 +165,13 @@ def show_pipeline_gate(video: str, gate_id: str | None) -> None:
 @click.argument("video")
 @click.argument("gate_id", metavar="GATE")
 @click.argument("revision")
-def approve(video: str, gate_id: str, revision: str) -> None:
+@click.option("--accept-defects", is_flag=True, help="Approve despite the open review issues shown.")
+@click.option("--reason", help="Why the open review issues are accepted; required with --accept-defects.")
+def approve(video: str, gate_id: str, revision: str, accept_defects: bool, reason: str | None) -> None:
     """Approve the exact revision shown for the waiting gate."""
-    decide_gate(find_channel(), video, gate_id, revision, show_warning)
+    if accept_defects != (reason is not None):
+        raise click.UsageError("--accept-defects and --reason must be given together.")
+    decide_gate(find_channel(), video, gate_id, revision, show_warning, accept_reason=reason)
     click.echo(f"Approved gate {gate_id!r}. Run reel tick to continue.")
 
 

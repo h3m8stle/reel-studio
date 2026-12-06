@@ -424,7 +424,8 @@ def test_blocking_defects_rerun_the_maker_until_the_review_is_clear(channel, tmp
 
     record = cross_review(channel)
     assert (record.rounds, record.runs, record.escalation) == (1, 4, None)
-    assert record.triggered_by is not None
+    # A clear review ends the run of rounds, so the next review starts afresh.
+    assert (record.triggered_by, record.round_pending) == (None, False)
     assert '"cross_review"' in (video / "state.json").read_text()
     assert status_lines(runner)["script-review (write)"] == "waiting"
 
@@ -433,7 +434,8 @@ def test_blocking_defects_rerun_the_maker_until_the_review_is_clear(channel, tmp
     assert len(adapter.calls) == 4
     approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
     assert approved.exit_code == 0, approved.output
-    assert cross_review(channel) is None
+    record = cross_review(channel)
+    assert (record.rounds, record.runs, record.triggered_by, record.acceptances) == (0, 0, None, [])
     finished = runner.invoke(main, ["tick", "rain"])
     assert "is complete" in finished.output, finished.output
     assert len(adapter.calls) == 4
@@ -651,3 +653,396 @@ def test_a_command_maker_receives_defects_as_a_file(channel, tmp_path, monkeypat
     assert adapter.calls == ["reviewer", "reviewer"]
     record = cross_review(channel)
     assert (record.rounds, record.runs) == (1, 2)
+
+
+def gate_output(runner):
+    result = runner.invoke(main, ["gate", "show", "rain", "script-review"])
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def status_output(runner):
+    result = runner.invoke(main, ["status", "rain"])
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def reach_no_progress(tmp_path, adapter, drafts=None):
+    adapter.drafts = drafts or ["A script about rain.\n"]
+    adapter.review_for = lambda number, copies: {"defects": [defect()]}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert cross_review(adapter.video.parent.parent).escalation == "no_progress"
+    return runner
+
+
+def test_status_and_gate_show_report_the_review_and_the_cap_it_reached(
+    channel, tmp_path, review_pack, adapter
+):
+    adapter.drafts = [f"A script about rain, draft {number}.\n" for number in range(1, 9)]
+
+    def review_for(number, copies):
+        # The minor typo stays open; each blocker is fixed and a new one found.
+        carried = [
+            {**item, "status": "open" if item["code"] == "typo" else "resolved"}
+            for item in previous_defects(copies)
+        ]
+        found = [defect(excerpt=f"draft {number}")]
+        if number == 1:
+            found.append(defect("typo", "script"))
+        return {"defects": [*carried, *found]}
+
+    adapter.review_for = review_for
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+
+    status = status_output(runner)
+    assert "Cross-review: waiting for the owner, the cap of 5 reviews was reached (round_cap)" in status
+    assert "Review rounds: 4/4, reviews: 5/5, agent runs: 10/12" in status
+    assert "Blocking defect: [blocker] factual-error at line 1: 'draft 5' - Fix factual-error." in status
+    assert "Minor defect" not in status
+    shown = gate_output(runner)
+    assert "Revision: " in shown
+    assert "Minor defect: [minor] typo at line 1: 'script' - Fix typo." in shown
+
+
+def test_an_escalated_gate_is_approved_only_by_accepting_its_defects(channel, tmp_path, review_pack, adapter):
+    runner = reach_no_progress(tmp_path, adapter)
+    revision = shown_revision(runner)
+
+    plain = runner.invoke(main, ["approve", "rain", "script-review", revision])
+    assert plain.exit_code == 1
+    assert "has open review issues: no_progress" in plain.output
+    assert "--accept-defects" in plain.output
+    unexplained = runner.invoke(main, ["approve", "rain", "script-review", revision, "--accept-defects"])
+    assert unexplained.exit_code == 2
+    assert "--accept-defects and --reason must be given together" in unexplained.output
+    blank = runner.invoke(
+        main, ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", " "]
+    )
+    assert blank.exit_code == 1
+
+    accepted = runner.invoke(
+        main,
+        ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "The source says so."],
+    )
+    assert accepted.exit_code == 0, accepted.output
+    record = cross_review(channel)
+    assert (record.rounds, record.runs, record.escalation, record.triggered_by) == (0, 0, None, None)
+    [acceptance] = record.acceptances
+    assert acceptance.reason == "The source says so."
+    assert acceptance.escalation == "no_progress"
+    assert [key.as_list() for key in acceptance.defects] == [["factual-error", "about rain"]]
+    gate = VideoState.load(channel / "videos/rain").gates["script-review"]
+    # The accepted defects are part of the approved revision.
+    assert gate.approved_revision == acceptance.revision != revision
+    shown = gate_output(runner)
+    assert "script-review (write): approved" in shown
+    assert "Accepted by owner: factual-error 'about rain' (The source says so.)" in shown
+
+    finished = runner.invoke(main, ["tick", "rain"])
+    assert "is complete" in finished.output, finished.output
+
+
+def test_an_accepted_defect_raised_again_on_a_later_revision_costs_no_round(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = reach_no_progress(
+        tmp_path, adapter, ["A script about rain.\n", "A script about rain.\n", "So much rain, about rain.\n"]
+    )
+    accepted = runner.invoke(
+        main,
+        ["approve", "rain", "script-review", shown_revision(runner), "--accept-defects", "--reason", "Fine."],
+    )
+    assert accepted.exit_code == 0, accepted.output
+    calls = len(adapter.calls)
+
+    (review_pack / "write.md").write_text("Write a wetter script.\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'script-review'" in result.output
+    assert adapter.calls[calls:] == ["maker", "reviewer"]
+    record = cross_review(channel)
+    assert (record.rounds, record.escalation) == (0, None)
+    shown = gate_output(runner)
+    assert "Cross-review: clear" in shown
+    assert "Blocking defect" not in shown
+    assert "Accepted by owner: factual-error 'about rain' (Fine.)" in shown
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+
+@pytest.mark.parametrize("escalation", ["reviewer_failed", "cannot_judge"])
+def test_a_gate_without_a_usable_review_needs_accept_defects(
+    channel, tmp_path, review_pack, adapter, escalation
+):
+    if escalation == "reviewer_failed":
+        set_max_retries(channel, 0)
+        adapter.mode = "exit"
+    else:
+        adapter.review_for = lambda number, copies: {
+            "defects": [],
+            "cannot_judge": [{"item": "sources", "reason": "No access."}],
+        }
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    runner.invoke(main, ["tick", "rain"])
+    waiting = runner.invoke(main, ["tick", "rain"])
+    assert "Waiting for gate 'script-review'" in waiting.output, waiting.output
+    shown = gate_output(runner)
+    assert f"({escalation})" in shown
+    if escalation == "cannot_judge":
+        assert "Cannot judge: sources (required)" in shown
+    revision = shown_revision(runner)
+
+    plain = runner.invoke(main, ["approve", "rain", "script-review", revision])
+    assert plain.exit_code == 1
+    assert f"has open review issues: {escalation}" in plain.output
+    accepted = runner.invoke(
+        main,
+        ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "Checked by hand."],
+    )
+    assert accepted.exit_code == 0, accepted.output
+    [acceptance] = cross_review(channel).acceptances
+    assert (acceptance.escalation, acceptance.defects) == (escalation, [])
+    assert f"Accepted by owner: {escalation} (Checked by hand.)" in gate_output(runner)
+    finished = runner.invoke(main, ["tick", "rain"])
+    assert "is complete" in finished.output, finished.output
+
+
+def test_accept_defects_is_refused_for_a_clear_review(channel, tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    result = runner.invoke(
+        main,
+        ["approve", "rain", "script-review", shown_revision(runner), "--accept-defects", "--reason", "x"],
+    )
+    assert result.exit_code == 1
+    assert "has no review issues to accept" in result.output
+
+
+def test_a_running_stage_cannot_accept_defects(channel, tmp_path, monkeypatch, review_pack, adapter):
+    runner = reach_no_progress(tmp_path, adapter)
+    revision = shown_revision(runner)
+    monkeypatch.setenv("REEL_IN_STAGE", "1")
+    args = ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "Looks fine."]
+    result = runner.invoke(main, args)
+    assert result.exit_code == 1
+    assert "Cannot approve a gate from inside a Reel stage" in result.output
+    rejected = runner.invoke(main, ["reject", "rain", "script-review", revision, "--note", "Redo."])
+    assert rejected.exit_code == 1
+    assert "Cannot reject a gate from inside a Reel stage" in rejected.output
+    assert cross_review(channel).escalation == "no_progress"
+
+
+def test_reject_resets_the_loop_and_its_note_outranks_the_rubric(channel, tmp_path, review_pack, adapter):
+    adapter.drafts = ["A script about rain.\n", "A script about rain.\n", "A script about storms.\n"]
+    adapter.review_for = lambda number, copies: {"defects": [defect()]} if number == 1 else {"defects": []}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert cross_review(channel).escalation == "no_progress"
+
+    note = "Make it about storms."
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", shown_revision(runner), "--note", note]
+    )
+    assert rejected.exit_code == 0, rejected.output
+    record = cross_review(channel)
+    assert (record.rounds, record.runs, record.triggered_by, record.escalation) == (0, 0, None, None)
+
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer"]
+    assert note in adapter.maker_prompts[-1]
+    review_prompt = adapter.reviews[-1].prompt
+    assert f"the owner's note wins.\nOwner's rejection note:\n{note}" in review_prompt
+    assert "Owner's rejection note" not in adapter.reviews[0].prompt
+    record = cross_review(channel)
+    assert (record.rounds, record.runs, record.escalation) == (0, 2, None)
+
+
+def test_an_approved_gate_freezes_its_review(channel, tmp_path, review_pack, adapter):
+    adapter.review_for = lambda number, copies: {"defects": [defect("typo", "script")]}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    (review_pack / "rubric.md").write_text("Judge harder.\n")
+    stages = [maker_stage(), reviewer_stage(), finish_stage()]
+    stages[1]["model"] = "stricter-reviewer"
+    write_pack(channel, stages)
+    lines = status_lines(runner)
+    assert lines["check-script"] == "complete — Frozen while gate 'script-review' is approved."
+    assert lines["script-review (write)"] == "approved"
+    assert "Minor defect: [minor] typo" in gate_output(runner)
+
+    finished = runner.invoke(main, ["tick", "rain"])
+    assert "is complete" in finished.output, finished.output
+    assert adapter.calls == ["maker", "reviewer"]
+    assert status_lines(runner)["script-review (write)"] == "approved"
+
+    # Changing the reviewed artifact still changes the revision.
+    (channel / "videos/rain/artifacts/write/script.md").write_text("Edited by hand.\n")
+    assert status_lines(runner)["script-review (write)"] != "approved"
+
+
+def approve_reviewer_failure(channel, tmp_path, adapter):
+    set_max_retries(channel, 0)
+    adapter.mode = "exit"
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    runner.invoke(main, ["tick", "rain"])
+    waiting = runner.invoke(main, ["tick", "rain"])
+    assert "Waiting for gate 'script-review'" in waiting.output, waiting.output
+    args = [
+        "approve",
+        "rain",
+        "script-review",
+        shown_revision(runner),
+        "--accept-defects",
+        "--reason",
+        "By hand.",
+    ]
+    accepted = runner.invoke(main, args)
+    assert accepted.exit_code == 0, accepted.output
+    return runner
+
+
+def test_an_approved_gate_without_a_promoted_review_reports_it_as_not_reviewed(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = approve_reviewer_failure(channel, tmp_path, adapter)
+
+    status = status_output(runner)
+    assert "blocked" not in status
+    assert status_lines(runner)["check-script"].startswith("failed")
+    assert "script-review (write): approved" in status
+    shown = gate_output(runner)
+    assert "Cross-review: not reviewed yet" in shown
+    assert "cannot read the review" not in shown
+
+
+def test_a_tick_after_accepting_a_reviewer_failure_keeps_the_approval(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = approve_reviewer_failure(channel, tmp_path, adapter)
+
+    finished = runner.invoke(main, ["tick", "rain"])
+    assert "is complete" in finished.output, finished.output
+    assert adapter.calls == ["maker", "reviewer"]
+    assert cross_review(channel).escalation is None
+    assert status_lines(runner)["script-review (write)"] == "approved"
+
+
+@pytest.mark.parametrize(
+    "severities",
+    [
+        "severities:\n  factual-error: blocker\n",
+        "severities:\n  factual-error: blocker\n  typo: major\n",
+    ],
+)
+def test_rubric_edits_after_approval_leave_the_frozen_review_readable(
+    channel, tmp_path, review_pack, adapter, severities
+):
+    adapter.review_for = lambda number, copies: {"defects": [defect("typo", "script", severity="minor")]}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    (review_pack / "severities.yaml").write_text(severities)
+    status = status_output(runner)
+    assert "blocked" not in status
+    assert status_lines(runner)["check-script"].startswith("complete")
+    assert "script-review (write): approved" in status
+    shown = gate_output(runner)
+    assert "Cross-review: frozen while the gate is approved" in shown
+    assert "[minor] typo at line 1: 'script'" in shown
+    assert "cannot read the review" not in shown
+
+
+def test_a_review_after_a_clear_verdict_starts_afresh(channel, tmp_path, review_pack, adapter):
+    adapter.drafts = [
+        "A script about rain.\n",
+        "A script about storms.\n",
+        "A script about storms, retold.\n",
+        "A script about storms, retold well.\n",
+    ]
+    reviews = {
+        1: {"defects": [defect()]},
+        2: {"defects": [defect(status="resolved")]},
+        3: {"defects": [defect("weak-hook", "retold")]},
+        4: {"defects": [defect("weak-hook", "retold", status="resolved")]},
+    }
+    adapter.review_for = lambda number, copies: reviews[number]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert cross_review(channel).triggered_by is None
+
+    # A new brief reruns the maker for a reason other than a review.
+    (channel / "videos/rain/brief.md").write_text("Make a scene about storms.\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'script-review'" in result.output
+    assert "previous_defects" not in adapter.reviews[2].context
+    assert "previous_defects" in adapter.reviews[3].context
+    assert adapter.calls == ["maker", "reviewer"] * 4
+    assert cross_review(channel).rounds == 2
+
+
+def test_a_maker_rerun_unrelated_to_a_review_does_not_continue_the_last_round(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = reach_no_progress(
+        tmp_path, adapter, ["A script about rain.\n", "A script about rain.\n", "More about rain.\n"]
+    )
+    assert cross_review(channel).triggered_by is not None
+
+    (channel / "videos/rain/brief.md").write_text("Make a longer scene about rain.\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    # A fresh review of the new script: its blocker sends the maker back once more.
+    assert "previous_defects" not in adapter.reviews[1].context
+    assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer", "maker"]
+    record = cross_review(channel)
+    assert (record.rounds, record.escalation) == (2, "no_progress")
+    assert "Reviewer's blocking defects" not in adapter.maker_prompts[2]
+
+
+def test_an_unreadable_previous_review_after_a_rubric_change_is_reviewed_afresh(
+    channel, tmp_path, monkeypatch, review_pack, adapter
+):
+    adapter.drafts = ["A script about rain.\n", "A script about storms.\n"]
+    adapter.review_for = lambda number, copies: {"defects": [defect()]} if number == 1 else {"defects": []}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    save = VideoState.save
+
+    def interrupt(state, path):
+        save(state, path)
+        record = state.gates["script-review"].cross_review if "script-review" in state.gates else None
+        if record is not None and record.rounds == 1 and state.stages["write"].status == "pending":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VideoState, "save", interrupt)
+        assert runner.invoke(main, ["tick", "rain"]).exit_code == 1
+
+    # The rubric drops the code the last review used, so that review no longer parses.
+    (review_pack / "severities.yaml").write_text("severities:\n  typo: minor\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'script-review'" in result.output
+    assert "is reviewed afresh" in result.output
+    assert "Reviewer's blocking defects" not in adapter.maker_prompts[1]
+    assert "previous_defects" not in adapter.reviews[1].context
+    assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"]

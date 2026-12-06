@@ -98,6 +98,8 @@ class ReviewedOutput:
 
     defects_json: str
     paths: dict[str, Path]
+    # The owner's rejection note of this gate cycle, which outranks the defects.
+    owner_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,8 @@ class ReviewTask:
 
     target: str
     previous_defects: Path | None
+    # The owner's rejection note of this gate cycle, which outranks the rubric.
+    owner_note: str | None = None
 
 
 def agent_prompt(
@@ -144,6 +148,12 @@ def agent_prompt(
             "(`open` or `resolved`). List each rubric item you cannot judge as "
             '{"item": ..., "reason": ...} instead of guessing. The file has no verdict.\n\n'
         )
+        if review_task.owner_note is not None:
+            review += (
+                "The owner rejected an earlier version with the note below. Where it and the "
+                "rubric disagree, the owner's note wins.\n"
+                f"Owner's rejection note:\n{review_task.owner_note}\n\n"
+            )
         if review_task.previous_defects is not None:
             context["previous_defects"] = str(review_task.previous_defects)
             review += (
@@ -177,6 +187,11 @@ def agent_prompt(
             f"Previous output paths (JSON):\n{dumps(paths, ensure_ascii=False, indent=2)}\n"
             f"Reviewer's blocking defects (JSON):\n{reviewed.defects_json}"
         )
+        if reviewed.owner_note is not None:
+            prompt += (
+                "Where the defects and the owner's rejection note disagree, the owner's note wins.\n"
+                f"Owner's rejection note:\n{reviewed.owner_note}\n"
+            )
     return prompt
 
 
