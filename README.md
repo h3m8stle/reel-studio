@@ -57,16 +57,34 @@ name with its pack, as in `demo.text`. A `command` stage declares its argument l
 any pack files it `uses`, the named artifacts it `needs` and the artifacts it
 `produces`. The harness runs the command in the pack directory. It provides the
 brief path in `REEL_BRIEF`, a JSON object mapping declared inputs to absolute paths
-in `REEL_INPUTS` and a staging directory in `REEL_STAGING`. The stage writes its
-declared output paths relative to staging. After a successful command with every
+in `REEL_INPUTS` and a staging directory in `REEL_STAGING`. Declare `brief` under
+`needs` when a command reads the brief. The stage writes its declared output
+paths relative to staging. After a successful command with every
 declared artifact present, the harness runs the applicable checks before promoting
 the artifact set as one directory.
 
 A failed stage stops the current tick. Run `reel tick` again to retry it up to
 `max_retries` times, which defaults to two retries after the first attempt.
-After an interruption, tick restarts the interrupted stage and keeps completed
-stages. If the interrupted tick's command is still running, wait for it to exit
-before retrying. Each video records its progress in `state.json`.
+A change to the failed attempt's fingerprint starts a fresh set of attempts,
+even if the stage has never completed. After an interruption, tick restarts the
+interrupted stage and keeps completed stages. If the interrupted tick's command
+is still running, wait for it to exit before retrying. Each video records its
+progress in `state.json`.
+
+A stage can list video parameter names under `params` in `pack.yaml`. Set their
+values under `params` in the video's `video.yaml`. Values can be strings,
+booleans, numbers, or null. The command receives only the keys it declared as
+a JSON object in `REEL_PARAMS`. A declared key with no value stops the tick before
+that stage starts.
+
+`reel status` reports `stale` when a completed stage's own fingerprint has changed.
+It reports `waiting` for completed stages whose upstream outputs are pending.
+Before each run, `reel tick` captures the stage declaration, the contents of its
+`uses` files, its declared input artifact hashes, and the values of the parameters
+it reads in a fingerprint.
+A previously completed stage without a fingerprint runs once to record it.
+After a rerun, stages that consume unchanged artifact contents can reuse their
+existing outputs.
 
 ## Check staged artifacts
 
@@ -109,21 +127,24 @@ the gate you name, with its artifact paths and review revision when available.
 Inspect the artifacts and pass the revision shown by `gate show` to
 `reel approve VIDEO GATE REVISION`. If you edit an artifact, run `gate show` again
 for the new revision. Approval runs only applicable blocking checks with
-missing or outdated results. A failed check leaves the gate waiting. After an
-approval, run `reel tick VIDEO` to continue.
+missing or outdated results. A failed check leaves the gate waiting. A changed
+artifact revision needs approval again even if a later stage has already run.
+When a rerun produces the same approved revision, the existing approval still
+applies. After an approval, run `reel tick VIDEO` to continue.
 
 Use `reel reject VIDEO GATE REVISION --note "Describe what to change"` to record
 feedback and return the producing stage for another attempt. The next tick
 preserves the official artifacts until the replacement passes its checks and is
 promoted. The gate then opens a new review round.
 
-If an approved artifact goes missing after a later stage starts, tick requires
-the approved artifact to be restored before continuing. You can also start a
-new video to produce a replacement.
+If an approved artifact goes missing after a later stage starts and its producing
+stage still has the same fingerprint, restore the approved artifact before
+continuing. A stale producing stage can create a replacement through the usual
+staging and review process.
 
-Video state keeps schema version 1 with optional gate records. This release
-can read videos created before gates. Earlier releases cannot read state
-once a gate decision or approval error has been recorded.
+Video state keeps schema version 1 with optional gate and fingerprint records.
+This release can read videos created before gates. An older release that
+predates fingerprints cannot read state written by this release.
 
 ## Development
 

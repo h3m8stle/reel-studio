@@ -299,15 +299,17 @@ exit 7
 def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, monkeypatch, lower_retry_limit):
     runner = CliRunner()
     start_video(tmp_path, runner)
-    script = channel / "packs/demo/write.sh"
+    # Vary the command outcome while keeping the stage fingerprint unchanged.
+    (channel / "packs/demo/write.sh").write_text(
+        '[ -n "${REEL_TEST_OUTPUT:-}" ] || exit 7\n'
+        'printf "%s\\n" "$REEL_TEST_OUTPUT" > "$REEL_STAGING/script.md"\n'
+    )
     if lower_retry_limit:
-        script.write_text("exit 7\n")
-        failed = runner.invoke(main, ["tick", "rain"])
+        failed = runner.invoke(main, ["tick", "rain"], env={"REEL_TEST_OUTPUT": None})
         assert failed.exit_code == 1
         assert "Command exited with status 7" in failed.output
 
     artifact = channel / "videos/rain/artifacts/write/script.md"
-    script.write_text('echo "first output" > "$REEL_STAGING/script.md"\n')
     save = VideoState.save
 
     def interrupt_completion(state, video):
@@ -317,13 +319,12 @@ def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, mo
 
     with monkeypatch.context() as patch:
         patch.setattr(VideoState, "save", interrupt_completion)
-        interrupted = runner.invoke(main, ["tick", "rain"])
+        interrupted = runner.invoke(main, ["tick", "rain"], env={"REEL_TEST_OUTPUT": "first output"})
     assert interrupted.exit_code == 1
     assert "Aborted" in interrupted.output
     assert artifact.read_text() == "first output\n"
     assert "write: running" in runner.invoke(main, ["status", "rain"]).output
 
-    script.write_text('echo "replacement output" > "$REEL_STAGING/script.md"\n')
     if lower_retry_limit:
         set_max_retries(channel, 0)
 
@@ -335,7 +336,7 @@ def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, mo
         assert not artifact.parent.exists()
         set_max_retries(channel, 1)
 
-    resumed = runner.invoke(main, ["tick", "rain"])
+    resumed = runner.invoke(main, ["tick", "rain"], env={"REEL_TEST_OUTPUT": "replacement output"})
 
     assert resumed.exit_code == 0, resumed.output
     assert artifact.read_text() == "replacement output\n"
@@ -357,6 +358,8 @@ def test_tick_resumes_an_interrupted_stage_and_keeps_completed_predecessors(chan
             path: final.txt
 """
         )
+    with (pack / "write.sh").open("a") as stream:
+        stream.write("printf . >> write-runs\n")
     finish = pack / "finish.py"
     finish.write_text(
         """\
@@ -392,7 +395,6 @@ if not marker.exists():
     assert "finish: running" in before.output
     assert not (channel / "videos/rain/artifacts/finish").exists()
 
-    (pack / "write.sh").write_text("exit 99\n")
     finish.write_text(
         """\
 import json
@@ -408,6 +410,7 @@ Path(os.environ["REEL_STAGING"], "final.txt").write_text(source.read_text() + "D
     resumed = runner.invoke(main, ["tick", "rain"])
 
     assert resumed.exit_code == 0, resumed.output
+    assert (pack / "write-runs").read_text() == "."
     final = channel / "videos/rain/artifacts/finish/final.txt"
     assert final.read_text() == "Make a scene about rain.\nDone.\n"
     after = runner.invoke(main, ["status", "rain"])
@@ -597,7 +600,7 @@ def test_tick_blocks_promotion_when_a_pack_check_rejects_staged_artifact(channel
 
 
 def rerun_stage(video, name="write"):
-    # Issue #19 supplies stage invalidation. Seed eligibility while preserving official hashes.
+    # Force a check to run again even if the stage fingerprint is unchanged.
     path = video / "state.json"
     state = json.loads(path.read_text())
     state["stages"][name]["status"] = "pending"

@@ -88,6 +88,7 @@ class Stage(StrictModel):
     command: list[str] = Field(min_length=1)
     uses: list[str] = Field(default_factory=list)
     needs: list[Name] = Field(default_factory=list)
+    params: list[Name] = Field(default_factory=list)
     produces: dict[Name, Artifact] = Field(min_length=1)
 
 
@@ -109,9 +110,7 @@ class Pipeline(StrictModel):
             if not stage.command[0] or any("\x00" in argument for argument in stage.command):
                 raise ReelError(f"Stage {stage.id!r} has an invalid command.")
             for name in stage.uses:
-                used_file = pack_dir / relative_path(name)
-                if not used_file.is_file() or not used_file.resolve().is_relative_to(pack_dir.resolve()):
-                    raise ReelError(f"Stage {stage.id!r} uses missing or invalid file {name!r}.")
+                resolve_used_file(pack_dir, f"Stage {stage.id!r}", name)
 
             output_paths: list[Path] = []
             for name, artifact in stage.produces.items():
@@ -223,6 +222,18 @@ def relative_path(value: str) -> Path:
     if path.is_absolute() or not path.parts or ".." in path.parts or invalid_character:
         raise ReelError(f"Expected a relative path inside its directory, got {value!r}.")
     return path
+
+
+def resolve_used_file(pack_dir: Path, owner: str, name: str) -> Path:
+    used_file = pack_dir / relative_path(name)
+    message = f"{owner} uses missing or invalid file {name!r}."
+    try:
+        resolved = used_file.resolve()
+    except RuntimeError as error:
+        raise ReelError(message) from error
+    if not resolved.is_relative_to(pack_dir.resolve()) or not resolved.is_file():
+        raise ReelError(message)
+    return resolved
 
 
 def load_pack(pack_dir: Path) -> Pack:

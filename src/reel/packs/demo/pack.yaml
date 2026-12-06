@@ -5,6 +5,7 @@ pipelines:
         executor: command
         command: [sh, write.sh]
         uses: [write.sh]
+        needs: [brief]
         produces:
           script:
             path: script.md

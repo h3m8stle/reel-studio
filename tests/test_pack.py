@@ -180,7 +180,7 @@ pipelines:
     assert (channel / "packs/demo/icon.bin").read_bytes() == b"\x00\x09\x09"
     assert (channel / "packs/demo/write.sh").stat().st_mode & 0o100
     assert (channel / "videos/v1/state.json").read_bytes() == state_before
-    assert "write: complete" in runner.invoke(main, ["status", "v1"]).output
+    assert "write: stale" in runner.invoke(main, ["status", "v1"]).output
 
 
 def test_pack_update_preserves_local_edits_across_three_hash_states_until_forced(tmp_path, monkeypatch):
