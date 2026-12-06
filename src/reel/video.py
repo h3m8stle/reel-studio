@@ -16,6 +16,7 @@ from pydantic import Field, ValidationError
 from reel.artifacts import Promotion, discard_artifacts, inspect_artifacts, snapshot_artifacts
 from reel.channel import G1Revision, Name, ReelError, channel_path, open_directory_nofollow, validate_name
 from reel.checks import BlockingCheckError, CheckResult, StageChecks
+from reel.gates import GateRejection, GateReview, GateState, check_reviewed_artifacts, review_gate
 from reel.pipeline import (
     ChannelSettings,
     Config,
@@ -25,7 +26,8 @@ from reel.pipeline import (
     declared_checks,
     load_pipeline,
 )
-from reel.positioning import IN_STAGE_ENV, active_g1_revision
+from reel.positioning import active_g1_revision
+from reel.stage_environment import IN_STAGE_ENV, require_outside_stage
 from reel.storage import write_atomically
 
 
@@ -41,10 +43,12 @@ class StageState(StrictModel):
 
 
 class VideoState(StrictModel):
+    # Gate records are optional for videos created before pipeline gates.
     schema_version: Literal[1]
     g1_revision: G1Revision | None = None
     stages: dict[Name, StageState]
     check_results: dict[str, CheckResult] = Field(default_factory=dict)
+    gates: dict[Name, GateState] = Field(default_factory=dict)
 
     @classmethod
     def load(cls, video: Path) -> Self:
@@ -62,6 +66,8 @@ class VideoState(StrictModel):
             exclude.add("g1_revision")
         if not self.check_results:
             exclude.add("check_results")
+        if not self.gates:
+            exclude.add("gates")
         contents = self.model_dump_json(indent=2, exclude=exclude) + "\n"
         write_atomically(video / "state.json", contents.encode("utf-8"), staging=staging)
 
@@ -122,13 +128,20 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
 
 def find_video(root: Path, name: str) -> Path:
     video = video_path(root, name)
+    if video.is_symlink():
+        raise ReelError(f"Video {name!r} must not use a symbolic link.")
     if not video.is_dir():
         raise ReelError(f"Unknown video {name!r}.")
     return video
 
 
-def video_status(root: Path, name: str) -> dict[str, StageState]:
-    return VideoState.load(find_video(root, name)).stages
+def video_pipeline(root: Path, video: Path, state: VideoState, *, validate_checks: bool) -> ResolvedPipeline:
+    pipeline = load_pipeline(
+        root, VideoSettings.read(video / "video.yaml").pipeline, validate_checks=validate_checks
+    )
+    if set(state.stages) != {stage.id for stage in pipeline.stages}:
+        raise ReelError("The pipeline's stages do not match this video's recorded state.")
+    return pipeline
 
 
 def video_uses_pack(video_dir: Path, pack: str) -> bool:
@@ -192,38 +205,158 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
                 close(fd)
 
 
-def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> None:
+def stage_gate_review(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, index: int, *, reachable: bool = True
+) -> GateReview | None:
+    stage = pipeline.stages[index]
+    if stage.gate is None:
+        return None
+    downstream_started = any(
+        state.stages[later.id].status != "pending" for later in pipeline.stages[index + 1 :]
+    )
+    return review_gate(
+        video,
+        stage,
+        state.gates.get(stage.gate, GateState()),
+        complete=state.stages[stage.id].status == "complete",
+        reachable=reachable,
+        downstream_started=downstream_started,
+    )
+
+
+def gate_reviews(video: Path, pipeline: ResolvedPipeline, state: VideoState) -> Iterator[GateReview]:
+    reachable = True
+    for index, stage in enumerate(pipeline.stages):
+        review = stage_gate_review(video, pipeline, state, index, reachable=reachable)
+        if review is not None:
+            yield review
+            reachable = reachable and review.status == "approved"
+        else:
+            reachable = reachable and state.stages[stage.id].status == "complete"
+
+
+def video_gate_reviews(root: Path, video: Path, state: VideoState) -> Iterator[GateReview]:
+    with shared_packs_lock(root):
+        pipeline = video_pipeline(root, video, state, validate_checks=False)
+    yield from gate_reviews(video, pipeline, state)
+
+
+def video_status(root: Path, name: str) -> tuple[dict[str, StageState], Iterator[GateReview]]:
     video = find_video(root, name)
+    state = VideoState.load(video)
+    return state.stages, video_gate_reviews(root, video, state)
+
+
+def show_gate(root: Path, name: str, gate: str | None) -> GateReview:
+    _, reviews = video_status(root, name)
+    for review in reviews:
+        if review.id == gate or (gate is None and review.is_active):
+            return review
+    if gate is None:
+        raise ReelError(f"Video {name!r} has no gate waiting for review.")
+    raise ReelError(f"Unknown gate {gate!r} for video {name!r}.")
+
+
+@contextmanager
+def lock_video(video: Path) -> Iterator[int]:
     staging = video / ".staging"
-    if staging.is_symlink():
-        raise ReelError("Video staging must not use a symbolic link.")
+    lock_path = staging / "tick.lock"
+    if staging.is_symlink() or lock_path.is_symlink():
+        raise ReelError("Video staging and its lock must not use a symbolic link.")
     staging.mkdir(exist_ok=True)
-    with (staging / "tick.lock").open("a") as lock:
+    with lock_path.open("a") as lock:
         try:
             flock(lock, LOCK_EX | LOCK_NB)
         except BlockingIOError as error:
-            raise ReelError(f"Video {name!r} is already running.") from error
+            raise ReelError(f"Video {video.name!r} is already running.") from error
         interrupted = False
         try:
-            state = VideoState.load(video)
-            recover_promotions(video, state)
-            settings = ChannelSettings.read(root / "channel.yaml")
-            pipeline = load_pipeline(root, VideoSettings.read(video / "video.yaml").pipeline)
-            channel_checks = declared_checks(root, "channel", settings.checks)
-            for check in channel_checks:
-                check.validate()
-            checks = StageChecks(
-                root, pipeline.pack_dir, (*channel_checks, *pipeline.checks), state.check_results
-            )
-            run_pipeline(video, pipeline, state, settings.max_retries, lock.fileno(), checks, warn)
+            yield lock.fileno()
         except KeyboardInterrupt:
             interrupted = True
             raise
         finally:
-            # Release inherited copies after the stage commands have exited. On interruption,
-            # a command may still be using staging, so let it release the lock on exit.
+            # An interrupted command can still be using staging with the inherited lock.
             if not interrupted:
                 flock(lock, LOCK_UN)
+
+
+def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> str | None:
+    video = find_video(root, name)
+    with lock_video(video) as lock_fd:
+        state = VideoState.load(video)
+        recover_promotions(video, state)
+        settings = ChannelSettings.read(root / "channel.yaml")
+        pipeline = video_pipeline(root, video, state, validate_checks=True)
+        channel_checks = declared_checks(root, "channel", settings.checks)
+        for check in channel_checks:
+            check.validate()
+        checks = StageChecks(
+            root, pipeline.pack_dir, (*channel_checks, *pipeline.checks), state.check_results
+        )
+        return run_pipeline(video, pipeline, state, settings.max_retries, lock_fd, checks, warn)
+
+
+def decide_gate(
+    root: Path, name: str, gate: str, revision: str, warn: Callable[[str], None], *, note: str | None = None
+) -> None:
+    action = "approve" if note is None else "reject"
+    require_outside_stage(f"Cannot {action} a gate")
+    if note is not None:
+        note = note.strip()
+        if not note:
+            raise ReelError("The rejection note must not be blank.")
+    video = find_video(root, name)
+    with lock_video(video) as lock_fd:
+        state = VideoState.load(video)
+        recover_promotions(video, state)
+        # Approval validates the blocking checks for the artifacts at this gate.
+        # The check command validates declarations across the channel and all installed packs.
+        pipeline = video_pipeline(root, video, state, validate_checks=False)
+        review = next(
+            (item for item in gate_reviews(video, pipeline, state) if item.is_active),
+            None,
+        )
+        if review is None or review.id != gate:
+            raise ReelError(f"Gate {gate!r} is not the gate waiting for review. Run reel gate show.")
+        if review.status != "waiting":
+            raise ReelError(f"Gate {gate!r} is {review.status}. {review.error}")
+        if revision != review.revision:
+            raise ReelError(f"Gate {gate!r} does not match the requested revision. Run reel gate show again.")
+
+        stage = next(stage for stage in pipeline.stages if stage.id == review.stage)
+        record = state.gates.setdefault(gate, GateState())
+        progress = state.stages[stage.id]
+        if note is not None:
+            record.last_rejection = GateRejection(revision=revision, note=note)
+            record.review_round += 1
+            record.approved_revision = None
+            record.error = None
+            record.error_revision = None
+            progress.status = "pending"
+            progress.failures = 0
+            progress.error = None
+        else:
+            try:
+                channel = ChannelSettings.read(root / "channel.yaml")
+                declarations = (*declared_checks(root, "channel", channel.checks), *pipeline.checks)
+                checks = StageChecks(
+                    root, pipeline.pack_dir, declarations, state.check_results, blocking_only=True
+                )
+                hashes = check_reviewed_artifacts(video, stage, record, revision, checks, lock_fd, warn)
+                current = video_pipeline(root, video, state, validate_checks=False)
+                if pipeline.pack_dir != current.pack_dir or pipeline.stages != current.stages:
+                    raise ReelError("The pipeline changed during approval checks. Run reel gate show again.")
+            except (ReelError, OSError) as error:
+                record.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
+                record.error_revision = revision
+                state.save(video)
+                raise
+            progress.artifacts = hashes
+            record.approved_revision = revision
+            record.error = None
+            record.error_revision = None
+        state.save(video)
 
 
 def recover_promotions(video: Path, state: VideoState) -> None:
@@ -246,14 +379,27 @@ def run_pipeline(
     lock_fd: int,
     checks: StageChecks,
     warn: Callable[[str], None],
-) -> None:
-    if set(state.stages) != {stage.id for stage in pipeline.stages}:
-        raise ReelError("The pipeline's stages do not match this video's recorded state.")
-
+) -> str | None:
     inputs = {"brief": video / "brief.md"}
-    for stage in pipeline.stages:
+    approved_gates: list[int] = []
+    for index, stage in enumerate(pipeline.stages):
         progress = state.stages[stage.id]
         promotion = Promotion(video, stage.id)
+        review = stage_gate_review(video, pipeline, state, index)
+        if review is not None:
+            if review.status == "blocked":
+                raise ReelError(f"Gate {review.id!r} is blocked. {review.error}")
+            if review.status == "missing":
+                progress.status = "pending"
+                progress.failures = 0
+            if review.status == "approved" and progress.status != "complete":
+                # The approved output was restored after a failed repair.
+                hashes = inspect_artifacts(promotion.destination, stage.produces)
+                progress.status = "complete"
+                progress.failures = 0
+                progress.error = None
+                progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
+                state.save(video)
         action = stage_action(progress, max_retries)
         if action == "exhausted":
             if progress.status == "running":
@@ -291,9 +437,26 @@ def run_pipeline(
                 promotion.recover(committed=True)
             except OSError as error:
                 warn(f"Could not clean up promotion for stage {stage.id!r}: {error}")
+            # An executor can change an earlier official input while this tick holds the lock.
+            # Check those approvals again before another stage can consume the changed input.
+            for earlier in approved_gates:
+                previous = stage_gate_review(video, pipeline, state, earlier)
+                if previous is not None and previous.status != "approved":
+                    raise ReelError(
+                        f"Gate {previous.id!r} changed during the tick. {previous.error or ''}".strip()
+                    )
+            review = stage_gate_review(video, pipeline, state, index)
+        if review is not None:
+            if review.status in {"blocked", "missing"}:
+                raise ReelError(f"Gate {review.id!r} is {review.status}. {review.error}")
+            if review.status == "waiting":
+                return review.id
+            if review.status == "approved":
+                approved_gates.append(index)
         inputs.update(
             {name: promotion.destination / artifact.path for name, artifact in stage.produces.items()}
         )
+    return None
 
 
 def run_stage(

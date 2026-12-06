@@ -11,6 +11,7 @@ from time import monotonic, sleep
 import pytest
 import yaml
 from click.testing import CliRunner
+from pipeline_helpers import declare_check, set_max_retries, start_video
 
 from reel.cli import main
 from reel.video import VideoState
@@ -27,27 +28,6 @@ def test_init_creates_a_channel_with_its_own_pack_copy(tmp_path):
     assert (channel / "channel.md").is_file()
     assert (channel / "channel.yaml").is_file()
     assert (channel / "packs/demo/pack.yaml").is_file()
-
-
-@pytest.fixture
-def channel(tmp_path, monkeypatch):
-    root = tmp_path / "channel"
-    runner = CliRunner()
-    result = runner.invoke(main, ["init", "--pack", "demo", str(root)])
-    assert result.exit_code == 0, result.output
-    monkeypatch.chdir(root)
-    contents = (Path(__file__).resolve().parents[1] / "examples/demo-positioning.yaml").read_bytes()
-    (root / "g1/positioning.yaml").write_bytes(contents)
-    result = runner.invoke(main, ["g1", "approve", sha256(contents).hexdigest(), "--by", "Demo Owner"])
-    assert result.exit_code == 0, result.output
-    return root
-
-
-def set_max_retries(channel, max_retries):
-    path = channel / "channel.yaml"
-    settings = yaml.safe_load(path.read_text())
-    settings["max_retries"] = max_retries
-    path.write_text(yaml.safe_dump(settings))
 
 
 @pytest.mark.parametrize(
@@ -246,13 +226,6 @@ def test_stage_cannot_approve_a_replacement_g1(channel, tmp_path):
     assert "G1 cannot be approved from inside a Reel stage" in result.output
     assert (channel / "channel.yaml").read_bytes() == original_settings
     assert active.read_bytes() == original_revision
-
-
-def start_video(tmp_path, runner):
-    brief = tmp_path / "idea.md"
-    brief.write_text("Make a scene about rain.\n")
-    created = runner.invoke(main, ["new", "rain", "--pipeline", "demo.text", "--brief", str(brief)])
-    assert created.exit_code == 0, created.output
 
 
 def test_tick_accepts_artifacts_when_the_videos_directory_is_a_symlink(channel, tmp_path):
@@ -621,18 +594,6 @@ def test_tick_blocks_promotion_when_a_pack_check_rejects_staged_artifact(channel
     status = runner.invoke(main, ["status", "rain"])
     assert "write: failed" in status.output
     assert "script-policy" in status.output
-
-
-def declare_check(owner, filename, name, artifact, command, *, uses=(), blocking=True):
-    manifest = owner / filename
-    config = yaml.safe_load(manifest.read_text())
-    config.setdefault("checks", {})[name] = {
-        "artifact": artifact,
-        "command": command,
-        "uses": list(uses),
-        "blocking": blocking,
-    }
-    manifest.write_text(yaml.safe_dump(config))
 
 
 def rerun_stage(video, name="write"):

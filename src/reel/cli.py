@@ -5,10 +5,11 @@ from click.core import Context
 
 from reel import __version__
 from reel.channel import ReelError, find_channel, init_channel
+from reel.gates import GateReview
 from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
 from reel.positioning import approve_g1, read_active_g1_revision, read_g1_draft
-from reel.video import new_video, tick_video, video_status
+from reel.video import decide_gate, new_video, show_gate, tick_video, video_status
 
 
 class ReelGroup(click.Group):
@@ -121,9 +122,61 @@ def new(video: str, pipeline: str, brief: Path) -> None:
 @click.argument("video")
 def status(video: str) -> None:
     """Show a video's recorded stage progress."""
-    for stage, progress in video_status(find_channel(), video).items():
+    stages, gates = video_status(find_channel(), video)
+    for stage, progress in stages.items():
         detail = f" — {progress.error}" if progress.error else ""
         click.echo(f"{stage}: {progress.status}{detail}")
+    try:
+        for review in gates:
+            show_review(review)
+    except (ReelError, OSError) as error:
+        show_warning(f"Cannot show pipeline gates: {error}")
+
+
+def show_review(review: GateReview, *, detailed: bool = False) -> None:
+    click.echo(f"{review.id} ({review.stage}): {review.status}")
+    for name, path in review.paths.items():
+        click.echo(f"  {name}: {path}")
+    if detailed and review.revision:
+        click.echo(f"Revision: {review.revision}")
+    if review.error:
+        click.echo(f"Review issue: {review.error}")
+    if review.note:
+        click.echo(f"Last rejection: {review.note}")
+
+
+@main.group()
+def gate() -> None:
+    """Inspect pipeline gates."""
+
+
+@gate.command("show")
+@click.argument("video")
+@click.argument("gate_id", metavar="[GATE]", required=False)
+def show_pipeline_gate(video: str, gate_id: str | None) -> None:
+    """Show the active gate or a gate by ID."""
+    show_review(show_gate(find_channel(), video, gate_id), detailed=True)
+
+
+@main.command()
+@click.argument("video")
+@click.argument("gate_id", metavar="GATE")
+@click.argument("revision")
+def approve(video: str, gate_id: str, revision: str) -> None:
+    """Approve the exact revision shown for the waiting gate."""
+    decide_gate(find_channel(), video, gate_id, revision, show_warning)
+    click.echo(f"Approved gate {gate_id!r}. Run reel tick to continue.")
+
+
+@main.command()
+@click.argument("video")
+@click.argument("gate_id", metavar="GATE")
+@click.argument("revision")
+@click.option("--note", required=True, help="Feedback for the next stage attempt.")
+def reject(video: str, gate_id: str, revision: str, note: str) -> None:
+    """Return the waiting gate's stage for another attempt."""
+    decide_gate(find_channel(), video, gate_id, revision, show_warning, note=note)
+    click.echo(f"Rejected gate {gate_id!r}. Run reel tick to rerun its stage.")
 
 
 def show_warning(message: str) -> None:
@@ -134,5 +187,8 @@ def show_warning(message: str) -> None:
 @click.argument("video")
 def tick(video: str) -> None:
     """Run the remaining stages of a video pipeline."""
-    tick_video(find_channel(), video, show_warning)
-    click.echo(f"Video {video!r} is complete.")
+    waiting_gate = tick_video(find_channel(), video, show_warning)
+    if waiting_gate is None:
+        click.echo(f"Video {video!r} is complete.")
+    else:
+        click.echo(f"Waiting for gate {waiting_gate!r}. Run reel gate show to review it.")
