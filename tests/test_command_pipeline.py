@@ -837,6 +837,12 @@ def test_tick_discards_the_verdict_when_a_check_dependency_changes(channel, tmp_
     video = channel / "videos/rain"
     assert (video / "artifacts/write").exists() is not blocking
     assert "check_results" not in json.loads((video / "state.json").read_text())
+    if not blocking:
+        assert (
+            "Result discarded. Check definitions will be evaluated when the stage runs again."
+            in result.stderr
+        )
+        assert "Run tick again" not in result.stderr
 
 
 @pytest.mark.parametrize("interrupt_after", ["backup", "install", "state"])
@@ -1184,3 +1190,63 @@ def test_check_rejects_control_characters_in_uses_paths(channel, owner):
 
     assert result.exit_code == 1
     assert "Expected a relative path" in result.output
+
+
+def test_tick_blocks_a_check_that_adds_an_undeclared_file(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "check.sh").write_text('touch "$(dirname "$REEL_ARTIFACT")/extra"\n')
+    declare_check(pack, "pack.yaml", "policy", "script", ["sh", "check.sh"])
+    start_video(tmp_path, runner)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "Staged artifacts changed during checks: unexpected extra." in result.output
+    assert not (channel / "videos/rain/artifacts/write").exists()
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+def test_tick_reports_when_a_check_command_cannot_start(channel, tmp_path, blocking):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    official = video / "artifacts/write/script.md"
+    previous = official.read_bytes()
+    rerun_stage(video)
+    (video / "brief.md").write_text("replacement\n")
+    command = str(tmp_path / "missing-check-binary")
+    declare_check(channel, "channel.yaml", "policy", "script", [command], blocking=blocking)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == (1 if blocking else 0)
+    assert "Check channel/policy could not be completed for artifact 'script'" in result.stderr
+    assert "could not run command" in result.stderr
+    assert "check_results" not in json.loads((video / "state.json").read_text())
+    assert official.read_bytes() == (previous if blocking else b"replacement\n")
+
+
+def test_tick_recovers_a_first_promotion_from_legacy_state_without_a_journal(channel, tmp_path):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    path = video / "state.json"
+    state = json.loads(path.read_text())
+    state["stages"]["write"]["status"] = "running"
+    path.write_text(json.dumps(state))
+    official = video / "artifacts/write"
+    official.mkdir(parents=True)
+    (official / "incomplete").write_text("not committed\n")
+    (channel / "packs/demo/write.sh").write_text(
+        'test ! -e "../../videos/rain/artifacts/write" || exit 1\n'
+        'echo recovered > "$REEL_STAGING/script.md"\n'
+    )
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 0, result.output
+    assert (official / "script.md").read_bytes() == b"recovered\n"
+    assert not (official / "incomplete").exists()
+    assert "write: complete" in runner.invoke(main, ["status", "rain"]).output

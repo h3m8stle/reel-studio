@@ -228,11 +228,14 @@ class StageChecks:
                 if before == after and (before[0] is not None or previous.definition == latest.definition):
                     continue
             check = latest or declarations[key]
-            message = f"Definition of check {check.label} changed during the stage. Run tick again."
+            message = f"Definition of check {check.label} changed during the stage."
             if (previous and previous.definition.blocking) or (latest and latest.definition.blocking):
-                raise ReelError(message)
+                raise ReelError(f"{message} Run tick again.")
             if key not in reported:
-                warn(message)
+                warn(
+                    f"{message} Result discarded. "
+                    "Check definitions will be evaluated when the stage runs again."
+                )
                 changed.add(key)
         return changed
 

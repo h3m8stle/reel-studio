@@ -95,6 +95,7 @@ def verify_staged_artifacts(
             if identity not in expected_entries or identity in seen:
                 raise ReelError(f"unexpected {path.name}.")
             seen.add(identity)
+        # An entry can disappear after its identity was read above.
         if seen != expected_entries:
             raise ReelError("an expected entry disappeared.")
 
