@@ -93,6 +93,10 @@ _Avoid_: output, render, export
 A named file or folder a stage makes, identified by the hash of its content.
 _Avoid_: output, asset, product
 
+**Media artifact**:
+An **Artifact** containing audio, images, or video that the channel can regenerate
+from its retained production inputs.
+
 **Fingerprint**:
 Everything a stage ran on, taken when it ran: its input artifacts, its own definition
 (the files and settings it uses) and the agent chosen for it. A stage whose fingerprint

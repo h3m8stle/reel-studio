@@ -143,7 +143,15 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
             draft.mkdir()
             copyfile(brief, draft / "brief.md")
             (draft / "video.yaml").write_text(f"pipeline: {dumps(pipeline)}\n", encoding="utf-8")
-            (draft / ".gitignore").write_text("/.staging/\n", encoding="utf-8")
+            rules = ["/.staging/"]
+            for stage in resolved.stages:
+                if stage.produces_media:
+                    for path in official_paths(stage).values():
+                        literal = "".join(
+                            "\\" + char if char in r"\*?[] " else char for char in path.as_posix()
+                        )
+                        rules.append(f"/{literal}")
+            (draft / ".gitignore").write_text("\n".join(rules) + "\n", encoding="utf-8")
             VideoState(
                 schema_version=1,
                 g1_revision=revision,
@@ -326,7 +334,15 @@ def inspect_pipeline(
         if waiting_on:
             current = not any(unavailable[name] for name in waiting_on)
             if progress.status == "complete":
-                reports[stage.id] = StageReport("waiting", f"Inputs pending: {', '.join(waiting_on)}.")
+                detail = f"Inputs pending: {', '.join(waiting_on)}."
+                try:
+                    if stage.produces_media:
+                        report = completed_stage_report(video, stage, progress, current=True)
+                        if report.detail:
+                            detail = f"{detail} {report.detail}"
+                    reports[stage.id] = StageReport("waiting", detail)
+                except (ReelError, OSError) as error:
+                    reports[stage.id] = StageReport("blocked", str(error))
         elif progress.status == "complete" or progress.fingerprint is not None:
             current = False
             try:
@@ -522,7 +538,7 @@ def run_pipeline(
         if review is not None:
             if review.status == "blocked":
                 raise ReelError(f"Gate {review.id!r} is blocked. {review.error}")
-            if review.status == "missing":
+            if review.status == "missing" and not stage.produces_media:
                 progress.status = "pending"
                 progress.failures = 0
             if review.status == "approved" and progress.status != "complete":

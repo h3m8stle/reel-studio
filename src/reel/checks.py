@@ -12,9 +12,13 @@ from threading import current_thread, main_thread
 from types import FrameType
 from typing import Literal
 
+from pydantic import ValidationError
+
 from reel.artifacts import ArtifactHashes, verify_staged_artifacts
 from reel.channel import ReelError
+from reel.media_checks import MediaProbe, media_check_failure, probe_command
 from reel.pipeline import (
+    BuiltinCheck,
     ChannelSettings,
     DeclaredCheck,
     Stage,
@@ -26,6 +30,7 @@ from reel.pipeline import (
 from reel.stage_environment import IN_STAGE_ENV
 
 CHECK_TIMEOUT = 120
+MEDIA_CHECK_VERSION = 1
 
 
 class CheckResult(StrictModel):
@@ -53,7 +58,10 @@ def definition_hash(check: DeclaredCheck) -> str:
         with path.open("rb") as stream:
             files.append((name, file_digest(stream, "sha256").hexdigest()))
     definition = check.definition.model_dump(exclude={"uses"})
-    payload = dumps([1, check.label, definition, files], sort_keys=True).encode("utf-8")
+    identity = [1, check.label, definition, files]
+    if isinstance(check.definition, BuiltinCheck):
+        identity.append(MEDIA_CHECK_VERSION)
+    payload = dumps(identity, sort_keys=True).encode("utf-8")
     return sha256(payload).hexdigest()
 
 
@@ -83,12 +91,20 @@ def interrupt_on_termination() -> Iterator[None]:
 
 
 def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOutcome:
+    definition = check.definition
+    if isinstance(definition, BuiltinCheck):
+        if not artifact.is_file():
+            return CheckOutcome("rejected", "built-in media checks require a regular file")
+        command = probe_command(artifact)
+    else:
+        command = definition.command
     # A checker may start child processes. A file also avoids waiting for inherited pipes.
     with TemporaryFile() as log:
         try:
             with (
                 Popen(
-                    check.definition.command,
+                    command,
+                    shell=False,
                     cwd=check.directory,
                     env={**environ, IN_STAGE_ENV: "1", "REEL_ARTIFACT": str(artifact)},
                     stdin=DEVNULL,
@@ -113,6 +129,15 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
             return CheckOutcome("error", f"could not run command: {error.strerror or error}")
 
         if status == 0:
+            if isinstance(definition, BuiltinCheck):
+                log.seek(0)
+                try:
+                    probe = MediaProbe.model_validate_json(log.read())
+                except ValidationError:
+                    return CheckOutcome("error", "ffprobe returned invalid metadata")
+                detail = media_check_failure(definition.builtin, probe)
+                if detail is not None:
+                    return CheckOutcome("rejected", detail)
             return CheckOutcome("passed")
         end = log.seek(0, 2)
         log.seek(max(0, end - 1000))

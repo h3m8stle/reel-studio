@@ -115,6 +115,37 @@ or rejection when the check definition and the snapshot's contents, declared pat
 and permission bits still match. Execution errors are tried again on eligible ticks.
 Run `reel check` to validate declarations without executing commands.
 
+## Media artifacts
+
+Set `media: true` on every artifact produced by a media stage. Keep scripts and
+other text artifacts in separate stages. For a new video, `reel new` adds each
+media path and staging to the video's Git ignore rules. After cloning a channel,
+run `reel status VIDEO` to see missing media and `reel tick VIDEO` to regenerate it.
+
+Use `builtin` in place of `command` to check a media file with `ffprobe`.
+
+```yaml
+checks:
+  final-format:
+    artifact: final
+    builtin: {kind: format, format: mp4}
+  final-frame:
+    artifact: final
+    builtin: {kind: aspect_ratio, width: 9, height: 16}
+  final-duration:
+    artifact: final
+    builtin: {kind: duration, max_seconds: 90}
+  final-audio:
+    artifact: final
+    builtin: {kind: audio_present}
+```
+
+The format check supports `mp4` and `wav` and inspects the file contents. The
+aspect ratio is measured on the main video stream with pixel aspect ratio and
+rotation applied. Duration bounds are inclusive and can use either
+`min_seconds`, `max_seconds`, or both. The audio check accepts any audio stream,
+including a silent track.
+
 ## Review pipeline artifacts
 
 Add an optional `gate` ID to a stage in `pack.yaml`. Each ID must be unique

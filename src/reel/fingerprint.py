@@ -31,5 +31,8 @@ def stage_fingerprint(
     for name, path in inputs.items():
         hashes = artifact_hashes(path)
         artifacts[name] = [hashes.kind, hashes.official]
-    payload = [1, stage.model_dump(mode="json"), dependencies, artifacts, params]
+    # A legacy artifact had no media field. Keep the fingerprints of text stages.
+    text_fields = {name: {"media"} for name, artifact in stage.produces.items() if not artifact.media}
+    declaration = stage.model_dump(mode="json", exclude={"produces": text_fields})
+    payload = [1, declaration, dependencies, artifacts, params]
     return sha256(dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
