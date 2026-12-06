@@ -34,6 +34,7 @@ from reel.channel import (
     validate_name,
 )
 from reel.checks import BlockingCheckError, CheckResult, StageChecks
+from reel.cross_review import copy_reviewer_inputs
 from reel.fingerprint import VideoParam, stage_fingerprint, stage_params
 from reel.gates import (
     GateRejection,
@@ -58,6 +59,7 @@ from reel.pipeline import (
     Stage,
     StrictModel,
     declared_checks,
+    is_review_stage,
     load_pipeline,
     resolve_used_file,
 )
@@ -271,18 +273,26 @@ def stage_gate_review(
     *,
     reachable: bool = True,
     current: bool = True,
+    review_clear: bool = True,
 ) -> GateReview | None:
+    """Review the gate of the stage at `index`.
+
+    `review_clear` is False while the stage's review stage has not cleared its
+    output; the gate then stays upcoming unless it was already approved.
+    """
     stage = pipeline.stages[index]
     if stage.gate is None:
         return None
     downstream_started = any(
-        state.stages[later.id].status != "pending" for later in pipeline.stages[index + 1 :]
+        state.stages[later.id].status != "pending"
+        for later in pipeline.stages[index + 1 :]
+        if later.id != stage.review
     )
     return review_gate(
         video,
         stage,
         state.gates.get(stage.gate, GateState()),
-        complete=state.stages[stage.id].status == "complete",
+        complete=state.stages[stage.id].status == "complete" and review_clear,
         reachable=reachable,
         downstream_started=downstream_started,
         current=current,
@@ -325,7 +335,11 @@ def stage_inputs(
     paths: dict[str, Path],
     video_params: dict[str, VideoParam],
 ) -> StageInputs:
-    selected = {name: paths[name] for name in stage.needs}
+    names = stage.needs
+    if is_review_stage(stage) and "brief" not in names:
+        # A reviewer always reads the brief, so the brief is part of its fingerprint.
+        names = ["brief", *names]
+    selected = {name: paths[name] for name in names}
     missing = missing_artifacts(video, (path.relative_to(video) for path in selected.values()))
     if missing:
         raise ReelError(f"Missing inputs for stage {stage.id!r}: {', '.join(map(str, missing))}.")
@@ -365,6 +379,8 @@ def inspect_pipeline(
     gates = []
     paths = stage_input_paths(video, pipeline)
     unavailable: dict[str, bool] = {}
+    # Review stage id -> index and currency of the stage whose gate waits for it.
+    held_gates: dict[str, tuple[int, bool]] = {}
     reachable = True
     for index, stage in enumerate(pipeline.stages):
         progress = state.stages[stage.id]
@@ -399,21 +415,46 @@ def inspect_pipeline(
             except (ReelError, OSError) as error:
                 reports[stage.id] = StageReport("blocked", str(error))
 
-        review = stage_gate_review(video, pipeline, state, index, reachable=reachable, current=current)
+        if stage.review is not None:
+            # The gate opens after the review stage, which runs next (ADR-0017).
+            held_gates[stage.review] = (index, current)
+            if reports[stage.id].status != "complete" or not current:
+                unavailable.update(
+                    dict.fromkeys(stage.produces, awaiting_revision(reports[stage.id], current, None))
+                )
+            continue
+        gate_index, gate_current, review_clear = index, current, True
+        if stage.id in held_gates:
+            gate_index, gate_current = held_gates.pop(stage.id)
+            review_clear = reports[stage.id].status == "complete"
+        gated = pipeline.stages[gate_index]
+        review = stage_gate_review(
+            video,
+            pipeline,
+            state,
+            gate_index,
+            reachable=reachable,
+            current=gate_current,
+            review_clear=review_clear,
+        )
         if review is not None:
             gates.append(review)
-        ready = reports[stage.id].status == "complete" and (review is None or review.status == "approved")
+        ready = reports[gated.id].status == "complete" and (review is None or review.status == "approved")
         reachable = reachable and ready
         if not ready:
-            # A later gate can show an existing approval while blocked upstream,
-            # but it cannot show it as current if the upstream revision may change.
-            awaiting_revision = (
-                not current
-                or reports[stage.id].status in {"pending", "running", "failed", "missing"}
-                or (review is not None and review.status == "waiting")
-            )
-            unavailable.update(dict.fromkeys(stage.produces, awaiting_revision))
+            awaiting = awaiting_revision(reports[gated.id], gate_current, review)
+            unavailable.update(dict.fromkeys(gated.produces, awaiting))
     return VideoStatus(reports, tuple(gates))
+
+
+def awaiting_revision(report: StageReport, current: bool, review: GateReview | None) -> bool:
+    # A later gate can show an existing approval while blocked upstream,
+    # but it cannot show it as current if the upstream revision may change.
+    return (
+        not current
+        or report.status in {"pending", "running", "failed", "missing"}
+        or (review is not None and review.status == "waiting")
+    )
 
 
 def video_status(root: Path, name: str) -> VideoStatus:
@@ -623,7 +664,9 @@ def run_pipeline(
         guard = ArtifactGuard(video, stage.id)
         inputs = stage_inputs(video, pipeline, stage, paths, video_params)
         current = progress.fingerprint == inputs.fingerprint
-        review = stage_gate_review(video, pipeline, state, index, current=current)
+        # A reviewed stage's gate can only be approved or blocked here; it opens after its review.
+        review_clear = stage.review is None
+        review = stage_gate_review(video, pipeline, state, index, current=current, review_clear=review_clear)
         if review is not None:
             if review.status == "blocked":
                 raise ReelError(f"Gate {review.id!r} is blocked. {review.error}")
@@ -708,14 +751,22 @@ def run_pipeline(
                     raise ReelError(
                         f"Gate {previous.id!r} changed during the tick. {previous.error or ''}".strip()
                     )
-            review = stage_gate_review(video, pipeline, state, index)
+            review = stage_gate_review(video, pipeline, state, index, review_clear=review_clear)
+        gate_index = index
+        if stage.review is not None:
+            # Decided after its review stage, which comes next.
+            review = None
+        elif index > 0 and pipeline.stages[index - 1].review == stage.id:
+            # This review stage is complete and current, so its stage's gate can open.
+            gate_index = index - 1
+            review = stage_gate_review(video, pipeline, state, gate_index)
         if review is not None:
             if review.status in {"blocked", "missing"}:
                 raise ReelError(f"Gate {review.id!r} is {review.status}. {review.error}")
             if review.status == "waiting":
                 return review.id
             if review.status == "approved":
-                approved_gates.append(index)
+                approved_gates.append(gate_index)
     return None
 
 
@@ -760,13 +811,18 @@ def run_stage(
                         note,
                         {name: previous_dir / artifact.path for name, artifact in stage.produces.items()},
                     )
+                artifact_paths, used_files = inputs.paths, inputs.used_files
+                if stage.rubric is not None:
+                    # A reviewer reads copies in its own scratch directory, never the maker's log.
+                    copies = copy_reviewer_inputs(scratch, artifact_paths, used_files)
+                    artifact_paths, used_files = copies.artifacts, copies.used_files
                 prompt = agent_prompt(
                     stage,
                     inputs.prompt,
                     identity,
-                    inputs.paths,
+                    artifact_paths,
                     inputs.params,
-                    used_files=inputs.used_files,
+                    used_files=used_files,
                     previous=previous,
                 )
                 adapter = AGENT_ADAPTERS[stage.agent]

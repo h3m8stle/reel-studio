@@ -132,6 +132,8 @@ class Artifact(StrictModel):
 class StageDefinition(StrictModel):
     id: Name
     gate: Name | None = None
+    # The review stage that must clear this stage's output before its gate opens (ADR-0017).
+    review: Name | None = None
     uses: list[str] = Field(default_factory=list)
     needs: list[Name] = Field(default_factory=list)
     params: list[Name] = Field(default_factory=list)
@@ -147,16 +149,113 @@ class CommandStage(StageDefinition):
     command: list[str] = Field(min_length=1)
 
 
+class ReviewRubric(StrictModel):
+    """The pack files a review stage judges by; both must be listed in its `uses`."""
+
+    criteria: str
+    severities: str
+
+
+type Severity = Literal["blocker", "major", "minor"]
+
+
+class RubricSeverities(Config):
+    # The rubric fixes the severity of every defect code (ADR-0017).
+    severities: dict[Name, Severity] = Field(min_length=1)
+
+
 class AgentStage(StageDefinition):
     executor: Literal["agent"]
     agent: Literal["codex"]
     model: str
     prompt: str
+    # Set only on a review stage, which another stage names with `review:`.
+    rubric: ReviewRubric | None = None
 
 
 type Stage = Annotated[CommandStage | AgentStage, Field(discriminator="executor")]
 
 BLOCKED_FILENAME = "BLOCKED.md"
+
+
+def is_review_stage(stage: Stage) -> bool:
+    return isinstance(stage, AgentStage) and stage.rubric is not None
+
+
+def is_log_or_blocker(name: str, artifact: Artifact) -> bool:
+    """Whether an artifact looks like a stage log or blocker, which a reviewer must not read."""
+    parts = [normalize("NFD", part.casefold()) for part in Path(artifact.path).parts]
+    return (
+        name == "log"
+        or name.endswith(("-log", "_log"))
+        or any(part == BLOCKED_FILENAME.casefold() or part.endswith(".log") for part in parts)
+    )
+
+
+def validate_rubric(pack_dir: Path, stage: AgentStage, rubric: ReviewRubric) -> None:
+    for name in (rubric.criteria, rubric.severities):
+        if name not in stage.uses:
+            raise ReelError(f"Review stage {stage.id!r} must list its rubric file {name!r} in uses.")
+    criteria = resolve_used_file(pack_dir, f"Review stage {stage.id!r}", rubric.criteria)
+    try:
+        criteria.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ReelError(f"Review stage {stage.id!r} rubric {rubric.criteria!r} must be UTF-8.") from error
+    severities = resolve_used_file(pack_dir, f"Review stage {stage.id!r}", rubric.severities)
+    try:
+        RubricSeverities.read(severities)
+    except ReelError as error:
+        raise ReelError(
+            f"Review stage {stage.id!r} has no severities table in {rubric.severities!r}: {error}"
+        ) from error
+
+
+def validate_reviews(stages: dict[str, Stage], producers: dict[str, str]) -> dict[str, str]:
+    """Check each `review:` pairing and return each maker's review stage."""
+    reviews: dict[str, str] = {}
+    for stage in stages.values():
+        if stage.review is None:
+            continue
+        if stage.gate is None:
+            raise ReelError(f"Stage {stage.id!r} declares review {stage.review!r} but has no gate.")
+        reviewer = stages.get(stage.review)
+        if reviewer is None:
+            raise ReelError(f"Stage {stage.id!r} declares unknown review stage {stage.review!r}.")
+        if not isinstance(reviewer, AgentStage) or reviewer.rubric is None:
+            raise ReelError(f"Review stage {reviewer.id!r} has no rubric.")
+        if reviewer.id == stage.id or reviewer.id in reviews.values() or is_review_stage(stage):
+            raise ReelError(f"Review stage {reviewer.id!r} must review exactly one other stage.")
+        if reviewer.gate is not None or reviewer.review is not None:
+            raise ReelError(f"Review stage {reviewer.id!r} cannot have its own gate or review.")
+        if isinstance(stage, AgentStage) and (stage.agent, stage.model) == (reviewer.agent, reviewer.model):
+            raise ReelError(
+                f"Review stage {reviewer.id!r} must use a different agent or model than stage {stage.id!r}."
+            )
+        reviews[stage.id] = reviewer.id
+    for stage in stages.values():
+        if is_review_stage(stage) and stage.id not in reviews.values():
+            raise ReelError(f"Review stage {stage.id!r} is not named by any stage's review.")
+
+    for maker_id, reviewer_id in reviews.items():
+        # The reviewer runs right after its maker, so it reads only what was ready then.
+        ancestors = {maker_id}
+        pending = [maker_id]
+        while pending:
+            for name in stages[pending.pop()].needs:
+                producer = producers.get(name)
+                if producer is not None and producer not in ancestors:
+                    ancestors.add(producer)
+                    pending.append(producer)
+        reviewer = stages[reviewer_id]
+        sources = {producers[name] for name in reviewer.needs if name != "brief"}
+        if maker_id not in sources:
+            raise ReelError(f"Review stage {reviewer_id!r} must read an artifact of stage {maker_id!r}.")
+        if not sources <= ancestors:
+            raise ReelError(
+                f"Review stage {reviewer_id!r} can read only artifacts of stage {maker_id!r} "
+                "and of the stages it depends on."
+            )
+    return reviews
 
 
 class Pipeline(StrictModel):
@@ -179,6 +278,8 @@ class Pipeline(StrictModel):
                 if not stage.model or any(char.isspace() or category(char) == "Cc" for char in stage.model):
                     raise ReelError(f"Stage {stage.id!r} has an invalid model.")
                 agent_prompts[stage.id] = read_agent_prompt(pack_dir, stage)
+                if stage.rubric is not None:
+                    validate_rubric(pack_dir, stage, stage.rubric)
             elif not stage.command[0] or any("\x00" in argument for argument in stage.command):
                 raise ReelError(f"Stage {stage.id!r} has an invalid command.")
             for name in stage.uses:
@@ -218,14 +319,27 @@ class Pipeline(StrictModel):
                 producer = stages[producers[name]]
                 if isinstance(stage, AgentStage) and producer.produces[name].media:
                     raise ReelError(f"Agent stage {stage.id!r} cannot use media artifact {name!r}.")
+                if is_review_stage(producer):
+                    # An approved gate freezes its review, so nothing may build on it (ADR-0017).
+                    raise ReelError(
+                        f"Stage {stage.id!r} needs review artifact {name!r} of review stage {producer.id!r}."
+                    )
+                if is_review_stage(stage) and is_log_or_blocker(name, producer.produces[name]):
+                    raise ReelError(f"Review stage {stage.id!r} cannot read a log or BLOCKED.md: {name!r}.")
                 dependencies.append(producer.id)
             sorter.add(stage.id, *dependencies)
         try:
-            return ResolvedPipeline(
-                pack_dir, tuple(stages[name] for name in sorter.static_order()), agent_prompts
-            )
+            order = [name for name in sorter.static_order() if not is_review_stage(stages[name])]
         except CycleError as error:
             raise ReelError(f"Stage graph contains a cycle: {' -> '.join(error.args[1])}") from error
+        reviews = validate_reviews(stages, producers)
+        # Each review stage runs right after the stage it reviews, before that stage's gate.
+        ordered: list[Stage] = []
+        for name in order:
+            ordered.append(stages[name])
+            if name in reviews:
+                ordered.append(stages[reviews[name]])
+        return ResolvedPipeline(pack_dir, tuple(ordered), agent_prompts)
 
 
 class Pack(Config):

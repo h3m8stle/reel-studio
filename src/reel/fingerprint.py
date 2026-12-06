@@ -42,5 +42,10 @@ def stage_fingerprint(
     # A legacy artifact had no media field. Keep the fingerprints of text stages.
     text_fields = {name: {"media"} for name, artifact in stage.produces.items() if not artifact.media}
     declaration = stage.model_dump(mode="json", exclude={"produces": text_fields})
+    # Naming a reviewer does not change what a stage makes (ADR-0017), and stages
+    # without a rubric keep the fingerprints they had before review stages existed.
+    declaration.pop("review", None)
+    if declaration.get("rubric", "") is None:
+        del declaration["rubric"]
     payload = [1, declaration, dependencies, artifacts, params]
     return sha256(dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()

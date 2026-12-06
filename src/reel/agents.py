@@ -109,7 +109,17 @@ def agent_prompt(
         "params": params,
         "outputs": {name: artifact.path for name, artifact in stage.produces.items()},
     }
-    prompt = (
+    review = ""
+    if stage.rubric is not None:
+        context["rubric"] = {
+            "criteria": str(used_files[stage.rubric.criteria]),
+            "severities": str(used_files[stage.rubric.severities]),
+        }
+        review = (
+            "This is a review stage. The inputs are copies of the artifacts to review. "
+            "Judge them against the rubric and record defects; do not fix them.\n\n"
+        )
+    prompt = review + (
         "Run this Reel stage. Read inputs without modifying them. Write every declared output "
         "at its relative path under the current staging directory. Create parent directories as needed. "
         f"If you cannot finish, write the reason in {BLOCKED_FILENAME} at the staging root "
