@@ -9,7 +9,7 @@ from pipeline_helpers import declare_check, set_max_retries, start_video
 
 from reel.cli import main
 from reel.gates import GateState, review_gate
-from reel.pipeline import Artifact, Stage
+from reel.pipeline import Artifact, CommandStage
 
 
 def add_pipeline_gates(channel):
@@ -599,7 +599,7 @@ def test_gate_shows_approval_error_only_for_the_revision_that_failed(channel, tm
 
 
 def test_review_gate_eligibility_depends_on_stage_artifacts_and_prior_approval(tmp_path):
-    stage = Stage(
+    stage = CommandStage(
         id="write",
         gate="script-review",
         executor="command",
@@ -641,7 +641,7 @@ def test_review_gate_eligibility_depends_on_stage_artifacts_and_prior_approval(t
 
 
 def test_same_artifacts_have_a_new_revision_for_a_new_review_round(tmp_path):
-    stage = Stage(
+    stage = CommandStage(
         id="write",
         gate="script-review",
         executor="command",

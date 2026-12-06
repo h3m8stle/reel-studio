@@ -6,7 +6,7 @@ from pydantic import FiniteFloat
 
 from reel.artifacts import artifact_hashes
 from reel.channel import ReelError
-from reel.pipeline import Stage, resolve_used_file
+from reel.pipeline import AgentStage, Stage
 
 type VideoParam = str | bool | int | FiniteFloat | None
 
@@ -19,12 +19,20 @@ def stage_params(stage: Stage, params: dict[str, VideoParam]) -> dict[str, Video
 
 
 def stage_fingerprint(
-    pack_dir: Path, stage: Stage, inputs: dict[str, Path], params: dict[str, VideoParam]
+    stage: Stage,
+    inputs: dict[str, Path],
+    params: dict[str, VideoParam],
+    used_files: dict[str, Path],
+    prompt: str,
 ) -> str:
     dependencies = {}
-    for name in stage.uses:
-        with resolve_used_file(pack_dir, f"Stage {stage.id!r}", name).open("rb") as stream:
+    for name, path in used_files.items():
+        if isinstance(stage, AgentStage) and name == stage.prompt:
+            continue
+        with path.open("rb") as stream:
             dependencies[name] = file_digest(stream, "sha256").hexdigest()
+    if isinstance(stage, AgentStage):
+        dependencies[stage.prompt] = sha256(prompt.encode("utf-8")).hexdigest()
 
     # Distinguish an artifact directory from a file containing its hash inventory.
     artifacts = {}

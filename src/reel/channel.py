@@ -18,6 +18,10 @@ class ReelError(Exception):
     """A harness error that should be reported to the channel owner."""
 
 
+class StagePrerequisiteError(ReelError):
+    """A stage is blocked before attempting execution."""
+
+
 def validate_name(name: str, kind: str) -> None:
     try:
         NAME_ADAPTER.validate_python(name)

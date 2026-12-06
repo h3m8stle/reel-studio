@@ -77,7 +77,7 @@ class Approval(StrictModel):
 @dataclass(frozen=True)
 class G1Draft:
     contents: bytes
-    revision: str
+    revision: G1Revision
 
 
 def read_g1_draft(root: Path) -> G1Draft:
@@ -90,7 +90,11 @@ def read_g1_draft(root: Path) -> G1Draft:
     return G1Draft(contents, sha256(contents).hexdigest())
 
 
-def snapshot_path(root: Path, revision: str) -> Path:
+def snapshot_path(root: Path, revision: G1Revision) -> Path:
+    try:
+        revision = G1_REVISION_ADAPTER.validate_python(revision)
+    except ValidationError as error:
+        raise ReelError("Invalid G1 revision. Expected a SHA-256 hash.") from error
     directory = channel_path(root, root / "g1" / "revisions")
     return independent_file(directory / f"{revision}.yaml", "G1 snapshot")
 
@@ -100,7 +104,7 @@ def active_revision_path(root: Path) -> Path:
     return independent_file(directory / "active", "Active G1 revision")
 
 
-def read_active_g1_revision(root: Path) -> str | None:
+def read_active_g1_revision(root: Path) -> G1Revision | None:
     path = active_revision_path(root)
     try:
         contents = path.read_bytes()
@@ -112,7 +116,7 @@ def read_active_g1_revision(root: Path) -> str | None:
         raise ReelError(f"Invalid active G1 revision in {path}. Expected a SHA-256 hash.") from error
 
 
-def verify_approval(path: Path, revision: str) -> None:
+def verify_approval(path: Path, revision: G1Revision) -> None:
     def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result: dict[str, object] = {}
         for key, value in pairs:
@@ -134,10 +138,15 @@ def verify_approval(path: Path, revision: str) -> None:
         raise ReelError(f"G1 approval approved_at must use UTC (Z or +00:00): {path}.")
 
 
-def active_g1_revision(root: Path) -> str:
+def active_g1_revision(root: Path) -> G1Revision:
     revision = read_active_g1_revision(root)
     if revision is None:
         raise ReelError("No active G1 approval. Run reel g1 show and reel g1 approve first.")
+    read_approved_positioning(root, revision)
+    return revision
+
+
+def read_approved_positioning(root: Path, revision: G1Revision) -> str:
     positioning = root / "g1"
     snapshot = snapshot_path(root, revision)
     approval_path = channel_path(root, positioning / "approvals" / f"{revision}.json")
@@ -149,7 +158,7 @@ def active_g1_revision(root: Path) -> str:
     if sha256(contents).hexdigest() != revision:
         raise ReelError(f"G1 snapshot does not match its approved revision: {snapshot}.")
     Positioning.parse(contents, snapshot)
-    return revision
+    return contents.decode("utf-8")
 
 
 def approve_g1(root: Path, revision: str, owner: str) -> None:
