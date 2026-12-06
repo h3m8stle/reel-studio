@@ -38,7 +38,7 @@ class MediaProbe(BaseModel):
 
 def probe_command(artifact: Path) -> list[str]:
     entries = (
-        "format=format_name,duration:format_tags=major_brand:"
+        "format=format_name,duration:format_tags=major_brand,compatible_brands:"
         "stream=codec_type,width,height,sample_aspect_ratio:"
         "stream_disposition=default,attached_pic:stream_side_data=rotation"
     )
@@ -63,7 +63,9 @@ def format_matches(check: FormatCheck, detected: MediaFormat) -> bool:
         return "wav" in formats
     brand = detected.tags.get("major_brand", "")
     # ffprobe reports one demuxer name for MP4, QuickTime, M4A and 3GP.
-    return "mp4" in formats and brand in {
+    if "mp4" not in formats or brand == "qt  ":
+        return False
+    if brand in {
         "isom",
         "iso2",
         "iso3",
@@ -78,7 +80,12 @@ def format_matches(check: FormatCheck, detected: MediaFormat) -> bool:
         "avc1",
         "dash",
         "M4V ",
-    }
+        "MSNV",
+    }:
+        return True
+    # Match four-character brands so generic ISO compatibility alone does not imply MP4.
+    compatible = detected.tags.get("compatible_brands", "")
+    return any(compatible[offset : offset + 4] in {"mp41", "mp42"} for offset in range(0, len(compatible), 4))
 
 
 def check_aspect_ratio(check: AspectRatioCheck, streams: list[MediaStream]) -> str | None:

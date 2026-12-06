@@ -1,12 +1,12 @@
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from json import dumps
 from os import environ, killpg
 from pathlib import Path
 from signal import SIG_DFL, SIGKILL, SIGTERM, getsignal, signal
-from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired
+from subprocess import DEVNULL, Popen, TimeoutExpired
 from tempfile import TemporaryFile
 from threading import current_thread, main_thread
 from types import FrameType
@@ -30,7 +30,7 @@ from reel.pipeline import (
 from reel.stage_environment import IN_STAGE_ENV
 
 CHECK_TIMEOUT = 120
-MEDIA_CHECK_VERSION = 1
+MEDIA_CHECK_VERSION = 2
 
 
 class CheckResult(StrictModel):
@@ -99,7 +99,10 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
     else:
         command = definition.command
     # A checker may start child processes. A file also avoids waiting for inherited pipes.
-    with TemporaryFile() as log:
+    with (
+        TemporaryFile() as log,
+        TemporaryFile() if isinstance(definition, BuiltinCheck) else nullcontext(log) as output_file,
+    ):
         try:
             with (
                 Popen(
@@ -108,8 +111,8 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
                     cwd=check.directory,
                     env={**environ, IN_STAGE_ENV: "1", "REEL_ARTIFACT": str(artifact)},
                     stdin=DEVNULL,
-                    stdout=log,
-                    stderr=STDOUT,
+                    stdout=output_file,
+                    stderr=log,
                     pass_fds=(lock_fd,),
                     start_new_session=True,
                 ) as process,
@@ -130,9 +133,9 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
 
         if status == 0:
             if isinstance(definition, BuiltinCheck):
-                log.seek(0)
+                output_file.seek(0)
                 try:
-                    probe = MediaProbe.model_validate_json(log.read())
+                    probe = MediaProbe.model_validate_json(output_file.read())
                 except ValidationError:
                     return CheckOutcome("error", "ffprobe returned invalid metadata")
                 detail = media_check_failure(definition.builtin, probe)

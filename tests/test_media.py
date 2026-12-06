@@ -1,7 +1,9 @@
 import os
 import shutil
 import subprocess
+from json import dumps
 from pathlib import Path
+from shlex import quote
 
 import pytest
 import yaml
@@ -29,7 +31,12 @@ def configure_media(channel):
         {
             "id": "finish",
             "executor": "command",
-            "command": ["sh", "-c", 'echo final > "$REEL_STAGING/final.mp4"'],
+            "command": [
+                "sh",
+                "-c",
+                'if [ -n "$TEST_FINISH_LOG" ]; then echo ran >> "$TEST_FINISH_LOG"; fi\n'
+                'echo final > "$REEL_STAGING/final.mp4"',
+            ],
             "needs": ["voice"],
             "produces": {"final": {"path": "final.mp4", "media": True}},
             "gate": "final-review",
@@ -51,12 +58,23 @@ def approve(runner, gate):
     invoke(runner, "approve", "rain", gate, revision)
 
 
+def install_probe(tmp_path, monkeypatch, metadata, *, diagnostic=""):
+    probe = tmp_path / "ffprobe"
+    probe.write_text(
+        f"#!/bin/sh\nprintf '%s' {quote(diagnostic)} >&2\nprintf '%s' {quote(dumps(metadata))}\n",
+        encoding="utf-8",
+    )
+    probe.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+
 def git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_clone_recovers_approved_media(channel, tmp_path, monkeypatch, changed):
+@pytest.mark.parametrize("restore_final", [False, True])
+def test_clone_recovers_approved_media(channel, tmp_path, monkeypatch, changed, restore_final):
     configure_media(channel)
     runner = CliRunner()
     start_video(tmp_path, runner)
@@ -86,6 +104,12 @@ def test_clone_recovers_approved_media(channel, tmp_path, monkeypatch, changed):
     status = invoke(runner, "status", "rain")
     assert "voice-review (voice): missing" in status
     assert "Missing artifacts: artifacts/finish/final.mp4." in status
+    if restore_final:
+        final = Path("videos/rain/artifacts/finish/final.mp4")
+        (clone / final).parent.mkdir(parents=True)
+        shutil.copy2(channel / final, clone / final)
+    finish_log = tmp_path / "finish.log"
+    monkeypatch.setenv("TEST_FINISH_LOG", str(finish_log))
     if changed:
         monkeypatch.setenv("TEST_VOICE", "changed")
     output = invoke(runner, "tick", "rain")
@@ -98,6 +122,7 @@ def test_clone_recovers_approved_media(channel, tmp_path, monkeypatch, changed):
     assert (clone / voice).read_text() == ("changed" if changed else "original")
     assert "final-review (finish): approved" in invoke(runner, "status", "rain")
     assert (clone / script).read_bytes() == (channel / script).read_bytes()
+    assert finish_log.exists() == (changed or not restore_final)
 
 
 def test_check_rejects_mixed_media_and_text_outputs(channel):
@@ -124,16 +149,20 @@ def test_builtin_media_check_blocks_promotion(channel, tmp_path, monkeypatch, ch
     pack = yaml.safe_load(manifest.read_text())
     pack["checks"] = {"media-check": {"artifact": "voice", "builtin": check}}
     manifest.write_text(yaml.safe_dump(pack))
-    probe = tmp_path / "ffprobe"
-    probe.write_text(
-        "#!/bin/sh\n"
-        'printf \'%s\' \'{"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2",'
-        '"duration":"60.000","tags":{"major_brand":"qt  "}},"streams":['
-        '{"codec_type":"video","width":16,"height":9,"side_data_list":[{"rotation":90}]}]}\'\n',
-        encoding="utf-8",
+    install_probe(
+        tmp_path,
+        monkeypatch,
+        {
+            "format": {
+                "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+                "duration": "60.000",
+                "tags": {"major_brand": "qt  ", "compatible_brands": "qt  mp41"},
+            },
+            "streams": [
+                {"codec_type": "video", "width": 16, "height": 9, "side_data_list": [{"rotation": 90}]},
+            ],
+        },
     )
-    probe.chmod(0o700)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     runner = CliRunner()
     start_video(tmp_path, runner)
     result = runner.invoke(main, ["tick", "rain"])
@@ -174,3 +203,66 @@ def test_builtin_checks_verify_real_media(channel, tmp_path, suffix):
     else:
         assert "Waiting for gate 'voice-review'" in invoke(runner, "tick", "rain")
         approve(runner, "voice-review")
+
+
+def test_builtin_uses_probe_output_when_probe_also_reports_diagnostics(channel, tmp_path, monkeypatch):
+    manifest = configure_media(channel)
+    pack = yaml.safe_load(manifest.read_text())
+    pack["checks"] = {"voice-audio": {"artifact": "voice", "builtin": {"kind": "audio_present"}}}
+    manifest.write_text(yaml.safe_dump(pack))
+    install_probe(
+        tmp_path,
+        monkeypatch,
+        {"streams": [{"codec_type": "audio"}]},
+        diagnostic="diagnostic while probing the stream",
+    )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'voice-review'" in invoke(runner, "tick", "rain")
+
+
+def test_clone_status_reports_missing_media_after_a_failed_rerender(channel, tmp_path, monkeypatch):
+    manifest = configure_media(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    invoke(runner, "tick", "rain")
+    approve(runner, "voice-review")
+
+    pack = yaml.safe_load(manifest.read_text())
+    pack["pipelines"]["text"]["stages"][1]["command"] = ["false"]
+    manifest.write_text(yaml.safe_dump(pack))
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code != 0
+    assert "Stage 'voice' failed" in result.output
+
+    git(channel, "add", "--all")
+    git(
+        channel, "-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit", "-m", "Save channel"
+    )
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "--", str(channel), str(clone))
+    monkeypatch.chdir(clone)
+    status = invoke(runner, "status", "rain")
+    assert "voice: failed" in status
+    assert "Missing artifacts: artifacts/voice/voice[1].wav." in status
+
+
+@pytest.mark.parametrize(("major", "compatible"), [("MSNV", "MSNVisomiso2avc1"), ("zzzz", "zzzziso2mp41")])
+def test_builtin_accepts_an_mp4_compatible_brand(channel, tmp_path, monkeypatch, major, compatible):
+    manifest = configure_media(channel)
+    pack = yaml.safe_load(manifest.read_text())
+    pack["checks"] = {"format": {"artifact": "voice", "builtin": {"kind": "format", "format": "mp4"}}}
+    manifest.write_text(yaml.safe_dump(pack))
+    install_probe(
+        tmp_path,
+        monkeypatch,
+        {
+            "format": {
+                "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+                "tags": {"major_brand": major, "compatible_brands": compatible},
+            },
+        },
+    )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'voice-review'" in invoke(runner, "tick", "rain")

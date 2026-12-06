@@ -307,14 +307,18 @@ def recorded_reports(state: VideoState) -> dict[str, StageReport]:
     return {stage: StageReport(progress.status, progress.error) for stage, progress in state.stages.items()}
 
 
-def completed_stage_report(video: Path, stage: Stage, progress: StageState, *, current: bool) -> StageReport:
+def missing_artifact_detail(video: Path, stage: Stage) -> str | None:
     missing = missing_artifacts(video, official_paths(stage).values())
-    detail = f"Missing artifacts: {', '.join(map(str, missing))}." if missing else None
+    return f"Missing artifacts: {', '.join(map(str, missing))}." if missing else None
+
+
+def completed_stage_report(video: Path, stage: Stage, progress: StageState, *, current: bool) -> StageReport:
+    detail = missing_artifact_detail(video, stage)
     if not current:
         if progress.fingerprint is None:
             detail = f"No recorded fingerprint. {detail}" if detail else "No recorded fingerprint."
         return StageReport("stale", detail)
-    if missing:
+    if detail:
         return StageReport("missing", detail)
     return StageReport(progress.status, progress.error)
 
@@ -334,15 +338,7 @@ def inspect_pipeline(
         if waiting_on:
             current = not any(unavailable[name] for name in waiting_on)
             if progress.status == "complete":
-                detail = f"Inputs pending: {', '.join(waiting_on)}."
-                try:
-                    if stage.produces_media:
-                        report = completed_stage_report(video, stage, progress, current=True)
-                        if report.detail:
-                            detail = f"{detail} {report.detail}"
-                    reports[stage.id] = StageReport("waiting", detail)
-                except (ReelError, OSError) as error:
-                    reports[stage.id] = StageReport("blocked", str(error))
+                reports[stage.id] = StageReport("waiting", f"Inputs pending: {', '.join(waiting_on)}.")
         elif progress.status == "complete" or progress.fingerprint is not None:
             current = False
             try:
@@ -353,6 +349,20 @@ def inspect_pipeline(
             except (ReelError, OSError) as error:
                 if progress.status == "complete":
                     reports[stage.id] = StageReport("blocked", str(error))
+
+        report = reports[stage.id]
+        if (
+            stage.produces_media
+            and progress.artifacts
+            and report.status in {"waiting", "running", "failed", "pending"}
+        ):
+            try:
+                missing_detail = missing_artifact_detail(video, stage)
+                if missing_detail:
+                    detail = f"{report.detail} {missing_detail}" if report.detail else missing_detail
+                    reports[stage.id] = StageReport(report.status, detail)
+            except (ReelError, OSError) as error:
+                reports[stage.id] = StageReport("blocked", str(error))
 
         review = stage_gate_review(video, pipeline, state, index, reachable=reachable, current=current)
         if review is not None:
