@@ -1,0 +1,258 @@
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import file_digest, sha256
+from json import dumps
+from os import environ, killpg
+from pathlib import Path
+from signal import SIG_DFL, SIGKILL, SIGTERM, getsignal, signal
+from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired
+from tempfile import TemporaryFile
+from threading import current_thread, main_thread
+from types import FrameType
+from typing import Literal
+
+from reel.artifacts import ArtifactHashes, verify_staged_artifacts
+from reel.channel import ReelError
+from reel.pipeline import (
+    ChannelSettings,
+    DeclaredCheck,
+    Stage,
+    StrictModel,
+    declared_checks,
+    load_pack,
+    pack_checks,
+)
+from reel.positioning import IN_STAGE_ENV
+
+CHECK_TIMEOUT = 120
+
+
+class CheckResult(StrictModel):
+    artifact_hash: str
+    definition_hash: str
+    passed: bool
+
+
+@dataclass(frozen=True)
+class CheckOutcome:
+    verdict: Literal["passed", "rejected", "error"]
+    detail: str = ""
+
+
+class BlockingCheckError(ReelError):
+    def __init__(self, summary: str, details: list[str]) -> None:
+        self.summary = summary
+        super().__init__("\n".join(details))
+
+
+def definition_hash(check: DeclaredCheck) -> str:
+    files = []
+    for name, path in check.used_files():
+        with path.open("rb") as stream:
+            files.append((name, file_digest(stream, "sha256").hexdigest()))
+    definition = check.definition.model_dump(exclude={"uses"})
+    payload = dumps([1, check.label, definition, files], sort_keys=True).encode("utf-8")
+    return sha256(payload).hexdigest()
+
+
+def stop_check(process: Popen[bytes]) -> None:
+    try:
+        killpg(process.pid, SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def interrupt_check(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
+
+
+@contextmanager
+def interrupt_on_termination() -> Iterator[None]:
+    # The CLI owns the default SIGTERM handler. Leave embedded callers' handlers in place.
+    if current_thread() is not main_thread() or getsignal(SIGTERM) != SIG_DFL:
+        yield
+        return
+    signal(SIGTERM, interrupt_check)
+    try:
+        yield
+    finally:
+        signal(SIGTERM, SIG_DFL)
+
+
+def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOutcome:
+    # A checker may start child processes. A file also avoids waiting for inherited pipes.
+    with TemporaryFile() as log:
+        try:
+            with (
+                Popen(
+                    check.definition.command,
+                    cwd=check.directory,
+                    env={**environ, IN_STAGE_ENV: "1", "REEL_ARTIFACT": str(artifact)},
+                    stdin=DEVNULL,
+                    stdout=log,
+                    stderr=STDOUT,
+                    pass_fds=(lock_fd,),
+                    start_new_session=True,
+                ) as process,
+                interrupt_on_termination(),
+            ):
+                try:
+                    status = process.wait(timeout=CHECK_TIMEOUT)
+                except TimeoutExpired:
+                    stop_check(process)
+                    return CheckOutcome("error", f"timed out after {CHECK_TIMEOUT} seconds")
+                except KeyboardInterrupt:
+                    stop_check(process)
+                    raise
+                # A completed checker must not leave children writing into staging.
+                stop_check(process)
+        except OSError as error:
+            return CheckOutcome("error", f"could not run command: {error.strerror or error}")
+
+        if status == 0:
+            return CheckOutcome("passed")
+        end = log.seek(0, 2)
+        log.seek(max(0, end - 1000))
+        output = log.read(1000).decode("utf-8", errors="replace").strip()
+        if status == 1:
+            return CheckOutcome("rejected", output)
+        reason = f"command exited with status {status}"
+        return CheckOutcome("error", f"{reason}: {output}" if output else reason)
+
+
+def check_message(check: DeclaredCheck, outcome: CheckOutcome) -> str:
+    result = "did not pass" if outcome.verdict == "rejected" else "could not be completed"
+    return f"Check {check.label} {result} for artifact {check.definition.artifact!r}"
+
+
+@dataclass(frozen=True)
+class StageChecks:
+    root: Path
+    pack_dir: Path
+    declarations: tuple[DeclaredCheck, ...]
+    results: dict[str, CheckResult]
+
+    def prune(self, declarations: tuple[DeclaredCheck, ...] | None = None) -> None:
+        current = self.declarations if declarations is None else declarations
+        configured = {check.key for check in current}
+        for key in self.results.keys() - configured:
+            del self.results[key]
+
+    def current_declarations(self) -> tuple[DeclaredCheck, ...]:
+        channel = ChannelSettings.read(self.root / "channel.yaml")
+        pack = load_pack(self.pack_dir)
+        return (*declared_checks(self.root, "channel", channel.checks), *pack_checks(self.pack_dir, pack))
+
+    def run(
+        self,
+        stage: Stage,
+        directory: Path,
+        hashes: dict[str, ArtifactHashes],
+        lock_fd: int,
+        warn: Callable[[str], None],
+    ) -> None:
+        declarations = applicable_checks(self.declarations, stage)
+        definitions = {key: snapshot(check) for key, check in declarations.items()}
+        outcomes: dict[str, CheckOutcome] = {}
+        verdicts: dict[str, CheckResult] = {}
+        changed: set[str] = set()
+        ran_command = False
+        for key, check in declarations.items():
+            if key in changed:
+                continue
+            digest, error = definitions[key]
+            if digest is None:
+                outcomes[key] = CheckOutcome("error", error)
+                continue
+            name = check.definition.artifact
+            cached = self.results.get(key)
+            artifact_hash = hashes[name].check
+            if cached and (cached.artifact_hash, cached.definition_hash) == (artifact_hash, digest):
+                outcomes[key] = CheckOutcome("passed" if cached.passed else "rejected", "cached result")
+                continue
+            artifact = (directory / stage.produces[name].path).absolute()
+            outcome = execute_check(check, artifact, lock_fd)
+            verify_candidate(directory, stage, hashes)
+            changed.update(self.check_for_definition_changes(stage, declarations, definitions, warn, changed))
+            ran_command = True
+            outcomes[key] = outcome
+            if outcome.verdict != "error":
+                verdicts[key] = CheckResult(
+                    artifact_hash=artifact_hash, definition_hash=digest, passed=outcome.verdict == "passed"
+                )
+
+        if not ran_command:
+            if declarations:
+                verify_candidate(directory, stage, hashes)
+            changed.update(self.check_for_definition_changes(stage, declarations, definitions, warn, changed))
+
+        for key in changed:
+            verdicts.pop(key, None)
+            outcomes.pop(key, None)
+        self.results.update(verdicts)
+        summaries = []
+        details = []
+        for key, outcome in outcomes.items():
+            if outcome.verdict == "passed":
+                continue
+            check = declarations[key]
+            summary = check_message(check, outcome)
+            detail = f"{summary}: {outcome.detail}" if outcome.detail else summary
+            if check.definition.blocking:
+                summaries.append(summary)
+                details.append(detail)
+            else:
+                warn(detail)
+        if summaries:
+            raise BlockingCheckError("; ".join(summaries), details)
+
+    def check_for_definition_changes(
+        self,
+        stage: Stage,
+        declarations: dict[str, DeclaredCheck],
+        definitions: dict[str, tuple[str | None, str]],
+        warn: Callable[[str], None],
+        reported: set[str],
+    ) -> set[str]:
+        configured = self.current_declarations()
+        self.prune(configured)
+        current = applicable_checks(configured, stage)
+        changed = set()
+        for key in dict.fromkeys((*declarations, *current)):
+            previous = declarations.get(key)
+            latest = current.get(key)
+            if previous and latest:
+                before, after = definitions[key], snapshot(latest)
+                if before == after and (before[0] is not None or previous.definition == latest.definition):
+                    continue
+            check = latest or declarations[key]
+            message = f"Definition of check {check.label} changed during the stage."
+            if (previous and previous.definition.blocking) or (latest and latest.definition.blocking):
+                raise ReelError(f"{message} Run tick again.")
+            if key not in reported:
+                warn(
+                    f"{message} Result discarded. "
+                    "Check definitions will be evaluated when the stage runs again."
+                )
+                changed.add(key)
+        return changed
+
+
+def applicable_checks(checks: tuple[DeclaredCheck, ...], stage: Stage) -> dict[str, DeclaredCheck]:
+    return {check.key: check for check in checks if check.definition.artifact in stage.produces}
+
+
+def snapshot(check: DeclaredCheck) -> tuple[str | None, str]:
+    try:
+        return definition_hash(check), ""
+    except (ReelError, OSError) as error:
+        return None, str(error)
+
+
+def verify_candidate(directory: Path, stage: Stage, expected: dict[str, ArtifactHashes]) -> None:
+    try:
+        verify_staged_artifacts(directory, stage.produces, expected)
+    except (ReelError, OSError) as error:
+        raise ReelError(f"Staged artifacts changed during checks: {error}") from error

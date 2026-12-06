@@ -5,6 +5,7 @@ import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
+from shutil import copytree
 from time import monotonic, sleep
 
 import pytest
@@ -389,6 +390,7 @@ def test_tick_resumes_an_interrupted_stage_and_keeps_completed_predecessors(chan
 import os
 import signal
 from pathlib import Path
+from shutil import copytree
 
 marker = Path("interrupted")
 if not marker.exists():
@@ -423,6 +425,7 @@ if not marker.exists():
 import json
 import os
 from pathlib import Path
+from shutil import copytree
 
 source = Path(json.loads(os.environ["REEL_INPUTS"])["script"])
 Path(os.environ["REEL_STAGING"], "final.txt").write_text(source.read_text() + "Done.\\n")
@@ -592,3 +595,658 @@ def test_check_accepts_an_explicit_override_of_a_merged_key(channel):
     result = CliRunner().invoke(main, ["check"])
 
     assert result.exit_code == 0, result.output
+
+
+def test_tick_blocks_promotion_when_a_pack_check_rejects_staged_artifact(channel, tmp_path):
+    pack = channel / "packs/demo"
+    with (pack / "pack.yaml").open("a") as stream:
+        stream.write(
+            "checks:\n"
+            "  script-policy:\n"
+            "    artifact: script\n"
+            "    command: [sh, policy.sh]\n"
+            "    uses: [policy.sh]\n"
+        )
+    (pack / "policy.sh").write_text('cat "$REEL_ARTIFACT" >&2\nexit 1\n')
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "pack demo/script-policy" in result.output
+    assert "script" in result.output
+    assert "Make a scene about rain." in result.output
+    assert not (channel / "videos/rain/artifacts/write").exists()
+    status = runner.invoke(main, ["status", "rain"])
+    assert "write: failed" in status.output
+    assert "script-policy" in status.output
+
+
+def declare_check(owner, filename, name, artifact, command, *, uses=(), blocking=True):
+    manifest = owner / filename
+    config = yaml.safe_load(manifest.read_text())
+    config.setdefault("checks", {})[name] = {
+        "artifact": artifact,
+        "command": command,
+        "uses": list(uses),
+        "blocking": blocking,
+    }
+    manifest.write_text(yaml.safe_dump(config))
+
+
+def rerun_stage(video, name="write"):
+    # Issue #19 supplies stage invalidation. Seed eligibility while preserving official hashes.
+    path = video / "state.json"
+    state = json.loads(path.read_text())
+    state["stages"][name]["status"] = "pending"
+    path.write_text(json.dumps(state))
+
+
+def test_tick_applies_pack_and_channel_checks_and_preserves_the_previous_stage(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "pack.yaml").write_text(
+        """\
+pipelines:
+  text:
+    stages:
+      - id: write
+        executor: command
+        command: [sh, write.sh]
+        produces:
+          notes:
+            path: notes.md
+          script:
+            path: script.md
+      - id: consume
+        executor: command
+        command: [sh, consume.sh]
+        needs: [script]
+        produces:
+          final:
+            path: final.md
+"""
+    )
+    (pack / "write.sh").write_text(
+        'cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"\necho notes > "$REEL_STAGING/notes.md"\n'
+    )
+    (pack / "consume.sh").write_text('echo consumed > "$REEL_STAGING/final.md"\nprintf . >> consume-runs\n')
+    second = channel / "packs/second"
+    copytree(pack, second)
+    manifest = second / "pack.yaml"
+    manifest.write_text(manifest.read_text().replace("path: script.md", "path: second script.md"))
+    writer = second / "write.sh"
+    writer.write_text(writer.read_text().replace("script.md", "second script.md"))
+
+    start_video(tmp_path, runner)
+    result = runner.invoke(
+        main, ["new", "other", "--pipeline", "second.text", "--brief", str(tmp_path / "idea.md")]
+    )
+    assert result.exit_code == 0, result.output
+    for name in ("rain", "other"):
+        assert runner.invoke(main, ["tick", name]).exit_code == 0
+
+    declare_check(pack, "pack.yaml", "script-policy", "script", ["sh", "policy.sh"], uses=["policy.sh"])
+    declare_check(channel, "channel.yaml", "script-policy", "script", ["sh", "policy.sh"], uses=["policy.sh"])
+    (pack / "policy.sh").write_text(
+        'printf . >> pack-runs\nif grep -q pack-bad "$REEL_ARTIFACT"; then exit 1; fi\n'
+    )
+    (channel / "policy.sh").write_text(
+        'printf . >> channel-runs\nif grep -q channel-bad "$REEL_ARTIFACT"; then exit 1; fi\n'
+    )
+    set_max_retries(channel, 5)
+    first, other = (channel / "videos" / name for name in ("rain", "other"))
+    artifact = first / "artifacts/write/script.md"
+    second_artifact = other / "artifacts/write/second script.md"
+    old = artifact.read_bytes()
+    previous_state = json.loads((first / "state.json").read_text())["stages"]["write"]["artifacts"]
+
+    rerun_stage(first, "write")
+    rerun_stage(first, "consume")
+    (first / "brief.md").write_text("pack-bad\n")
+    for _ in range(2):
+        result = runner.invoke(main, ["tick", "rain"])
+        assert result.exit_code == 1
+        assert "pack demo/script-policy did not pass" in result.output
+        assert artifact.read_bytes() == old
+        assert (first / "artifacts/write/notes.md").read_bytes() == b"notes\n"
+        assert (
+            json.loads((first / "state.json").read_text())["stages"]["write"]["artifacts"] == previous_state
+        )
+        assert (pack / "consume-runs").read_text() == "."
+    assert "cached result" in result.output
+    assert (pack / "pack-runs").read_text() == "."
+    assert (channel / "channel-runs").read_text() == "."
+
+    (pack / "policy.sh").write_text("printf . >> pack-runs\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert artifact.read_bytes() == b"pack-bad\n"
+    assert (pack / "pack-runs").read_text() == ".."
+    assert (channel / "channel-runs").read_text() == "."
+    assert (pack / "consume-runs").read_text() == ".."
+
+    rerun_stage(first)
+    (first / "brief.md").write_text("new content\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert (pack / "pack-runs").read_text() == "..."
+    assert (channel / "channel-runs").read_text() == ".."
+
+    rerun_stage(other)
+    (other / "brief.md").write_text("channel-bad\n")
+    result = runner.invoke(main, ["tick", "other"])
+    assert result.exit_code == 1
+    assert "channel/script-policy did not pass" in result.output
+    assert "pack demo" not in result.output
+    assert second_artifact.read_bytes() == old
+    (channel / "policy.sh").write_text("printf . >> channel-runs\n")
+    result = runner.invoke(main, ["tick", "other"])
+    assert result.exit_code == 0, result.output
+    assert second_artifact.read_bytes() == b"channel-bad\n"
+    assert not (second / "pack-runs").exists()
+    assert (channel / "channel-runs").read_text() == "...."
+
+
+def test_check_validates_all_packs_without_running_checks(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    second = channel / "packs/second"
+    copytree(pack, second)
+    declare_check(channel, "channel.yaml", "future", "voice", ["touch", "ran"])
+    result = runner.invoke(main, ["check"])
+    assert result.exit_code == 0, result.output
+    assert "Warning: Check channel/future" in result.output
+    assert not (channel / "ran").exists()
+
+    declare_check(second, "pack.yaml", "broken", "voice", ["true"])
+    result = runner.invoke(main, ["check"])
+    assert result.exit_code == 1
+    assert "pack second/broken targets unknown artifact 'voice'" in result.output
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+
+    declare_check(pack, "pack.yaml", "broken", "script", ["true"], uses=["missing"], blocking=False)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1
+    assert "pack demo/broken uses missing or invalid file 'missing'" in result.output
+
+
+def test_tick_reports_all_check_failures_but_retries_only_runtime_errors(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    start_video(tmp_path, runner)
+    for name, status, blocking in (("rejected", 1, True), ("runtime", 2, True), ("advisory", 1, False)):
+        script = f"{name}.sh"
+        (pack / script).write_text(f"printf . >> {name}-runs\necho {name}-detail\nexit {status}\n")
+        declare_check(pack, "pack.yaml", name, "script", ["sh", script], uses=[script], blocking=blocking)
+    for _ in range(2):
+        result = runner.invoke(main, ["tick", "rain"])
+        assert result.exit_code == 1
+        assert "Warning: Check pack demo/advisory did not pass" in result.stderr
+        assert "pack demo/rejected did not pass" in result.output
+        assert "pack demo/runtime could not be completed" in result.output
+    assert (pack / "rejected-runs").read_text() == "."
+    assert (pack / "advisory-runs").read_text() == "."
+    assert (pack / "runtime-runs").read_text() == ".."
+    status = runner.invoke(main, ["status", "rain"])
+    assert "pack demo/runtime could not be completed" in status.output
+    assert "runtime-detail" not in status.output
+
+
+def test_tick_blocks_even_advisory_check_mutation_of_an_unchecked_artifact(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    with manifest.open("a") as stream:
+        stream.write("          notes:\n            path: notes.md\n")
+    with (pack / "write.sh").open("a") as stream:
+        stream.write('echo original > "$REEL_STAGING/notes.md"\n')
+    script = 'echo mutated > "$(dirname "$REEL_ARTIFACT")/notes.md"\n'
+    (pack / "mutate.sh").write_text(script)
+    declare_check(pack, "pack.yaml", "mutation", "script", ["sh", "mutate.sh"], blocking=False)
+    start_video(tmp_path, runner)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "Staged artifacts changed during checks: notes" in result.output
+    video = channel / "videos/rain"
+    assert not (video / "artifacts/write").exists()
+    assert "check_results" not in json.loads((video / "state.json").read_text())
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+def test_tick_discards_the_verdict_when_a_check_dependency_changes(channel, tmp_path, blocking):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "rules.txt").write_text("old")
+    (pack / "check.sh").write_text("echo new > rules.txt\n")
+    declare_check(
+        pack, "pack.yaml", "policy", "script", ["sh", "check.sh"], uses=["rules.txt"], blocking=blocking
+    )
+    start_video(tmp_path, runner)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert "Definition of check pack demo/policy changed" in result.output
+    assert result.exit_code == (1 if blocking else 0)
+    assert "Warning:" in result.stderr if not blocking else "Error:" in result.stderr
+    video = channel / "videos/rain"
+    assert (video / "artifacts/write").exists() is not blocking
+    assert "check_results" not in json.loads((video / "state.json").read_text())
+    if not blocking:
+        assert (
+            "Result discarded. Check definitions will be evaluated when the stage runs again."
+            in result.stderr
+        )
+        assert "Run tick again" not in result.stderr
+
+
+@pytest.mark.parametrize("interrupt_after", ["backup", "install", "state"])
+def test_tick_recovers_a_replacement_before_validating_changed_config(
+    channel, tmp_path, monkeypatch, interrupt_after
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    video = channel / "videos/rain"
+    artifact = video / "artifacts/write/script.md"
+    old = artifact.read_bytes()
+    rerun_stage(video)
+    (video / "brief.md").write_text("replacement\n")
+
+    rename = Path.rename
+    save = VideoState.save
+
+    def rename_then_interrupt(path, target):
+        result = rename(path, target)
+        if (interrupt_after == "backup" and target.name == "previous") or (
+            interrupt_after == "install" and target == artifact.parent
+        ):
+            raise KeyboardInterrupt
+        return result
+
+    def save_then_interrupt(state, path):
+        save(state, path)
+        if interrupt_after == "state" and state.stages["write"].status == "complete":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", rename_then_interrupt)
+        patch.setattr(VideoState, "save", save_then_interrupt)
+        result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1
+    assert "Aborted" in result.output
+
+    config = channel / "channel.yaml"
+    original_config = config.read_text()
+    config.write_text("max_retries: invalid\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1
+    assert "Invalid configuration" in result.output
+    assert artifact.read_bytes() == (b"replacement\n" if interrupt_after == "state" else old)
+
+    config.write_text(original_config)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert artifact.read_bytes() == b"replacement\n"
+
+
+def test_check_timeout_does_not_leave_a_child_running(channel, tmp_path, monkeypatch):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    start_video(tmp_path, runner)
+    (pack / "timeout.sh").write_text(
+        "sleep 0.8 && echo alive > child-ran &\nprintf . >> timeout-runs\nwait\n"
+    )
+    declare_check(pack, "pack.yaml", "slow", "script", ["sh", "timeout.sh"])
+    monkeypatch.setattr("reel.checks.CHECK_TIMEOUT", 0.2)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "timed out after 0.2 seconds" in result.output
+    assert (pack / "timeout-runs").read_text() == "."
+    assert "check_results" not in (channel / "videos/rain/state.json").read_text()
+
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1
+    assert (pack / "timeout-runs").read_text() == ".."
+    sleep(0.8)
+    assert not (pack / "child-ran").exists()
+
+
+def test_check_cache_distinguishes_a_directory_from_a_file_with_the_same_legacy_hash(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    script = pack / "write.sh"
+    script.write_text('printf "[]" > "$REEL_STAGING/script.md"\n')
+    test_file = pack / "file.sh"
+    test_file.write_text('printf . >> file-runs\ntest -f "$REEL_ARTIFACT"\n')
+    declare_check(pack, "pack.yaml", "file", "script", ["sh", "file.sh"], uses=["file.sh"])
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+
+    video = channel / "videos/rain"
+    rerun_stage(video)
+    script.write_text('mkdir "$REEL_STAGING/script.md"\n')
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "pack demo/file did not pass" in result.output
+    assert (pack / "file-runs").read_text() == ".."
+    assert (video / "artifacts/write/script.md").read_text() == "[]"
+
+
+def test_tick_prunes_removed_check_results_only_when_it_writes_state(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    original = manifest.read_text()
+    declare_check(pack, "pack.yaml", "old-policy", "script", ["true"])
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    video = channel / "videos/rain"
+    state = video / "state.json"
+    previous = state.read_bytes()
+    assert b"old-policy" in previous
+
+    manifest.write_text(original)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert state.read_bytes() == previous
+
+    rerun_stage(video)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert "check_results" not in json.loads(state.read_text())
+
+
+def test_tick_stops_before_another_check_can_use_and_restore_mutated_staging(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    start_video(tmp_path, runner)
+    for name, script in (
+        ("a-change", 'echo good > "$REEL_ARTIFACT"\n'),
+        ("b-policy", 'touch ran-policy\ngrep -qx good "$REEL_ARTIFACT"\n'),
+        ("c-restore", 'echo "Make a scene about rain." > "$REEL_ARTIFACT"\n'),
+    ):
+        (pack / f"{name}.sh").write_text(script)
+        declare_check(pack, "pack.yaml", name, "script", ["sh", f"{name}.sh"])
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "Staged artifacts changed during checks" in result.output
+    assert not (pack / "ran-policy").exists()
+    assert not (channel / "videos/rain/artifacts/write").exists()
+
+
+def test_tick_accepts_declared_artifact_paths_with_case_aliased_parents(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    manifest.write_text(
+        manifest.read_text().replace("path: script.md", "path: Nested/script.md")
+        + "          notes:\n            path: nested/notes.md\n"
+    )
+    (pack / "write.sh").write_text(
+        'mkdir -p "$REEL_STAGING/Nested" "$REEL_STAGING/nested"\n'
+        'echo script > "$REEL_STAGING/Nested/script.md"\n'
+        'echo notes > "$REEL_STAGING/nested/notes.md"\n'
+    )
+    declare_check(pack, "pack.yaml", "policy", "script", ["true"])
+    start_video(tmp_path, runner)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 0, result.output
+    official = channel / "videos/rain/artifacts/write"
+    assert (official / "Nested/script.md").read_text() == "script\n"
+    assert (official / "nested/notes.md").read_text() == "notes\n"
+
+
+def test_tick_terminates_the_check_group_when_the_cli_receives_sigterm(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "slow.sh").write_text(
+        """\
+if [ ! -f started ]; then
+    touch started
+    while [ ! -f release ]; do sleep 0.05; done
+fi
+"""
+    )
+    declare_check(pack, "pack.yaml", "slow", "script", ["sh", "slow.sh"])
+    start_video(tmp_path, runner)
+
+    tick = subprocess.Popen(
+        [sys.executable, "-c", "from reel.cli import main; main()", "tick", "rain"],
+        cwd=channel,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = monotonic() + 10
+        while not (pack / "started").exists() and tick.poll() is None and monotonic() < deadline:
+            sleep(0.03)
+        assert (pack / "started").exists(), "The checker did not start."
+        tick.terminate()
+        assert tick.wait(timeout=5) != 0
+
+        # A subprocess killed with the checker may take a short time to close its copy of the lock.
+        deadline = monotonic() + 2
+        while monotonic() < deadline:
+            resumed = runner.invoke(main, ["tick", "rain"])
+            if "already running" not in resumed.output:
+                break
+            sleep(0.03)
+        assert resumed.exit_code == 0, resumed.output
+    finally:
+        (pack / "release").touch()
+        if tick.poll() is None:
+            tick.kill()
+            tick.wait(timeout=5)
+
+
+def test_tick_reports_a_check_that_replaces_its_artifact_with_a_symlink_loop(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "check.sh").write_text('rm "$REEL_ARTIFACT"\nln -s script.md "$REEL_ARTIFACT"\n')
+    declare_check(pack, "pack.yaml", "policy", "script", ["sh", "check.sh"])
+    start_video(tmp_path, runner)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "Staged artifacts changed during checks" in result.output
+    status = runner.invoke(main, ["status", "rain"])
+    assert "write: failed" in status.output
+
+
+def test_tick_prunes_an_advisory_check_removed_during_execution(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    (pack / "no-checks.yaml").write_bytes(manifest.read_bytes())
+    (pack / "check.sh").write_text(
+        'if grep -q remove "$REEL_ARTIFACT"; then cp no-checks.yaml pack.yaml; fi\n'
+    )
+    declare_check(pack, "pack.yaml", "advisory", "script", ["sh", "check.sh"], blocking=False)
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    video = channel / "videos/rain"
+    assert "advisory" in (video / "state.json").read_text()
+
+    rerun_stage(video)
+    (video / "brief.md").write_text("remove\n")
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 0, result.output
+    assert "Warning: Definition of check pack demo/advisory changed" in result.stderr
+    assert "check_results" not in json.loads((video / "state.json").read_text())
+
+
+def test_promoted_artifact_is_isolated_from_stage_writer_with_an_open_handle(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "write.sh").write_text(
+        """\
+echo approved > "$REEL_STAGING/script.md"
+(
+    exec 3>>"$REEL_STAGING/script.md"
+    touch writer-open
+    while [ ! -f release-writer ]; do sleep 0.02; done
+    echo rejected >&3
+    touch writer-done
+) &
+while [ ! -f writer-open ]; do sleep 0.02; done
+"""
+    )
+    (pack / "check.sh").write_text('test "$(cat "$REEL_ARTIFACT")" = approved\n')
+    declare_check(pack, "pack.yaml", "policy", "script", ["sh", "check.sh"], uses=["check.sh"])
+    start_video(tmp_path, runner)
+    try:
+        result = runner.invoke(main, ["tick", "rain"])
+        assert result.exit_code == 0, result.output
+    finally:
+        (pack / "release-writer").touch()
+    deadline = monotonic() + 5
+    while not (pack / "writer-done").exists() and monotonic() < deadline:
+        sleep(0.02)
+    assert (pack / "writer-done").exists()
+    assert (channel / "videos/rain/artifacts/write/script.md").read_bytes() == b"approved\n"
+
+
+@pytest.mark.parametrize("change", ["path", "mode"])
+def test_artifact_path_and_mode_invalidate_the_cached_verdict(channel, tmp_path, change):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    writer = pack / "write.sh"
+    writer.write_text('echo data > "$REEL_STAGING/script.md"\nchmod 755 "$REEL_STAGING/script.md"\n')
+    (pack / "check.sh").write_text(
+        'case "$REEL_ARTIFACT" in *.md) test -x "$REEL_ARTIFACT";; *) exit 1;; esac\n'
+    )
+    declare_check(pack, "pack.yaml", "policy", "script", ["sh", "check.sh"], uses=["check.sh"])
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    video = channel / "videos/rain"
+    rerun_stage(video)
+
+    if change == "path":
+        manifest.write_text(manifest.read_text().replace("script.md", "script.txt"))
+        writer.write_text(writer.read_text().replace("script.md", "script.txt"))
+    else:
+        writer.write_text(writer.read_text().replace("755", "644"))
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "pack demo/policy did not pass" in result.output
+    assert (video / "artifacts/write/script.md").stat().st_mode & 0o777 == 0o755
+
+
+def test_tick_cleans_up_a_previous_official_artifact_with_read_only_directories(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "write.sh").write_text(
+        'mkdir -p "$REEL_STAGING/script.md/assets"\n'
+        'cat "$REEL_BRIEF" > "$REEL_STAGING/script.md/assets/entry"\n'
+        'chmod 555 "$REEL_STAGING/script.md/assets"\n'
+    )
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    video = channel / "videos/rain"
+    rerun_stage(video)
+    (video / "brief.md").write_text("replacement\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 0, result.output
+    assert (video / "artifacts/write/script.md/assets/entry").read_bytes() == b"replacement\n"
+    assert (video / "artifacts/write/script.md/assets").stat().st_mode & 0o777 == 0o555
+    assert not (video / ".staging/promotion-write").exists()
+
+
+@pytest.mark.parametrize("owner", ["stage", "check"])
+def test_check_rejects_control_characters_in_uses_paths(channel, owner):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    filename = "script\twith-tab.sh"
+    (pack / filename).touch()
+    if owner == "stage":
+        manifest = pack / "pack.yaml"
+        config = yaml.safe_load(manifest.read_text())
+        config["pipelines"]["text"]["stages"][0]["uses"].append(filename)
+        manifest.write_text(yaml.safe_dump(config))
+    else:
+        declare_check(pack, "pack.yaml", "policy", "script", ["true"], uses=[filename])
+
+    result = runner.invoke(main, ["check"])
+
+    assert result.exit_code == 1
+    assert "Expected a relative path" in result.output
+
+
+def test_tick_blocks_a_check_that_adds_an_undeclared_file(channel, tmp_path):
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    (pack / "check.sh").write_text('touch "$(dirname "$REEL_ARTIFACT")/extra"\n')
+    declare_check(pack, "pack.yaml", "policy", "script", ["sh", "check.sh"])
+    start_video(tmp_path, runner)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 1
+    assert "Staged artifacts changed during checks: unexpected extra." in result.output
+    assert not (channel / "videos/rain/artifacts/write").exists()
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+def test_tick_reports_when_a_check_command_cannot_start(channel, tmp_path, blocking):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    official = video / "artifacts/write/script.md"
+    previous = official.read_bytes()
+    rerun_stage(video)
+    (video / "brief.md").write_text("replacement\n")
+    command = str(tmp_path / "missing-check-binary")
+    declare_check(channel, "channel.yaml", "policy", "script", [command], blocking=blocking)
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == (1 if blocking else 0)
+    assert "Check channel/policy could not be completed for artifact 'script'" in result.stderr
+    assert "could not run command" in result.stderr
+    assert "check_results" not in json.loads((video / "state.json").read_text())
+    assert official.read_bytes() == (previous if blocking else b"replacement\n")
+
+
+def test_tick_recovers_a_first_promotion_from_legacy_state_without_a_journal(channel, tmp_path):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    path = video / "state.json"
+    state = json.loads(path.read_text())
+    state["stages"]["write"]["status"] = "running"
+    path.write_text(json.dumps(state))
+    official = video / "artifacts/write"
+    official.mkdir(parents=True)
+    (official / "incomplete").write_text("not committed\n")
+    (channel / "packs/demo/write.sh").write_text(
+        'test ! -e "../../videos/rain/artifacts/write" || exit 1\n'
+        'echo recovered > "$REEL_STAGING/script.md"\n'
+    )
+
+    result = runner.invoke(main, ["tick", "rain"])
+
+    assert result.exit_code == 0, result.output
+    assert (official / "script.md").read_bytes() == b"recovered\n"
+    assert not (official / "incomplete").exists()
+    assert "write: complete" in runner.invoke(main, ["status", "rain"]).output

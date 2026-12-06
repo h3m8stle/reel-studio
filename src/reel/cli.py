@@ -62,7 +62,8 @@ def approve_positioning(revision: str, owner: str) -> None:
 @main.command()
 def check() -> None:
     """Validate the channel settings and every installed pipeline."""
-    check_channel(find_channel())
+    for warning in check_channel(find_channel()):
+        show_warning(warning)
     click.echo("Channel configuration and pipelines are valid.")
 
 
@@ -85,9 +86,13 @@ def status(video: str) -> None:
         click.echo(f"{stage}: {progress.status}{detail}")
 
 
+def show_warning(message: str) -> None:
+    click.echo(f"Warning: {message}", err=True)
+
+
 @main.command()
 @click.argument("video")
 def tick(video: str) -> None:
     """Run the remaining stages of a video pipeline."""
-    tick_video(find_channel(), video)
+    tick_video(find_channel(), video, show_warning)
     click.echo(f"Video {video!r} is complete.")

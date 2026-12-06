@@ -1,17 +1,27 @@
+from collections.abc import Callable
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
-from hashlib import file_digest, sha256
 from json import dumps
 from os import environ
 from pathlib import Path
-from shutil import copyfile, rmtree
+from shutil import copyfile
 from subprocess import DEVNULL, STDOUT, run
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Literal, Self
 
 from pydantic import Field, ValidationError
 
+from reel.artifacts import Promotion, discard_artifacts, inspect_artifacts, snapshot_artifacts
 from reel.channel import G1Revision, Name, ReelError, validate_name
-from reel.pipeline import ChannelSettings, Config, ResolvedPipeline, Stage, StrictModel, load_pipeline
+from reel.checks import BlockingCheckError, CheckResult, StageChecks
+from reel.pipeline import (
+    ChannelSettings,
+    Config,
+    ResolvedPipeline,
+    Stage,
+    StrictModel,
+    declared_checks,
+    load_pipeline,
+)
 from reel.positioning import IN_STAGE_ENV, active_g1_revision
 from reel.storage import write_atomically
 
@@ -31,6 +41,7 @@ class VideoState(StrictModel):
     schema_version: Literal[1]
     g1_revision: G1Revision | None = None
     stages: dict[Name, StageState]
+    check_results: dict[str, CheckResult] = Field(default_factory=dict)
 
     @classmethod
     def load(cls, video: Path) -> Self:
@@ -43,7 +54,11 @@ class VideoState(StrictModel):
     def save(self, video: Path) -> None:
         staging = video / ".staging"
         staging.mkdir(exist_ok=True)
-        exclude = {"g1_revision"} if self.g1_revision is None else None
+        exclude = set()
+        if self.g1_revision is None:
+            exclude.add("g1_revision")
+        if not self.check_results:
+            exclude.add("check_results")
         contents = self.model_dump_json(indent=2, exclude=exclude) + "\n"
         write_atomically(video / "state.json", contents.encode("utf-8"), staging=staging)
 
@@ -94,20 +109,30 @@ def video_status(root: Path, name: str) -> dict[str, StageState]:
     return VideoState.load(find_video(root, name)).stages
 
 
-def tick_video(root: Path, name: str) -> None:
+def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> None:
     video = find_video(root, name)
     staging = video / ".staging"
+    if staging.is_symlink():
+        raise ReelError("Video staging must not use a symbolic link.")
     staging.mkdir(exist_ok=True)
     with (staging / "tick.lock").open("a") as lock:
         try:
             flock(lock, LOCK_EX | LOCK_NB)
         except BlockingIOError as error:
             raise ReelError(f"Video {name!r} is already running.") from error
-        settings = ChannelSettings.read(root / "channel.yaml")
-        pipeline = load_pipeline(root, VideoSettings.read(video / "video.yaml").pipeline)
         interrupted = False
         try:
-            run_pipeline(video, pipeline, settings.max_retries, lock.fileno())
+            state = VideoState.load(video)
+            recover_promotions(video, state)
+            settings = ChannelSettings.read(root / "channel.yaml")
+            pipeline = load_pipeline(root, VideoSettings.read(video / "video.yaml").pipeline)
+            channel_checks = declared_checks(root, "channel", settings.checks)
+            for check in channel_checks:
+                check.validate()
+            checks = StageChecks(
+                root, pipeline.pack_dir, (*channel_checks, *pipeline.checks), state.check_results
+            )
+            run_pipeline(video, pipeline, state, settings.max_retries, lock.fileno(), checks, warn)
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -118,58 +143,91 @@ def tick_video(root: Path, name: str) -> None:
                 flock(lock, LOCK_UN)
 
 
-def run_pipeline(video: Path, pipeline: ResolvedPipeline, max_retries: int, lock_fd: int) -> None:
-    state = VideoState.load(video)
+def recover_promotions(video: Path, state: VideoState) -> None:
+    for stage_id, progress in state.stages.items():
+        promotion = Promotion(video, stage_id)
+        if promotion.journal.exists():
+            promotion.recover(committed=progress.status == "complete")
+        elif progress.status == "running" and not progress.artifacts and promotion.destination.exists():
+            # Older versions could install a first output before recording completion.
+            if promotion.destination.parent.is_symlink() or promotion.destination.is_symlink():
+                raise ReelError(f"Official directory for stage {stage_id!r} must not use a symbolic link.")
+            discard_artifacts(promotion.destination)
+
+
+def run_pipeline(
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    max_retries: int,
+    lock_fd: int,
+    checks: StageChecks,
+    warn: Callable[[str], None],
+) -> None:
     if set(state.stages) != {stage.id for stage in pipeline.stages}:
         raise ReelError("The pipeline's stages do not match this video's recorded state.")
 
     inputs = {"brief": video / "brief.md"}
     for stage in pipeline.stages:
         progress = state.stages[stage.id]
-        destination = video / "artifacts" / stage.id
+        promotion = Promotion(video, stage.id)
         action = stage_action(progress, max_retries)
-        if progress.status == "running" and destination.exists():
-            # An interrupted attempt may have promoted its artifacts before saving state.
-            rmtree(destination)
         if action == "exhausted":
             if progress.status == "running":
                 progress.status = "failed"
                 progress.error = "The previous attempt was interrupted."
+                checks.prune()
                 state.save(video)
             raise ReelError(f"Stage {stage.id!r} retries exhausted: {progress.error}")
         if action == "run":
             progress.status = "running"
             progress.error = None
+            checks.prune()
             state.save(video)
             try:
                 progress.artifacts = run_stage(
                     pipeline.pack_dir,
                     stage,
-                    destination,
-                    video,
+                    promotion,
                     {name: str(inputs[name]) for name in stage.needs},
                     lock_fd=lock_fd,
+                    checks=checks,
+                    warn=warn,
                 )
             except (ReelError, OSError) as error:
+                promotion.recover(committed=False)
                 progress.status = "failed"
                 progress.failures += 1
-                progress.error = str(error)
+                progress.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
                 state.save(video)
                 limit = " — retries exhausted" if stage_action(progress, max_retries) == "exhausted" else ""
                 raise ReelError(f"Stage {stage.id!r} failed{limit}: {error}") from error
             progress.status = "complete"
             state.save(video)
-        inputs.update({name: destination / artifact.path for name, artifact in stage.produces.items()})
+            try:
+                promotion.recover(committed=True)
+            except OSError as error:
+                warn(f"Could not clean up promotion for stage {stage.id!r}: {error}")
+        inputs.update(
+            {name: promotion.destination / artifact.path for name, artifact in stage.produces.items()}
+        )
 
 
 def run_stage(
-    pack_dir: Path, stage: Stage, destination: Path, video: Path, inputs: dict[str, str], *, lock_fd: int
+    pack_dir: Path,
+    stage: Stage,
+    promotion: Promotion,
+    inputs: dict[str, str],
+    *,
+    lock_fd: int,
+    checks: StageChecks,
+    warn: Callable[[str], None],
 ) -> dict[str, str]:
+    video = promotion.video
     with TemporaryDirectory(prefix=f"{stage.id}-", dir=video / ".staging") as directory:
         scratch = Path(directory)
         work = scratch / "work"
         work.mkdir()
-        resolved_work = work.resolve()
         # A background process can inherit stdout after the stage command exits.
         # Log to a file so checking the result does not wait for it to close a pipe.
         with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
@@ -196,32 +254,10 @@ def run_stage(
                 detail = f": {output}" if output else ""
                 raise ReelError(f"Command exited with status {result.returncode}{detail}")
 
-        promotion = scratch / "promotion"
-        promotion.mkdir()
-        hashes: dict[str, str] = {}
-        for name, artifact in stage.produces.items():
-            staged = work / artifact.path
-            if not staged.exists():
-                raise ReelError(f"Missing artifact {name!r}: {artifact.path}")
-            if staged.resolve() != resolved_work / artifact.path:
-                raise ReelError(f"Staged artifact {name!r} must not use a symbolic link.")
-            hashes[name] = artifact_hash(staged)
-            target = promotion / artifact.path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staged.rename(target)
+        candidate = scratch / "candidate"
+        snapshot_artifacts(work, candidate, stage.produces)
+        hashes = inspect_artifacts(candidate, stage.produces)
 
-        destination.parent.mkdir(exist_ok=True)
-        promotion.rename(destination)
-        return hashes
-
-
-def artifact_hash(path: Path) -> str:
-    if path.is_symlink():
-        raise ReelError(f"Staged artifact contains a symbolic link: {path.name}")
-    if path.is_file():
-        with path.open("rb") as stream:
-            return file_digest(stream, "sha256").hexdigest()
-    if not path.is_dir():
-        raise ReelError(f"Staged artifact must be a regular file or directory: {path.name}")
-    manifest = [(child.name, artifact_hash(child)) for child in sorted(path.iterdir())]
-    return sha256(dumps(manifest).encode("utf-8")).hexdigest()
+        checks.run(stage, candidate, hashes, lock_fd, warn)
+        promotion.install(candidate)
+        return {name: artifact.official for name, artifact in hashes.items()}

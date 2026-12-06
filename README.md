@@ -52,13 +52,43 @@ any pack files it `uses`, the named artifacts it `needs` and the artifacts it
 brief path in `REEL_BRIEF`, a JSON object mapping declared inputs to absolute paths
 in `REEL_INPUTS` and a staging directory in `REEL_STAGING`. The stage writes its
 declared output paths relative to staging. After a successful command with every
-declared artifact present, the harness promotes the artifact set as one directory.
+declared artifact present, the harness runs the applicable checks before promoting
+the artifact set as one directory.
 
 A failed stage stops the current tick. Run `reel tick` again to retry it up to
 `max_retries` times, which defaults to two retries after the first attempt.
 After an interruption, tick restarts the interrupted stage and keeps completed
 stages. If the interrupted tick's command is still running, wait for it to exit
 before retrying. Each video records its progress in `state.json`.
+
+## Check staged artifacts
+
+Add a `checks` mapping to `pack.yaml` or `channel.yaml`. Each check targets an
+artifact by its name under `produces`. A pack check applies within that pack and a
+channel check applies to matching artifacts in every installed pack. Both run
+when they target the same artifact.
+
+```yaml
+checks:
+  script-not-empty:
+    artifact: script
+    command: [sh, checks/script-not-empty.sh]
+    uses: [checks/script-not-empty.sh]
+```
+
+The checker runs from the directory of the declaring file. It receives the absolute
+staged path in `REEL_ARTIFACT`. For the example above, the script could contain
+`test -s "$REEL_ARTIFACT"`. Checks must read the artifact without changing it and
+declare all files they depend on under `uses`. Exit `0` to pass, `1` to reject the
+artifact and `2` or higher to report an execution error. A check also reports an
+execution error if it cannot start or exceeds its 120-second time limit.
+
+Checks block by default. Use `blocking: false` to report findings as warnings.
+A blocking failure leaves the previous official artifacts intact. Checks read an
+independent snapshot of the stage output. Each video reuses a check's latest pass
+or rejection when the check definition and the snapshot's contents, declared path,
+and permission bits still match. Execution errors are tried again on eligible ticks.
+Run `reel check` to validate declarations without executing commands.
 
 ## Development
 
