@@ -18,6 +18,7 @@ from reel.artifacts import (
 )
 from reel.channel import ReelError, StagePrerequisiteError
 from reel.checks import StageChecks
+from reel.cross_review import CrossReviewState, CrossReviewSummary, DefectKey
 from reel.pipeline import Stage, StrictModel
 
 
@@ -33,6 +34,8 @@ class GateState(StrictModel):
     rejection_pending: bool = False
     error: str | None = None
     error_revision: str | None = None
+    # Present only for gates whose stage has a review stage, so schema_version stays 1.
+    cross_review: CrossReviewState | None = None
 
 
 @dataclass(frozen=True)
@@ -44,27 +47,69 @@ class GateReview:
     revision: str | None = None
     note: str | None = None
     error: str | None = None
+    cross_review: CrossReviewSummary | None = None
+    # The run cap stopped the stage before it made anything: the owner can only reject.
+    nothing_to_approve: bool = False
 
     @property
     def is_active(self) -> bool:
         return self.status in {"waiting", "missing", "blocked"}
 
 
-def review_revision(video: Path, stage: Stage, round_number: int, hashes: dict[str, ArtifactHashes]) -> str:
+@dataclass(frozen=True)
+class ReviewRecord:
+    """What a reviewed gate's revision holds besides its artifacts (ADR-0017)."""
+
+    # Hash of the last promoted review file, or None if no review was promoted.
+    file: str | None
+    accepted: tuple[DefectKey, ...] = ()
+
+
+def review_revision(
+    video: Path,
+    stage: Stage,
+    round_number: int,
+    hashes: dict[str, ArtifactHashes],
+    reviewed: ReviewRecord | None = None,
+) -> str:
     artifacts = sorted((name, digest.check) for name, digest in hashes.items())
-    payload = dumps([1, video.name, stage.gate, stage.id, round_number, artifacts]).encode()
-    return sha256(payload).hexdigest()
+    fields: list[object] = [1, video.name, stage.gate, stage.id, round_number, artifacts]
+    if stage.review is not None:
+        # Only gates with a reviewer, so existing approvals keep their revision.
+        file = reviewed.file if reviewed is not None else None
+        accepted = sorted(key.as_list() for key in reviewed.accepted) if reviewed is not None else []
+        fields.append([file, accepted])
+    return sha256(dumps(fields).encode()).hexdigest()
 
 
-def inspect_gate(video: Path, stage: Stage, record: GateState) -> tuple[str | None, tuple[Path, ...]]:
+def empty_revision(video: Path, stage: Stage, round_number: int, reviewed: ReviewRecord | None) -> str:
+    """The revision of a gate that has no artifacts to show."""
+    return review_revision(video, stage, round_number, {}, reviewed)
+
+
+def rejected_without_artifacts(
+    video: Path, stage: Stage, gate: GateState, reviewed: ReviewRecord | None
+) -> bool:
+    """Whether the owner's pending rejection was of a gate with nothing to approve."""
+    rejection = gate.last_rejection
+    return rejection is not None and rejection.revision == empty_revision(
+        video, stage, gate.review_round - 1, reviewed
+    )
+
+
+def inspect_gate(
+    video: Path, stage: Stage, record: GateState, reviewed: ReviewRecord | None = None
+) -> tuple[str | None, tuple[Path, ...]]:
     missing = missing_artifacts(video, official_paths(stage).values())
     if missing:
         return None, missing
     hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
-    return review_revision(video, stage, record.review_round, hashes), ()
+    return review_revision(video, stage, record.review_round, hashes, reviewed), ()
 
 
-def snapshot_rejected_artifacts(video: Path, stage: Stage, gate: GateState, previous: Path) -> GateRejection:
+def snapshot_rejected_artifacts(
+    video: Path, stage: Stage, gate: GateState, previous: Path, reviewed: ReviewRecord | None = None
+) -> GateRejection:
     rejection = gate.last_rejection
     if rejection is None:
         raise ReelError(f"Gate {stage.gate!r} is missing its pending rejection record.")
@@ -80,7 +125,7 @@ def snapshot_rejected_artifacts(video: Path, stage: Stage, gate: GateState, prev
         hashes = inspect_artifacts(previous, stage.produces)
     except (ReelError, OSError) as error:
         raise StagePrerequisiteError(f"{message} {error}") from error
-    if review_revision(video, stage, gate.review_round - 1, hashes) != rejection.revision:
+    if review_revision(video, stage, gate.review_round - 1, hashes, reviewed) != rejection.revision:
         raise StagePrerequisiteError(f"{message} The retained artifacts differ from the rejected revision.")
     return rejection
 
@@ -94,13 +139,30 @@ def review_gate(
     reachable: bool,
     downstream_started: bool,
     current: bool = True,
+    reviewed: ReviewRecord | None = None,
+    run_capped: bool = False,
 ) -> GateReview:
+    """Review a stage's gate; `run_capped` means the run cap stopped the stage itself."""
     gate = stage.gate
     if gate is None:
         raise ReelError(f"Stage {stage.id!r} has no gate.")
     paths = {name: video / relative for name, relative in official_paths(stage).items()}
     note = record.last_rejection.note if record.last_rejection else None
     upcoming = GateReview(gate, stage.id, "upcoming", paths, note=note)
+    if run_capped and reachable:
+        # ADR-0017 caps every agent run of a gate cycle; the owner decides even
+        # when the stage never produced output, by rejecting with a note.
+        return GateReview(
+            gate,
+            stage.id,
+            "waiting",
+            paths,
+            empty_revision(video, stage, record.review_round, reviewed),
+            note,
+            f"The cap of agent runs was reached before stage {stage.id!r} made anything to review, "
+            "so there is nothing to approve. Reject the gate with a note to start a new cycle.",
+            nothing_to_approve=True,
+        )
     if record.approved_revision is None and (not complete or not reachable):
         return upcoming
     downstream_error = None
@@ -109,7 +171,7 @@ def review_gate(
             "A later stage has already run. Restore the approved artifacts or start a new video."
         )
     try:
-        revision, missing = inspect_gate(video, stage, record)
+        revision, missing = inspect_gate(video, stage, record, reviewed)
     except (ReelError, OSError) as error:
         if not reachable:
             return upcoming
@@ -142,16 +204,17 @@ def check_reviewed_artifacts(
     checks: StageChecks,
     lock_fd: int,
     warn: Callable[[str], None],
+    reviewed: ReviewRecord | None = None,
 ) -> dict[str, str]:
     official = Promotion(video, stage.id).destination
     with TemporaryDirectory(prefix="review-", dir=video / ".staging") as directory:
         candidate = Path(directory) / "candidate"
         snapshot_artifacts(official, candidate, stage.produces)
         hashes = inspect_artifacts(candidate, stage.produces)
-        if revision != review_revision(video, stage, record.review_round, hashes):
+        if revision != review_revision(video, stage, record.review_round, hashes, reviewed):
             raise ReelError("Artifacts changed before approval checks. Run reel gate show again.")
         checks.run(stage, candidate, hashes, lock_fd, warn)
-        current_revision, _ = inspect_gate(video, stage, record)
+        current_revision, _ = inspect_gate(video, stage, record, reviewed)
         if revision != current_revision:
             raise ReelError("Artifacts changed during approval checks. Run reel gate show again.")
         checks.verify_current_passes(stage, hashes)

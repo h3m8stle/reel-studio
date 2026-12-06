@@ -113,7 +113,8 @@ tools with the channel owner's permissions and writes the declared output paths
 relative to staging. The fingerprint includes the adapter, model, prompt, and
 any additional pack files listed in `uses`. The `reel check` command validates
 the pack without running Codex and rejects agent inputs or outputs marked
-`media: true`.
+`media: true`. An agent run that takes longer than 45 minutes is stopped, with
+every process it started, and counts as a failed attempt.
 
 An agent that cannot proceed can write its reason in `BLOCKED.md` at the staging
 root. A blocker or failed check prevents promotion. After a gate rejection, the
@@ -210,6 +211,104 @@ If an approved artifact goes missing after a later stage starts and its producin
 stage still has the same fingerprint, restore the approved artifact before
 continuing. A stale producing stage can create a replacement through the usual
 staging and review process.
+
+### Cross-review before a gate
+
+A second agent can review a gated stage's text artifacts before you see them
+(ADR-0017). Name a review stage with `review:` on the gated stage, and declare
+that stage as an `agent` stage with a `rubric`:
+
+```yaml
+- id: write
+  executor: agent
+  agent: codex
+  model: gpt-6.2-sol
+  prompt: prompts/write.md
+  gate: script-review
+  review: check-script
+  needs: [brief]
+  produces:
+    script:
+      path: script.md
+- id: check-script
+  executor: agent
+  agent: codex
+  model: gpt-6.2-mini
+  prompt: prompts/review.md
+  rubric: {criteria: rubric.md, severities: severities.yaml}
+  uses: [rubric.md, severities.yaml]
+  needs: [script]
+  produces:
+    review:
+      path: review.json
+```
+
+`criteria` is the Markdown rubric. `severities.yaml` fixes the severity of every
+defect code and may list rubric items the reviewer must judge:
+
+```yaml
+severities:
+  factual-error: blocker
+  weak-hook: major
+  typo: minor
+required: [sources]
+```
+
+`reel check` rejects a review stage that uses the same agent and model as the
+stage it reviews, lacks either rubric file or the `severities` table, produces
+anything other than one `review.json`, or needs a log or `BLOCKED.md`. It also
+rejects any stage that needs a review artifact. A review stage may read only the
+reviewed stage's artifacts and those of the stages it depends on. It runs right
+after that stage, in its own scratch directory, on copies of its `needs`, the
+brief and its pack files, with the channel identity in its prompt. It never
+sees the other stage's log or `BLOCKED.md`. If it changes an official artifact,
+the run fails and text artifacts are restored. Its fingerprint covers what it
+reads, its rubric files, agent and model, so changing them reruns only the
+review stage.
+
+The reviewer writes `review.json` without a verdict:
+
+```json
+{"defects": [{"code": "factual-error", "location": "line 3", "excerpt": "rain is dry",
+              "suggestion": "Rain is water.", "target": "write"}],
+ "cannot_judge": [{"item": "sources", "reason": "No access to the cited paper."}]}
+```
+
+Each defect names a rubric code, a location, an excerpt that must occur in the
+reviewed artifacts once whitespace is normalised, a suggestion, and the reviewed
+stage as `target`. An optional `severity` may raise the rubric's severity but
+never lower it, and an optional `status` is `open` (the default) or `resolved`.
+An invalid file fails the run like a crash: it counts towards `max_retries` and
+is never promoted. Before promotion the harness writes each defect's severity, as
+computed from the rubric, into the file, so an approved review keeps the
+severities it was judged with. A review file edited after promotion no longer
+matches the gate's revision: the review stage runs again.
+
+Code computes the verdict. Blocker and major defects block; minor defects are
+only listed. While blocking defects are open, the reviewed stage runs again
+with them: an `agent` stage in its prompt, a `command` stage in the JSON file
+named by `REEL_REVIEW_DEFECTS`. From the second review, the reviewer receives
+its previous defects, must mark each one `open` or `resolved`, and may add new
+defects only as blockers. Once no blocking defect is open, the gate waits for
+you as usual.
+
+The gate also waits, with a reason, when a limit stops the loop: five reviews
+(`round_cap`), twelve agent runs for the gate cycle including retries
+(`run_cap`), the same defects after a rerun (`no_progress`), a required item the
+reviewer cannot judge (`cannot_judge`), or a reviewer that failed past its
+retries (`reviewer_failed`). The run cap also stops the reviewed stage: if it
+never produced anything, the gate waits with nothing to approve, and you reject
+it with a note to start a new cycle. `reel status` and `reel gate show` show the
+verdict, the counts, the open blocking defects and the reason; `gate show` also
+lists minor defects. Such a gate is approved only with
+`reel approve VIDEO GATE REVISION --accept-defects --reason "..."`. The reason
+and the accepted defects, keyed by code and excerpt, are kept in `state.json`
+and in the approved revision. The same defect raised on a later revision no
+longer blocks. Rejecting with a note, or approving, resets the loop and gives the
+review stage fresh retries; the next reviewer receives your rejection note, which
+outranks the rubric. While a gate
+is approved its review is frozen: editing the rubric or the reviewer's model
+does not run the review again.
 
 Video state keeps schema version 1 with optional gate and fingerprint records.
 This release can read videos created before gates. An older release that
