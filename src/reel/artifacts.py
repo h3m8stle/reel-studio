@@ -43,12 +43,16 @@ def official_paths(stage: Stage) -> dict[str, Path]:
     return {name: Path("artifacts", stage.id, artifact.path) for name, artifact in stage.produces.items()}
 
 
+def require_no_symlink(video: Path, relative: Path) -> None:
+    inside_video = (video / part for part in (relative, *relative.parents) if part.parts)
+    if any(path.is_symlink() for path in inside_video):
+        raise ReelError(f"Official artifact must not use a symbolic link: {relative}")
+
+
 def missing_artifacts(video: Path, relatives: Iterable[Path]) -> tuple[Path, ...]:
     missing = []
     for relative in relatives:
-        inside_video = (video / part for part in (relative, *relative.parents) if part.parts)
-        if any(path.is_symlink() for path in inside_video):
-            raise ReelError(f"Official artifact must not use a symbolic link: {relative}")
+        require_no_symlink(video, relative)
         if not (video / relative).exists():
             missing.append(relative)
     return tuple(missing)
