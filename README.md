@@ -65,11 +65,11 @@ the artifact set as one directory.
 
 A failed stage stops the current tick. Run `reel tick` again to retry it up to
 `max_retries` times, which defaults to two retries after the first attempt.
-When rerunning a previously completed stage, a change to its fingerprint starts
-a fresh set of attempts. After an interruption, tick restarts the interrupted
-stage and keeps completed stages. If the interrupted tick's command is still
-running, wait for it to exit before retrying. Each video records its progress in
-`state.json`.
+A change to the failed attempt's fingerprint starts a fresh set of attempts,
+even if the stage has never completed. After an interruption, tick restarts the
+interrupted stage and keeps completed stages. If the interrupted tick's command
+is still running, wait for it to exit before retrying. Each video records its
+progress in `state.json`.
 
 A stage can list video parameter names under `params` in `pack.yaml`. Set their
 values under `params` in the video's `video.yaml`. Values can be strings,
@@ -77,9 +77,11 @@ booleans, numbers, or null. The command receives only the keys it declared as
 a JSON object in `REEL_PARAMS`. A declared key with no value stops the tick before
 that stage starts.
 
-`reel status` shows which stages are stale. Before each run, `reel tick` records
-the stage declaration, the contents of its `uses` files, its declared input
-artifact hashes, and the values of the parameters it reads in a fingerprint.
+`reel status` reports `stale` when a completed stage's own fingerprint has changed.
+It reports `waiting` for completed stages whose upstream outputs are pending.
+Before each run, `reel tick` captures the stage declaration, the contents of its
+`uses` files, its declared input artifact hashes, and the values of the parameters
+it reads in a fingerprint.
 A previously completed stage without a fingerprint runs once to record it.
 After a rerun, stages that consume unchanged artifact contents can reuse their
 existing outputs.
@@ -141,8 +143,8 @@ continuing. A stale producing stage can create a replacement through the usual
 staging and review process.
 
 Video state keeps schema version 1 with optional gate and fingerprint records.
-An older release that predates fingerprints cannot read state written by this
-release.
+This release can read videos created before gates. An older release that
+predates fingerprints cannot read state written by this release.
 
 ## Development
 

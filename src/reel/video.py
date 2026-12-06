@@ -47,6 +47,8 @@ from reel.positioning import active_g1_revision
 from reel.stage_environment import IN_STAGE_ENV, require_outside_stage
 from reel.storage import write_atomically
 
+type StageStatus = Literal["pending", "running", "failed", "complete"]
+
 
 class VideoSettings(Config):
     pipeline: str
@@ -54,7 +56,7 @@ class VideoSettings(Config):
 
 
 class StageState(StrictModel):
-    status: Literal["pending", "running", "failed", "complete"] = "pending"
+    status: StageStatus = "pending"
     failures: int = Field(default=0, ge=0)
     error: str | None = None
     artifacts: dict[str, str] = Field(default_factory=dict)
@@ -257,7 +259,7 @@ def stage_gate_review(
 
 @dataclass(frozen=True)
 class StageReport:
-    status: str
+    status: StageStatus | Literal["stale", "waiting", "missing", "blocked"]
     detail: str | None = None
 
 
@@ -533,8 +535,7 @@ def run_pipeline(
                 progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
                 state.save(video)
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
-        # A correction to a replacement attempt gets its own retry budget.
-        if progress.artifacts and progress.attempt_fingerprint not in (None, inputs.fingerprint):
+        if progress.attempt_fingerprint not in (None, inputs.fingerprint):
             progress.failures = 0
         action = stage_action(progress, max_retries, stale=not current or bool(missing))
         if action == "exhausted":

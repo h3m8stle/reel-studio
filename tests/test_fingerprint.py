@@ -260,11 +260,16 @@ def test_consumer_reruns_when_a_nested_artifact_changes_type(channel, tmp_path):
     assert final.read_text() == "False"
 
 
-def test_changed_fingerprint_allows_a_new_attempt_after_a_stale_rerun_exhausts_retries(channel, tmp_path):
+@pytest.mark.parametrize("completed_before_failure", [False, True])
+def test_changed_fingerprint_allows_a_new_attempt_after_retries_are_exhausted(
+    channel, tmp_path, completed_before_failure
+):
     set_max_retries(channel, 0)
     runner = CliRunner()
     start_video(tmp_path, runner)
-    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    if completed_before_failure:
+        original = runner.invoke(main, ["tick", "rain"])
+        assert original.exit_code == 0, original.output
     brief = channel / "videos/rain/brief.md"
     writer = channel / "packs/demo/write.sh"
     writer.write_text(
@@ -276,7 +281,7 @@ def test_changed_fingerprint_allows_a_new_attempt_after_a_stale_rerun_exhausts_r
     assert "exited with status 1" in failed.output
     exhausted = runner.invoke(main, ["tick", "rain"])
     assert exhausted.exit_code == 1
-    assert "retries exhausted" in exhausted.output
+    assert "Stage 'write' retries exhausted:" in exhausted.output
 
     brief.write_text("Corrected.\n")
     repaired = runner.invoke(main, ["tick", "rain"])

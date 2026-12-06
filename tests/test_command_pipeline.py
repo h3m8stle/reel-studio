@@ -299,15 +299,17 @@ exit 7
 def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, monkeypatch, lower_retry_limit):
     runner = CliRunner()
     start_video(tmp_path, runner)
-    script = channel / "packs/demo/write.sh"
+    # Vary the command outcome while keeping the stage fingerprint unchanged.
+    (channel / "packs/demo/write.sh").write_text(
+        '[ -n "${REEL_TEST_OUTPUT:-}" ] || exit 7\n'
+        'printf "%s\\n" "$REEL_TEST_OUTPUT" > "$REEL_STAGING/script.md"\n'
+    )
     if lower_retry_limit:
-        script.write_text("exit 7\n")
-        failed = runner.invoke(main, ["tick", "rain"])
+        failed = runner.invoke(main, ["tick", "rain"], env={"REEL_TEST_OUTPUT": None})
         assert failed.exit_code == 1
         assert "Command exited with status 7" in failed.output
 
     artifact = channel / "videos/rain/artifacts/write/script.md"
-    script.write_text('echo "first output" > "$REEL_STAGING/script.md"\n')
     save = VideoState.save
 
     def interrupt_completion(state, video):
@@ -317,13 +319,12 @@ def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, mo
 
     with monkeypatch.context() as patch:
         patch.setattr(VideoState, "save", interrupt_completion)
-        interrupted = runner.invoke(main, ["tick", "rain"])
+        interrupted = runner.invoke(main, ["tick", "rain"], env={"REEL_TEST_OUTPUT": "first output"})
     assert interrupted.exit_code == 1
     assert "Aborted" in interrupted.output
     assert artifact.read_text() == "first output\n"
     assert "write: running" in runner.invoke(main, ["status", "rain"]).output
 
-    script.write_text('echo "replacement output" > "$REEL_STAGING/script.md"\n')
     if lower_retry_limit:
         set_max_retries(channel, 0)
 
@@ -335,7 +336,7 @@ def test_tick_recovers_after_promotion_before_saving_state(channel, tmp_path, mo
         assert not artifact.parent.exists()
         set_max_retries(channel, 1)
 
-    resumed = runner.invoke(main, ["tick", "rain"])
+    resumed = runner.invoke(main, ["tick", "rain"], env={"REEL_TEST_OUTPUT": "replacement output"})
 
     assert resumed.exit_code == 0, resumed.output
     assert artifact.read_text() == "replacement output\n"
