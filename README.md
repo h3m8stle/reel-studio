@@ -117,6 +117,14 @@ feedback and return the producing stage for another attempt. The next tick
 preserves the official artifacts until the replacement passes its checks and is
 promoted. The gate then opens a new review round.
 
+If an approved artifact goes missing after a later stage starts, tick requires
+the approved artifact to be restored before continuing. You can also start a
+new video to produce a replacement.
+
+Video state keeps schema version 1 with optional gate records. This release
+can read videos created before gates. Earlier releases cannot read state
+once a gate decision or approval error has been recorded.
+
 ## Development
 
 ```bash

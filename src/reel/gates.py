@@ -24,6 +24,7 @@ class GateState(StrictModel):
     approved_revision: str | None = None
     last_rejection: GateRejection | None = None
     error: str | None = None
+    error_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,7 @@ def review_gate(
     paths = {name: video / relative for name, relative in gate_paths(stage).items()}
     note = record.last_rejection.note if record.last_rejection else None
     upcoming = GateReview(gate, stage.id, "upcoming", paths, note=note)
-    if not complete or (not reachable and record.approved_revision is None):
+    if record.approved_revision is None and (not complete or not reachable):
         return upcoming
     downstream_error = None
     if record.approved_revision is not None and downstream_started:
@@ -98,18 +99,16 @@ def review_gate(
         return GateReview(gate, stage.id, "approved", paths, revision, note)
     if not reachable:
         return upcoming
-    if missing:
-        return GateReview(
-            gate,
-            stage.id,
-            "missing",
-            paths,
-            note=note,
-            error=f"Missing artifacts: {', '.join(map(str, missing))}",
-        )
+    missing_detail = f"Missing artifacts: {', '.join(map(str, missing))}" if missing else None
     if downstream_error:
-        return GateReview(gate, stage.id, "blocked", paths, revision, note, downstream_error)
-    return GateReview(gate, stage.id, "waiting", paths, revision, note, record.error)
+        detail = f"{missing_detail}. {downstream_error}" if missing_detail else downstream_error
+        return GateReview(gate, stage.id, "blocked", paths, revision, note, detail)
+    if not complete:
+        return upcoming
+    if missing_detail:
+        return GateReview(gate, stage.id, "missing", paths, note=note, error=missing_detail)
+    error_message = record.error if record.error_revision == revision else None
+    return GateReview(gate, stage.id, "waiting", paths, revision, note, error_message)
 
 
 def check_reviewed_artifacts(

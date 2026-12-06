@@ -1,0 +1,600 @@
+import subprocess
+import sys
+from time import monotonic, sleep
+
+import pytest
+import yaml
+from click.testing import CliRunner
+from pipeline_helpers import declare_check, set_max_retries, start_video
+
+from reel.cli import main
+from reel.gates import GateState, review_gate
+from reel.pipeline import Artifact, Stage
+
+
+def add_pipeline_gates(channel):
+    path = channel / "packs/demo/pack.yaml"
+    manifest = yaml.safe_load(path.read_text())
+    stages = manifest["pipelines"]["text"]["stages"]
+    stages[0]["gate"] = "script-review"
+    stages.append(
+        {
+            "id": "finish",
+            "gate": "final-review",
+            "executor": "command",
+            "command": ["sh", "finish.sh"],
+            "needs": ["script"],
+            "produces": {"final": {"path": "final.md"}},
+        }
+    )
+    path.write_text(yaml.safe_dump(manifest))
+    (path.parent / "finish.sh").write_text('printf "Finished\\n" > "$REEL_STAGING/final.md"\n')
+
+
+def shown_revision(runner, gate=None):
+    args = ["gate", "show", "rain"]
+    if gate:
+        args.append(gate)
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+    return next(
+        line.removeprefix("Revision: ")
+        for line in result.output.splitlines()
+        if line.startswith("Revision: ")
+    )
+
+
+def test_tick_pauses_at_each_pipeline_gate(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    artifacts = channel / "videos/rain/artifacts"
+
+    for _ in range(2):
+        result = runner.invoke(main, ["tick", "rain"])
+        assert result.exit_code == 0, result.output
+        assert "Waiting for gate 'script-review'" in result.output
+        assert not (artifacts / "finish").exists()
+
+    status = runner.invoke(main, ["status", "rain"])
+    assert "script-review (write): waiting" in status.output
+    assert "final-review (finish): upcoming" in status.output
+    assert "artifacts/write/script.md" in status.output
+    revision = shown_revision(runner)
+    wrong = runner.invoke(main, ["approve", "rain", "final-review", revision])
+    assert wrong.exit_code == 1
+    approved = runner.invoke(main, ["approve", "rain", "script-review", revision])
+    assert approved.exit_code == 0, approved.output
+    assert not (artifacts / "finish").exists()
+
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'final-review'" in result.output
+    assert (artifacts / "finish/final.md").is_file()
+    approved = runner.invoke(
+        main, ["approve", "rain", "final-review", shown_revision(runner, "final-review")]
+    )
+    assert approved.exit_code == 0, approved.output
+    assert "is complete" in runner.invoke(main, ["tick", "rain"]).output
+
+
+def test_approve_rechecks_only_uncached_blocking_checks_for_the_reviewed_outputs(channel, tmp_path):
+    add_pipeline_gates(channel)
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    config["pipelines"]["text"]["stages"][0]["produces"]["claims"] = {"path": "claims.md"}
+    manifest.write_text(yaml.safe_dump(config))
+    with (pack / "write.sh").open("a") as script:
+        script.write('printf "verified\\n" > "$REEL_STAGING/claims.md"\n')
+
+    def counted_check(owner, filename, name, artifact, command_body="", *, blocking=True):
+        executable = f"{name}.sh"
+        (owner / executable).write_text(f"printf . >> {name}.runs\n{command_body}")
+        declare_check(
+            owner, filename, name, artifact, ["sh", executable], uses=[executable], blocking=blocking
+        )
+
+    counted_check(pack, "pack.yaml", "script-policy", "script")
+    counted_check(channel, "channel.yaml", "claims-policy", "claims", 'grep -qx verified "$REEL_ARTIFACT"\n')
+    counted_check(pack, "pack.yaml", "notes", "claims", blocking=False)
+    counted_check(pack, "pack.yaml", "final-policy", "final")
+
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert (
+        f"claims: {channel / 'videos/rain/artifacts/write/claims.md'}"
+        in runner.invoke(main, ["gate", "show", "rain"]).output
+    )
+    original_revision = shown_revision(runner)
+    claims = channel / "videos/rain/artifacts/write/claims.md"
+    claims.write_text("unverified\n")
+    stale = runner.invoke(main, ["approve", "rain", "script-review", original_revision])
+    assert stale.exit_code == 1
+    assert "does not match the requested revision" in stale.output
+    assert (channel / "claims-policy.runs").read_text() == "."
+
+    approve = ["approve", "rain", "script-review", shown_revision(runner)]
+    first = runner.invoke(main, approve)
+    assert first.exit_code == 1
+    assert "channel/claims-policy did not pass" in first.output
+    cached = runner.invoke(main, approve)
+    assert "cached result" in cached.output
+    assert (channel / "claims-policy.runs").read_text() == ".."
+    assert (pack / "script-policy.runs").read_text() == "."
+    assert "script-review (write): waiting" in runner.invoke(main, ["status", "rain"]).output
+
+    counted_check(channel, "channel.yaml", "claims-policy", "claims", "exit 2\n")
+    for _ in range(2):
+        failed = runner.invoke(main, approve)
+        assert failed.exit_code == 1
+        assert "could not be completed" in failed.output
+    assert (channel / "claims-policy.runs").read_text() == "...."
+
+    config = yaml.safe_load((channel / "channel.yaml").read_text())
+    del config["checks"]["claims-policy"]
+    (channel / "channel.yaml").write_text(yaml.safe_dump(config))
+    counted_check(pack, "pack.yaml", "new-policy", "claims")
+    counted_check(pack, "pack.yaml", "script-policy", "script", "exit 0\n")
+    (pack / "notes.sh").unlink()
+    (pack / "final-policy.sh").unlink()
+    result = runner.invoke(main, approve)
+    assert result.exit_code == 0, result.output
+    assert (pack / "new-policy.runs").read_text() == "."
+    assert (pack / "script-policy.runs").read_text() == ".."
+    assert (pack / "notes.runs").read_text() == "."
+    assert (channel / "claims-policy.runs").read_text() == "...."
+    assert claims.read_text() == "unverified\n"
+
+
+def test_unchanged_gate_approval_runs_no_check_commands(channel, tmp_path):
+    add_pipeline_gates(channel)
+    pack = channel / "packs/demo"
+    for name, blocking in [("required", True), ("advisory", False)]:
+        declare_check(
+            pack, "pack.yaml", name, "script", ["sh", "-c", f"printf . >> {name}.runs"], blocking=blocking
+        )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    assert (pack / "required.runs").read_text() == "."
+    assert (pack / "advisory.runs").read_text() == "."
+
+
+@pytest.mark.parametrize("change", ["snapshot", "official", "definition"])
+def test_approve_refuses_changes_during_checks(channel, tmp_path, change):
+    add_pipeline_gates(channel)
+    pack = channel / "packs/demo"
+    (pack / "policy.sh").write_text("exit 0\n")
+    declare_check(pack, "pack.yaml", "policy", "script", ["sh", "policy.sh"], uses=["policy.sh"])
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    official = channel / "videos/rain/artifacts/write/script.md"
+    original_bytes = official.read_bytes()
+    mutations = {
+        "snapshot": 'echo changed > "$REEL_ARTIFACT"\n',
+        "official": "echo changed > ../../videos/rain/artifacts/write/script.md\n",
+        "definition": "echo '# changed' >> policy.sh\n",
+    }
+    (pack / "policy.sh").write_text(mutations[change])
+    args = ["approve", "rain", "script-review", shown_revision(runner)]
+
+    failed = runner.invoke(main, args)
+    assert failed.exit_code == 1
+    assert "changed during" in failed.output
+    assert "script-review (write): waiting" in runner.invoke(main, ["status", "rain"]).output
+    assert official.read_bytes() == (b"changed\n" if change == "official" else original_bytes)
+
+
+def test_reject_preserves_note_and_artifacts_until_a_successful_retry(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    pack = channel / "packs/demo"
+    script = pack / "write.sh"
+    original_command = script.read_text()
+    (pack / "policy.sh").write_text('test -s "$REEL_ARTIFACT"\n')
+    declare_check(pack, "pack.yaml", "policy", "script", ["sh", "policy.sh"], uses=["policy.sh"])
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    official = channel / "videos/rain/artifacts/write/script.md"
+    original_bytes = official.read_bytes()
+    revision = shown_revision(runner)
+    args = ["reject", "rain", "script-review", revision, "--note"]
+    assert runner.invoke(main, [*args, " "]).exit_code == 1
+    assert runner.invoke(main, [*args, "Verify the source for the opening claim."]).exit_code == 0
+
+    script.write_text(': > "$REEL_STAGING/script.md"\n')
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "policy did not pass" in failed.output
+    assert official.read_bytes() == original_bytes
+    status = runner.invoke(main, ["status", "rain"])
+    assert "write: failed" in status.output
+    assert "Verify the source for the opening claim." in status.output
+    assert not (official.parents[1] / "finish").exists()
+
+    script.write_text(original_command)
+    assert "Waiting for gate 'script-review'" in runner.invoke(main, ["tick", "rain"]).output
+    assert official.read_bytes() == original_bytes
+    assert shown_revision(runner) != revision
+    assert runner.invoke(main, ["approve", "rain", "script-review", revision]).exit_code == 1
+    assert runner.invoke(main, ["reject", "rain", "script-review", revision, "--note", "Old"]).exit_code == 1
+    assert "Verify the source" in runner.invoke(main, ["gate", "show", "rain"]).output
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+@pytest.mark.parametrize("caller", ["stage", "checker"])
+def test_stage_process_cannot_decide_a_gate_in_an_idle_video(channel, tmp_path, action, caller):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    revision = shown_revision(runner)
+    created = runner.invoke(
+        main, ["new", "other", "--pipeline", "demo.text", "--brief", str(tmp_path / "idea.md")]
+    )
+    assert created.exit_code == 0, created.output
+    pack = channel / "packs/demo"
+    cli = [
+        sys.executable,
+        "-c",
+        "from reel.cli import main; main()",
+        action,
+        "rain",
+        "script-review",
+        revision,
+    ]
+    if action == "reject":
+        cli.extend(["--note", "Do not save this."])
+    (pack / "call.py").write_text(
+        f"import subprocess\nraise SystemExit(subprocess.run({cli!r}, check=False).returncode)\n"
+    )
+    if caller == "stage":
+        (pack / "write.sh").write_text(f'"{sys.executable}" call.py\n')
+    else:
+        declare_check(pack, "pack.yaml", "caller", "script", [sys.executable, "call.py"])
+
+    result = runner.invoke(main, ["tick", "other"])
+    assert result.exit_code == 1
+    assert f"Cannot {action} a gate from inside a Reel stage." in result.output
+    shown = runner.invoke(main, ["gate", "show", "rain"])
+    assert "script-review (write): waiting" in shown.output
+    assert "Last rejection" not in shown.output
+    assert shown_revision(runner) == revision
+
+
+def test_concurrent_gate_decisions_contend_for_the_video_lock(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    pack = channel / "packs/demo"
+    (pack / "wait.py").write_text(
+        "from pathlib import Path\n"
+        "from time import sleep\n"
+        "Path('approving').touch()\n"
+        "while not Path('release').exists():\n"
+        "    sleep(0.02)\n"
+    )
+    declare_check(pack, "pack.yaml", "wait", "script", [sys.executable, "wait.py"])
+    revision = shown_revision(runner)
+    command = [sys.executable, "-c", "from reel.cli import main; main()"]
+    with subprocess.Popen(
+        [*command, "approve", "rain", "script-review", revision],
+        cwd=channel,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ) as first:
+        try:
+            deadline = monotonic() + 10
+            while not (pack / "approving").exists() and first.poll() is None and monotonic() < deadline:
+                sleep(0.02)
+            assert (pack / "approving").exists()
+            competing = runner.invoke(
+                main, ["reject", "rain", "script-review", revision, "--note", "Too late"]
+            )
+            assert competing.exit_code == 1
+            assert "already running" in competing.output
+
+            update = runner.invoke(main, ["pack", "update", "demo", "--force"])
+            assert update.exit_code == 1
+            assert "Cannot update pack 'demo' while video 'rain' is running." in update.output
+        finally:
+            (pack / "release").touch()
+        output, _ = first.communicate(timeout=10)
+        assert first.returncode == 0, output
+    assert "script-review (write): approved" in runner.invoke(main, ["status", "rain"]).output
+
+
+@pytest.mark.parametrize("reproduce", ["same", "different"])
+def test_tick_recovers_missing_gated_artifacts_and_keeps_only_matching_approval(channel, tmp_path, reproduce):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    revision = shown_revision(runner)
+    assert runner.invoke(main, ["approve", "rain", "script-review", revision]).exit_code == 0
+    video = channel / "videos/rain"
+    official = video / "artifacts/write/script.md"
+    official.unlink()
+
+    for args in [["gate", "show", "rain"], ["status", "rain"]]:
+        result = runner.invoke(main, args)
+        assert "script-review (write): missing" in result.output
+        assert "Missing artifacts: artifacts/write/script.md" in result.output
+    assert runner.invoke(main, ["approve", "rain", "script-review", revision]).exit_code == 1
+    if reproduce == "different":
+        (channel / "packs/demo/write.sh").write_text('echo changed > "$REEL_STAGING/script.md"\n')
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert official.is_file()
+    assert (video / "artifacts/finish/final.md").exists() == (reproduce == "same")
+    expected_gate = "final-review" if reproduce == "same" else "script-review"
+    assert f"Waiting for gate {expected_gate!r}" in resumed.output
+
+
+def test_tick_stops_if_an_approved_artifact_changed(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)]).exit_code == 0
+    artifacts = channel / "videos/rain/artifacts"
+    script = artifacts / "write/script.md"
+    script.write_text("An edit before the next tick.\n")
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert "Waiting for gate 'script-review'" in resumed.output
+    assert not (artifacts / "finish").exists()
+    assert runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)]).exit_code == 0
+    assert "Waiting for gate 'final-review'" in runner.invoke(main, ["tick", "rain"]).output
+
+    script.write_text("An edit after a downstream stage.\n")
+    blocked = runner.invoke(main, ["tick", "rain"])
+    assert blocked.exit_code == 1
+    assert "A later stage has already run." in blocked.output
+    assert (artifacts / "finish/final.md").is_file()
+
+
+def test_check_rejects_duplicate_gate_ids_in_one_pipeline(channel):
+    add_pipeline_gates(channel)
+    manifest = channel / "packs/demo/pack.yaml"
+    manifest.write_text(manifest.read_text().replace("final-review", "script-review"))
+
+    result = CliRunner().invoke(main, ["check"])
+    assert result.exit_code == 1
+    assert "Duplicate gate 'script-review'" in result.output
+
+
+def test_tick_does_not_continue_if_an_executor_changes_an_earlier_approved_artifact(channel, tmp_path):
+    add_pipeline_gates(channel)
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    stages = config["pipelines"]["text"]["stages"]
+    stages.insert(
+        1,
+        {
+            "id": "middle",
+            "executor": "command",
+            "command": [sys.executable, "middle.py"],
+            "needs": ["script"],
+            "produces": {"middle": {"path": "middle.md"}},
+        },
+    )
+    stages[-1]["needs"] = ["middle"]
+    manifest.write_text(yaml.safe_dump(config))
+    (pack / "middle.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        'Path(json.loads(os.environ["REEL_INPUTS"])["script"]).write_text("changed")\n'
+        '(Path(os.environ["REEL_STAGING"]) / "middle.md").write_text("middle")\n'
+    )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)]).exit_code == 0
+
+    blocked = runner.invoke(main, ["tick", "rain"])
+    assert blocked.exit_code == 1
+    assert "Gate 'script-review' changed during the tick." in blocked.output
+    assert not (channel / "videos/rain/artifacts/finish").exists()
+
+
+def test_restoring_approved_artifact_after_failed_repair_recovers_video(channel, tmp_path):
+    add_pipeline_gates(channel)
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)]).exit_code == 0
+    script = channel / "videos/rain/artifacts/write/script.md"
+    original = script.read_bytes()
+    script.unlink()
+    (channel / "packs/demo/write.sh").write_text("exit 1\n")
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "retries exhausted" in failed.output
+
+    script.write_bytes(original)
+    restored = runner.invoke(main, ["tick", "rain"])
+    assert restored.exit_code == 0, restored.output
+    assert "Waiting for gate 'final-review'" in restored.output
+
+
+def test_invalid_gate_artifact_keeps_later_recorded_approval_visible(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    for gate in ("script-review", "final-review"):
+        assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+        assert runner.invoke(main, ["approve", "rain", gate, shown_revision(runner)]).exit_code == 0
+    script = channel / "videos/rain/artifacts/write/script.md"
+    script.unlink()
+    script.symlink_to(script.name)
+
+    status = runner.invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert "script-review (write): blocked" in status.output
+    assert "final-review (finish): approved" in status.output
+    assert "Restore the approved artifacts or start a new video." in status.output
+    assert shown_revision(runner, "final-review")
+    current = runner.invoke(main, ["gate", "show", "rain"])
+    assert current.exit_code == 0, current.output
+    assert "must not use a symbolic link" in current.output
+
+
+def test_status_shows_stage_progress_when_the_pack_is_missing(channel, tmp_path):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    (channel / "packs/demo/pack.yaml").unlink()
+
+    status = runner.invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert "write: complete" in status.output
+    assert "Pack manifest is missing" in status.output
+
+
+def test_gate_reject_cannot_change_a_video_through_an_external_symlink(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    revision = shown_revision(runner)
+    video = channel / "videos/rain"
+    external = video.rename(tmp_path / "external")
+    previous_state = (external / "state.json").read_bytes()
+    video.symlink_to(external, target_is_directory=True)
+
+    result = runner.invoke(main, ["reject", "rain", "script-review", revision, "--note", "Out of channel"])
+    assert result.exit_code == 1
+    assert "must not use a symbolic link" in result.output
+    assert (external / "state.json").read_bytes() == previous_state
+
+
+def test_missing_approved_artifact_blocks_without_rerunning_a_stage_used_downstream(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)]).exit_code == 0
+    assert "Waiting for gate 'final-review'" in runner.invoke(main, ["tick", "rain"]).output
+    script = channel / "videos/rain/artifacts/write/script.md"
+    original = script.read_bytes()
+    script.unlink()
+    (channel / "packs/demo/write.sh").write_text('echo replacement > "$REEL_STAGING/script.md"\n')
+
+    for args in [["gate", "show", "rain"], ["status", "rain"]]:
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        assert "script-review (write): blocked" in result.output
+        assert "Missing artifacts: artifacts/write/script.md" in result.output
+    blocked = runner.invoke(main, ["tick", "rain"])
+    assert blocked.exit_code == 1
+    assert "Restore the approved artifacts or start a new video." in blocked.output
+    assert not script.exists()
+
+    script.write_bytes(original)
+    assert "Waiting for gate 'final-review'" in runner.invoke(main, ["tick", "rain"]).output
+
+
+def test_gate_shows_approval_error_only_for_the_revision_that_failed(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    declare_check(channel, "channel.yaml", "policy", "script", ["false"])
+    revision = shown_revision(runner)
+    failed = runner.invoke(main, ["approve", "rain", "script-review", revision])
+    assert failed.exit_code == 1
+    assert (
+        "Review issue: Check channel/policy did not pass"
+        in runner.invoke(main, ["gate", "show", "rain"]).output
+    )
+
+    (channel / "videos/rain/artifacts/write/script.md").write_text("Revised script\n")
+    assert shown_revision(runner) != revision
+    for args in [["gate", "show", "rain"], ["status", "rain"]]:
+        result = runner.invoke(main, args)
+        assert "script-review (write): waiting" in result.output
+        assert "Review issue:" not in result.output
+
+
+def test_review_gate_eligibility_depends_on_stage_artifacts_and_prior_approval(tmp_path):
+    stage = Stage(
+        id="write",
+        gate="script-review",
+        executor="command",
+        command=["true"],
+        produces={"script": Artifact(path="script.md")},
+    )
+    record = GateState()
+
+    def review(*, complete=True, reachable=True, downstream_started=False):
+        return review_gate(
+            tmp_path,
+            stage,
+            record,
+            complete=complete,
+            reachable=reachable,
+            downstream_started=downstream_started,
+        )
+
+    assert review(complete=False).status == "upcoming"
+    assert review(reachable=False).status == "upcoming"
+    assert review().status == "missing"
+    official = tmp_path / "artifacts/write/script.md"
+    official.parent.mkdir(parents=True)
+    official.write_text("script")
+    waiting = review()
+    assert waiting.status == "waiting"
+    assert waiting.revision is not None
+    record.approved_revision = waiting.revision
+    assert review().status == "approved"
+    assert review(reachable=False).status == "approved"
+
+    official.write_text("revised")
+    assert review().status == "waiting"
+    assert review().revision != waiting.revision
+    assert review(downstream_started=True).status == "blocked"
+    official.unlink()
+    assert review(downstream_started=True).status == "blocked"
+    assert review(complete=False, downstream_started=True).status == "blocked"
+
+
+def test_same_artifacts_have_a_new_revision_for_a_new_review_round(tmp_path):
+    stage = Stage(
+        id="write",
+        gate="script-review",
+        executor="command",
+        command=["true"],
+        produces={"script": Artifact(path="script.md")},
+    )
+    official = tmp_path / "artifacts/write/script.md"
+    official.parent.mkdir(parents=True)
+    official.write_text("script")
+    first = review_gate(
+        tmp_path,
+        stage,
+        GateState(),
+        complete=True,
+        reachable=True,
+        downstream_started=False,
+    )
+    second = review_gate(
+        tmp_path,
+        stage,
+        GateState(review_round=1),
+        complete=True,
+        reachable=True,
+        downstream_started=False,
+    )
+    assert first.revision is not None
+    assert second.revision is not None
+    assert first.revision != second.revision

@@ -43,6 +43,7 @@ class StageState(StrictModel):
 
 
 class VideoState(StrictModel):
+    # Gate records are optional for videos created before pipeline gates.
     schema_version: Literal[1]
     g1_revision: G1Revision | None = None
     stages: dict[Name, StageState]
@@ -309,6 +310,8 @@ def decide_gate(
     with lock_video(video) as lock_fd:
         state = VideoState.load(video)
         recover_promotions(video, state)
+        # Approval validates the blocking checks for the artifacts at this gate.
+        # The check command validates declarations across the channel and all installed packs.
         pipeline = video_pipeline(root, video, state, validate_checks=False)
         review = next(
             (item for item in gate_reviews(video, pipeline, state) if item.is_active),
@@ -329,6 +332,7 @@ def decide_gate(
             record.review_round += 1
             record.approved_revision = None
             record.error = None
+            record.error_revision = None
             progress.status = "pending"
             progress.failures = 0
             progress.error = None
@@ -345,11 +349,13 @@ def decide_gate(
                     raise ReelError("The pipeline changed during approval checks. Run reel gate show again.")
             except (ReelError, OSError) as error:
                 record.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
+                record.error_revision = revision
                 state.save(video)
                 raise
             progress.artifacts = hashes
             record.approved_revision = revision
             record.error = None
+            record.error_revision = None
         state.save(video)
 
 
@@ -380,24 +386,20 @@ def run_pipeline(
         progress = state.stages[stage.id]
         promotion = Promotion(video, stage.id)
         review = stage_gate_review(video, pipeline, state, index)
-        if stage.gate is not None and progress.status in {"running", "failed"}:
-            record = state.gates.get(stage.gate)
-            if record is not None and record.approved_revision is not None:
-                restored = review_gate(
-                    video, stage, record, complete=True, reachable=True, downstream_started=False
-                )
-                if restored.status == "approved":
-                    # A previously approved output may have been restored after a failed repair.
-                    hashes = inspect_artifacts(promotion.destination, stage.produces)
-                    progress.status = "complete"
-                    progress.failures = 0
-                    progress.error = None
-                    progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
-                    state.save(video)
-                    review = restored
-        if review is not None and review.status == "missing":
-            progress.status = "pending"
-            progress.failures = 0
+        if review is not None:
+            if review.status == "blocked":
+                raise ReelError(f"Gate {review.id!r} is blocked. {review.error}")
+            if review.status == "missing":
+                progress.status = "pending"
+                progress.failures = 0
+            if review.status == "approved" and progress.status != "complete":
+                # The approved output was restored after a failed repair.
+                hashes = inspect_artifacts(promotion.destination, stage.produces)
+                progress.status = "complete"
+                progress.failures = 0
+                progress.error = None
+                progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
+                state.save(video)
         action = stage_action(progress, max_retries)
         if action == "exhausted":
             if progress.status == "running":
