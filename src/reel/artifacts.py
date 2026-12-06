@@ -1,17 +1,20 @@
+from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from json import dumps
 from pathlib import Path
 from shutil import copy2, copytree, rmtree
 from stat import S_IMODE, S_IRWXU
+from typing import Literal
 from unicodedata import normalize
 
 from reel.channel import ReelError
-from reel.pipeline import Artifact
+from reel.pipeline import Artifact, Stage
 
 
 @dataclass(frozen=True)
 class ArtifactHashes:
+    kind: Literal["file", "directory"]
     official: str
     check: str
 
@@ -23,15 +26,32 @@ def artifact_hashes(path: Path) -> ArtifactHashes:
     if path.is_file():
         with path.open("rb") as stream:
             digest = file_digest(stream, "sha256").hexdigest()
-        return ArtifactHashes(digest, sha256(f"file:{mode}:{digest}".encode()).hexdigest())
+        return ArtifactHashes("file", digest, sha256(f"file:{mode}:{digest}".encode()).hexdigest())
     if not path.is_dir():
         raise ReelError(f"Staged artifact must be a regular file or directory: {path.name}")
     children = [(child.name, artifact_hashes(child)) for child in sorted(path.iterdir())]
-    official = dumps([(name, hashes.official) for name, hashes in children]).encode()
+    official = dumps([(name, hashes.kind, hashes.official) for name, hashes in children]).encode()
     check = dumps([(name, hashes.check) for name, hashes in children]).encode()
     return ArtifactHashes(
-        sha256(official).hexdigest(), sha256(f"directory:{mode}:".encode() + check).hexdigest()
+        "directory",
+        sha256(official).hexdigest(),
+        sha256(f"directory:{mode}:".encode() + check).hexdigest(),
     )
+
+
+def official_paths(stage: Stage) -> dict[str, Path]:
+    return {name: Path("artifacts", stage.id, artifact.path) for name, artifact in stage.produces.items()}
+
+
+def missing_artifacts(video: Path, relatives: Iterable[Path]) -> tuple[Path, ...]:
+    missing = []
+    for relative in relatives:
+        inside_video = (video / part for part in (relative, *relative.parents) if part.parts)
+        if any(path.is_symlink() for path in inside_video):
+            raise ReelError(f"Official artifact must not use a symbolic link: {relative}")
+        if not (video / relative).exists():
+            missing.append(relative)
+    return tuple(missing)
 
 
 def staged_paths(directory: Path, artifacts: dict[str, Artifact]) -> dict[str, Path]:
@@ -66,7 +86,7 @@ def inspect_artifacts(directory: Path, artifacts: dict[str, Artifact]) -> dict[s
     for name, path in staged_paths(directory, artifacts).items():
         content = artifact_hashes(path)
         payload = dumps([Path(artifacts[name].path).as_posix(), content.check]).encode()
-        hashes[name] = ArtifactHashes(content.official, sha256(payload).hexdigest())
+        hashes[name] = ArtifactHashes(content.kind, content.official, sha256(payload).hexdigest())
     return hashes
 
 

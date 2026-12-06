@@ -121,16 +121,15 @@ def new(video: str, pipeline: str, brief: Path) -> None:
 @main.command()
 @click.argument("video")
 def status(video: str) -> None:
-    """Show a video's recorded stage progress."""
-    stages, gates = video_status(find_channel(), video)
-    for stage, progress in stages.items():
-        detail = f" — {progress.error}" if progress.error else ""
+    """Show a video's stage progress and review gates."""
+    report = video_status(find_channel(), video)
+    for stage, progress in report.stages.items():
+        detail = f" — {progress.detail}" if progress.detail else ""
         click.echo(f"{stage}: {progress.status}{detail}")
-    try:
-        for review in gates:
-            show_review(review)
-    except (ReelError, OSError) as error:
-        show_warning(f"Cannot show pipeline gates: {error}")
+    for review in report.gates:
+        show_review(review)
+    if report.error:
+        show_warning(f"Cannot inspect the current pipeline: {report.error}")
 
 
 def show_review(review: GateReview, *, detailed: bool = False) -> None:
