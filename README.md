@@ -86,6 +86,41 @@ A previously completed stage without a fingerprint runs once to record it.
 After a rerun, stages that consume unchanged artifact contents can reuse their
 existing outputs.
 
+### Run a Codex agent stage
+
+Install the Codex CLI and sign in with a ChatGPT account using `codex login`.
+Declare an adapter, a model available to that account, and a UTF-8 prompt file
+relative to the pack directory.
+
+```yaml
+pipelines:
+  text:
+    stages:
+      - id: write
+        executor: agent
+        agent: codex
+        model: gpt-6.2-sol
+        prompt: prompts/write.md
+        needs: [brief]
+        produces:
+          script:
+            path: script.md
+```
+
+The agent receives the video's pinned G1 positioning, the paths of declared
+inputs and files in `uses`, and the declared video parameters. Codex runs pack
+tools with the channel owner's permissions and writes the declared output paths
+relative to staging. The fingerprint includes the adapter, model, prompt, and
+any additional pack files listed in `uses`. The `reel check` command validates
+the pack without running Codex and rejects agent inputs or outputs marked
+`media: true`.
+
+An agent that cannot proceed can write its reason in `BLOCKED.md` at the staging
+root. A blocker or failed check prevents promotion. After a gate rejection, the
+agent receives the owner's note and a copy of the rejected artifacts to revise
+in staging. Keep the rejected artifacts and their output declarations intact
+until a replacement passes checks.
+
 ## Check staged artifacts
 
 Add a `checks` mapping to `pack.yaml` or `channel.yaml`. Each check targets an

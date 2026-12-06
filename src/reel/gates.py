@@ -16,7 +16,7 @@ from reel.artifacts import (
     official_paths,
     snapshot_artifacts,
 )
-from reel.channel import ReelError
+from reel.channel import ReelError, StagePrerequisiteError
 from reel.checks import StageChecks
 from reel.pipeline import Stage, StrictModel
 
@@ -30,6 +30,7 @@ class GateState(StrictModel):
     review_round: int = Field(default=0, ge=0)
     approved_revision: str | None = None
     last_rejection: GateRejection | None = None
+    rejection_pending: bool = False
     error: str | None = None
     error_revision: str | None = None
 
@@ -61,6 +62,27 @@ def inspect_gate(video: Path, stage: Stage, record: GateState) -> tuple[str | No
         return None, missing
     hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
     return review_revision(video, stage, record.review_round, hashes), ()
+
+
+def snapshot_rejected_artifacts(video: Path, stage: Stage, gate: GateState, previous: Path) -> GateRejection:
+    rejection = gate.last_rejection
+    if rejection is None:
+        raise ReelError(f"Gate {stage.gate!r} is missing its pending rejection record.")
+    official = Promotion(video, stage.id).destination
+    message = (
+        f"Restore the artifacts for rejected gate {stage.gate!r} revision {rejection.revision}. "
+        "If the pack's output declaration changed, restore the previous declaration too."
+    )
+    try:
+        if missing_artifacts(video, official_paths(stage).values()):
+            raise ReelError("A rejected artifact is missing.")
+        snapshot_artifacts(official, previous, stage.produces)
+        hashes = inspect_artifacts(previous, stage.produces)
+    except (ReelError, OSError) as error:
+        raise StagePrerequisiteError(f"{message} {error}") from error
+    if review_revision(video, stage, gate.review_round - 1, hashes) != rejection.revision:
+        raise StagePrerequisiteError(f"{message} The retained artifacts differ from the rejected revision.")
+    return rejection
 
 
 def review_gate(

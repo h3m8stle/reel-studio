@@ -1,0 +1,159 @@
+from dataclasses import dataclass
+from json import dumps
+from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, environ, fdopen, fstat
+from os import open as open_fd
+from pathlib import Path
+from stat import S_ISREG
+from subprocess import DEVNULL, PIPE, STDOUT, TimeoutExpired, run
+from typing import Protocol, TextIO
+
+from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
+from reel.fingerprint import VideoParam
+from reel.pipeline import BLOCKED_FILENAME, AgentStage
+from reel.stage_environment import IN_STAGE_ENV
+
+BLOCKED_LIMIT = 4096
+
+
+class InvalidBlockerError(ReelError):
+    """The agent's blocker file does not satisfy the staging contract."""
+
+
+class AgentAdapter(Protocol):
+    def run(self, model: str, prompt: str, work: Path, log: TextIO, lock_fd: int) -> int: ...
+
+
+class CodexAdapter:
+    def run(self, model: str, prompt: str, work: Path, log: TextIO, lock_fd: int) -> int:
+        env = {**environ, IN_STAGE_ENV: "1"}
+        env.pop("CODEX_API_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
+        codex = ["codex", "-c", 'model_provider="openai"']
+        try:
+            login = run(
+                [*codex, "login", "status"],
+                cwd=work,
+                env=env,
+                stdin=DEVNULL,
+                stdout=PIPE,
+                stderr=STDOUT,
+                text=True,
+                errors="replace",
+                timeout=10,
+                check=False,
+                shell=False,
+            )
+        except FileNotFoundError as error:
+            raise StagePrerequisiteError(
+                "Codex CLI is unavailable. Install codex and run codex login."
+            ) from error
+        except OSError as error:
+            raise StagePrerequisiteError(f"Cannot launch Codex to check its login: {error}") from error
+        except TimeoutExpired as error:
+            raise StagePrerequisiteError("Timed out checking Codex login. Run codex login status.") from error
+        if login.returncode or "Logged in using ChatGPT" not in login.stdout.splitlines():
+            raise StagePrerequisiteError(
+                "Codex requires a ChatGPT login. Run codex login with your ChatGPT account."
+            )
+
+        result = run(
+            [
+                *codex,
+                "-c",
+                'approval_policy="never"',
+                "-c",
+                f'shell_environment_policy.set.{IN_STAGE_ENV}="1"',
+                "exec",
+                "--sandbox",
+                "danger-full-access",
+                "--skip-git-repo-check",
+                f"--model={model}",
+                "--",
+                "-",
+            ],
+            cwd=work,
+            env=env,
+            input=prompt.encode("utf-8"),
+            stdout=log,
+            stderr=STDOUT,
+            pass_fds=(lock_fd,),
+            check=False,
+            shell=False,
+        )
+        return result.returncode
+
+
+AGENT_ADAPTERS: dict[str, AgentAdapter] = {"codex": CodexAdapter()}
+
+
+@dataclass(frozen=True)
+class RejectedOutput:
+    note: str
+    paths: dict[str, Path]
+
+
+def agent_prompt(
+    stage: AgentStage,
+    instructions: str,
+    identity: str,
+    inputs: dict[str, Path],
+    params: dict[str, VideoParam],
+    *,
+    used_files: dict[str, Path],
+    previous: RejectedOutput | None,
+) -> str:
+    context = {
+        "stage": stage.id,
+        "inputs": {name: str(path) for name, path in inputs.items()},
+        "uses": {name: str(path) for name, path in used_files.items()},
+        "params": params,
+        "outputs": {name: artifact.path for name, artifact in stage.produces.items()},
+    }
+    prompt = (
+        "Run this Reel stage. Read inputs without modifying them. Write every declared output "
+        "at its relative path under the current staging directory. Create parent directories as needed. "
+        f"If you cannot finish, write the reason in {BLOCKED_FILENAME} at the staging root "
+        f"as UTF-8 text of at most {BLOCKED_LIMIT} bytes. "
+        "A final chat message does not count as an artifact.\n\n"
+        f"Stage context (JSON):\n{dumps(context, ensure_ascii=False, indent=2)}\n\n"
+        f"Channel identity (the video's approved G1 positioning):\n{identity}\n\n"
+        f"Pack prompt:\n{instructions}\n"
+    )
+    if previous is not None:
+        paths = {name: str(path) for name, path in previous.paths.items()}
+        prompt += (
+            "\nRevise the previous outputs using the owner's rejection note. "
+            "Read the previous outputs without modifying them and write replacements to staging.\n"
+            f"Previous output paths (JSON):\n{dumps(paths, ensure_ascii=False, indent=2)}\n"
+            f"Owner's rejection note:\n{previous.note}\n"
+        )
+    return prompt
+
+
+def check_agent_blocked(work: Path) -> None:
+    directory_fd = open_directory_nofollow(work, "Agent staging directory")
+    try:
+        try:
+            fd = open_fd(BLOCKED_FILENAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=directory_fd)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise InvalidBlockerError(
+                f"{BLOCKED_FILENAME} must be a regular UTF-8 file in staging."
+            ) from error
+        with fdopen(fd, "rb") as stream:
+            info = fstat(stream.fileno())
+            if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise InvalidBlockerError(f"{BLOCKED_FILENAME} must be a regular UTF-8 file in staging.")
+            contents = stream.read(BLOCKED_LIMIT + 1)
+    finally:
+        close(directory_fd)
+    if len(contents) > BLOCKED_LIMIT:
+        raise InvalidBlockerError(f"{BLOCKED_FILENAME} must be at most {BLOCKED_LIMIT} bytes.")
+    try:
+        reason = contents.decode("utf-8").strip()
+    except UnicodeDecodeError as error:
+        raise InvalidBlockerError(f"{BLOCKED_FILENAME} must be a regular UTF-8 file in staging.") from error
+    if not reason:
+        raise InvalidBlockerError(f"{BLOCKED_FILENAME} must explain why the stage is blocked.")
+    raise ReelError(f"Agent reported a blocker in {BLOCKED_FILENAME}: {reason}")

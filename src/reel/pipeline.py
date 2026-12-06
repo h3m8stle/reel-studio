@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections.abc import Hashable
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
@@ -127,11 +129,9 @@ class Artifact(StrictModel):
     media: bool = False
 
 
-class Stage(StrictModel):
+class StageDefinition(StrictModel):
     id: Name
     gate: Name | None = None
-    executor: Literal["command"]
-    command: list[str] = Field(min_length=1)
     uses: list[str] = Field(default_factory=list)
     needs: list[Name] = Field(default_factory=list)
     params: list[Name] = Field(default_factory=list)
@@ -142,11 +142,29 @@ class Stage(StrictModel):
         return all(artifact.media for artifact in self.produces.values())
 
 
+class CommandStage(StageDefinition):
+    executor: Literal["command"]
+    command: list[str] = Field(min_length=1)
+
+
+class AgentStage(StageDefinition):
+    executor: Literal["agent"]
+    agent: Literal["codex"]
+    model: str
+    prompt: str
+
+
+type Stage = Annotated[CommandStage | AgentStage, Field(discriminator="executor")]
+
+BLOCKED_FILENAME = "BLOCKED.md"
+
+
 class Pipeline(StrictModel):
     stages: list[Stage] = Field(min_length=1)
 
-    def ordered_stages(self, pack_dir: Path) -> tuple[Stage, ...]:
+    def resolve(self, pack_dir: Path) -> ResolvedPipeline:
         stages: dict[str, Stage] = {}
+        agent_prompts: dict[str, str] = {}
         producers: dict[str, str] = {}
         gates: set[str] = set()
         for stage in self.stages:
@@ -157,13 +175,20 @@ class Pipeline(StrictModel):
                 if stage.gate in gates:
                     raise ReelError(f"Duplicate gate {stage.gate!r}.")
                 gates.add(stage.gate)
-            if not stage.command[0] or any("\x00" in argument for argument in stage.command):
+            if isinstance(stage, AgentStage):
+                if not stage.model or any(char.isspace() or category(char) == "Cc" for char in stage.model):
+                    raise ReelError(f"Stage {stage.id!r} has an invalid model.")
+                agent_prompts[stage.id] = read_agent_prompt(pack_dir, stage)
+            elif not stage.command[0] or any("\x00" in argument for argument in stage.command):
                 raise ReelError(f"Stage {stage.id!r} has an invalid command.")
             for name in stage.uses:
                 resolve_used_file(pack_dir, f"Stage {stage.id!r}", name)
 
-            if any(artifact.media for artifact in stage.produces.values()) and not stage.produces_media:
-                raise ReelError(f"Stage {stage.id!r} must produce only media or only text artifacts.")
+            if any(artifact.media for artifact in stage.produces.values()):
+                if isinstance(stage, AgentStage):
+                    raise ReelError(f"Agent stage {stage.id!r} cannot produce media artifacts.")
+                if not stage.produces_media:
+                    raise ReelError(f"Stage {stage.id!r} must produce only media or only text artifacts.")
 
             output_paths: list[Path] = []
             for name, artifact in stage.produces.items():
@@ -173,6 +198,8 @@ class Pipeline(StrictModel):
                 path = relative_path(artifact.path)
                 # Default macOS volumes can alias both case and Unicode forms of a name.
                 normalized = Path(normalize("NFD", str(path).casefold()))
+                if isinstance(stage, AgentStage) and normalized.parts[0] == BLOCKED_FILENAME.casefold():
+                    raise ReelError(f"Agent stage {stage.id!r} reserves {BLOCKED_FILENAME} in staging.")
                 if any(
                     normalized.is_relative_to(other) or other.is_relative_to(normalized)
                     for other in output_paths
@@ -188,10 +215,15 @@ class Pipeline(StrictModel):
                     continue
                 if name not in producers:
                     raise ReelError(f"Stage {stage.id!r} needs unknown artifact {name!r}.")
-                dependencies.append(producers[name])
+                producer = stages[producers[name]]
+                if isinstance(stage, AgentStage) and producer.produces[name].media:
+                    raise ReelError(f"Agent stage {stage.id!r} cannot use media artifact {name!r}.")
+                dependencies.append(producer.id)
             sorter.add(stage.id, *dependencies)
         try:
-            return tuple(stages[name] for name in sorter.static_order())
+            return ResolvedPipeline(
+                pack_dir, tuple(stages[name] for name in sorter.static_order()), agent_prompts
+            )
         except CycleError as error:
             raise ReelError(f"Stage graph contains a cycle: {' -> '.join(error.args[1])}") from error
 
@@ -270,6 +302,7 @@ def validate_pack_checks(pack: Pack, checks: tuple[DeclaredCheck, ...]) -> None:
 class ResolvedPipeline:
     pack_dir: Path
     stages: tuple[Stage, ...]
+    agent_prompts: dict[str, str]
     checks: tuple[DeclaredCheck, ...] = ()
 
 
@@ -293,6 +326,14 @@ def resolve_used_file(pack_dir: Path, owner: str, name: str) -> Path:
     return resolved
 
 
+def read_agent_prompt(pack_dir: Path, stage: AgentStage) -> str:
+    path = resolve_used_file(pack_dir, f"Stage {stage.id!r} prompt", stage.prompt)
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ReelError(f"Stage {stage.id!r} prompt {stage.prompt!r} must be UTF-8.") from error
+
+
 def load_pack(pack_dir: Path) -> Pack:
     manifest = pack_dir / "pack.yaml"
     if pack_dir.is_symlink() or manifest.is_symlink():
@@ -304,7 +345,7 @@ def load_pack(pack_dir: Path) -> Pack:
 
 def resolve_pipeline(pack_dir: Path, name: str, pipeline: Pipeline) -> ResolvedPipeline:
     try:
-        return ResolvedPipeline(pack_dir=pack_dir, stages=pipeline.ordered_stages(pack_dir))
+        return pipeline.resolve(pack_dir)
     except ReelError as error:
         raise ReelError(f"Pipeline {pack_dir.name}.{name}: {error}") from error
 
@@ -324,7 +365,7 @@ def load_pipeline(root: Path, qualified_name: str, *, validate_checks: bool = Tr
     checks = pack_checks(pack_dir, manifest)
     if validate_checks:
         validate_pack_checks(manifest, checks)
-    return ResolvedPipeline(pack_dir, resolved.stages, checks)
+    return ResolvedPipeline(pack_dir, resolved.stages, resolved.agent_prompts, checks)
 
 
 def check_channel(root: Path) -> list[str]:

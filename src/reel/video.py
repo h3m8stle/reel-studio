@@ -14,6 +14,7 @@ from typing import Literal, Self
 
 from pydantic import Field, ValidationError
 
+from reel.agents import AGENT_ADAPTERS, InvalidBlockerError, RejectedOutput, agent_prompt, check_agent_blocked
 from reel.artifacts import (
     Promotion,
     discard_artifacts,
@@ -27,14 +28,23 @@ from reel.channel import (
     Name,
     ReelError,
     Sha256Hex,
+    StagePrerequisiteError,
     channel_path,
     open_directory_nofollow,
     validate_name,
 )
 from reel.checks import BlockingCheckError, CheckResult, StageChecks
 from reel.fingerprint import VideoParam, stage_fingerprint, stage_params
-from reel.gates import GateRejection, GateReview, GateState, check_reviewed_artifacts, review_gate
+from reel.gates import (
+    GateRejection,
+    GateReview,
+    GateState,
+    check_reviewed_artifacts,
+    review_gate,
+    snapshot_rejected_artifacts,
+)
 from reel.pipeline import (
+    AgentStage,
     ChannelSettings,
     Config,
     ResolvedPipeline,
@@ -42,8 +52,9 @@ from reel.pipeline import (
     StrictModel,
     declared_checks,
     load_pipeline,
+    resolve_used_file,
 )
-from reel.positioning import active_g1_revision
+from reel.positioning import active_g1_revision, read_approved_positioning
 from reel.stage_environment import IN_STAGE_ENV, require_outside_stage
 from reel.storage import write_atomically
 
@@ -90,7 +101,13 @@ class VideoState(StrictModel):
             exclude.add("check_results")
         if not self.gates:
             exclude.add("gates")
-        contents = self.model_dump_json(indent=2, exclude=exclude) + "\n"
+        gate_exclusions = {
+            name: {"rejection_pending"} for name, gate in self.gates.items() if not gate.rejection_pending
+        }
+        contents = (
+            self.model_dump_json(indent=2, exclude={"gates": gate_exclusions, **dict.fromkeys(exclude, True)})
+            + "\n"
+        )
         write_atomically(video / "state.json", contents.encode("utf-8"), staging=staging)
 
 
@@ -290,17 +307,28 @@ class StageInputs:
     paths: dict[str, Path]
     params: dict[str, VideoParam]
     fingerprint: str
+    used_files: dict[str, Path]
+    prompt: str
 
 
 def stage_inputs(
-    video: Path, pack_dir: Path, stage: Stage, paths: dict[str, Path], video_params: dict[str, VideoParam]
+    video: Path,
+    pipeline: ResolvedPipeline,
+    stage: Stage,
+    paths: dict[str, Path],
+    video_params: dict[str, VideoParam],
 ) -> StageInputs:
     selected = {name: paths[name] for name in stage.needs}
     missing = missing_artifacts(video, (path.relative_to(video) for path in selected.values()))
     if missing:
         raise ReelError(f"Missing inputs for stage {stage.id!r}: {', '.join(map(str, missing))}.")
     params = stage_params(stage, video_params)
-    return StageInputs(selected, params, stage_fingerprint(pack_dir, stage, selected, params))
+    prompt = pipeline.agent_prompts.get(stage.id, "")
+    used_files = {
+        name: resolve_used_file(pipeline.pack_dir, f"Stage {stage.id!r}", name) for name in stage.uses
+    }
+    fingerprint = stage_fingerprint(stage, selected, params, used_files, prompt)
+    return StageInputs(selected, params, fingerprint, used_files, prompt)
 
 
 def recorded_reports(state: VideoState) -> dict[str, StageReport]:
@@ -342,7 +370,7 @@ def inspect_pipeline(
         elif progress.status == "complete" or progress.fingerprint is not None:
             current = False
             try:
-                inputs = stage_inputs(video, pipeline.pack_dir, stage, paths, video_params)
+                inputs = stage_inputs(video, pipeline, stage, paths, video_params)
                 current = progress.fingerprint == inputs.fingerprint
                 if progress.status == "complete":
                     reports[stage.id] = completed_stage_report(video, stage, progress, current=current)
@@ -444,8 +472,18 @@ def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> str | None
         checks = StageChecks(
             root, pipeline.pack_dir, (*channel_checks, *pipeline.checks), state.check_results
         )
+        declared_gates = {stage.gate for stage in pipeline.stages}
+        retired_rejections = [
+            gate
+            for name, gate in state.gates.items()
+            if gate.rejection_pending and name not in declared_gates
+        ]
+        if retired_rejections:
+            for gate in retired_rejections:
+                gate.rejection_pending = False
+            state.save(video)
         return run_pipeline(
-            video, pipeline, state, video_settings.params, settings.max_retries, lock_fd, checks, warn
+            root, video, pipeline, state, video_settings.params, settings.max_retries, lock_fd, checks, warn
         )
 
 
@@ -480,6 +518,7 @@ def decide_gate(
         progress = state.stages[stage.id]
         if note is not None:
             record.last_rejection = GateRejection(revision=revision, note=note)
+            record.rejection_pending = True
             record.review_round += 1
             record.approved_revision = None
             record.error = None
@@ -528,6 +567,7 @@ def recover_promotions(video: Path, state: VideoState) -> None:
 
 
 def run_pipeline(
+    root: Path,
     video: Path,
     pipeline: ResolvedPipeline,
     state: VideoState,
@@ -542,7 +582,7 @@ def run_pipeline(
     for index, stage in enumerate(pipeline.stages):
         progress = state.stages[stage.id]
         promotion = Promotion(video, stage.id)
-        inputs = stage_inputs(video, pipeline.pack_dir, stage, paths, video_params)
+        inputs = stage_inputs(video, pipeline, stage, paths, video_params)
         current = progress.fingerprint == inputs.fingerprint
         review = stage_gate_review(video, pipeline, state, index, current=current)
         if review is not None:
@@ -579,12 +619,16 @@ def run_pipeline(
             progress.attempt_fingerprint = inputs.fingerprint
             checks.prune()
             state.save(video)
+            gate = state.gates.get(stage.gate) if stage.gate is not None else None
             try:
                 progress.artifacts = run_stage(
+                    root,
                     pipeline.pack_dir,
                     stage,
                     promotion,
                     inputs,
+                    g1_revision=state.g1_revision,
+                    gate=gate,
                     lock_fd=lock_fd,
                     checks=checks,
                     warn=warn,
@@ -592,7 +636,8 @@ def run_pipeline(
             except (ReelError, OSError) as error:
                 promotion.recover(committed=False)
                 progress.status = "failed"
-                progress.failures += 1
+                if not isinstance(error, StagePrerequisiteError):
+                    progress.failures += 1
                 progress.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
                 state.save(video)
                 limit = " — retries exhausted" if stage_action(progress, max_retries) == "exhausted" else ""
@@ -601,6 +646,8 @@ def run_pipeline(
             progress.failures = 0
             progress.fingerprint = inputs.fingerprint
             progress.attempt_fingerprint = None
+            if gate is not None:
+                gate.rejection_pending = False
             state.save(video)
             try:
                 promotion.recover(committed=True)
@@ -626,11 +673,14 @@ def run_pipeline(
 
 
 def run_stage(
+    root: Path,
     pack_dir: Path,
     stage: Stage,
     promotion: Promotion,
     inputs: StageInputs,
     *,
+    g1_revision: G1Revision | None,
+    gate: GateState | None,
     lock_fd: int,
     checks: StageChecks,
     warn: Callable[[str], None],
@@ -643,29 +693,70 @@ def run_stage(
         # A background process can inherit stdout after the stage command exits.
         # Log to a file so checking the result does not wait for it to close a pipe.
         with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
-            result = run(
-                stage.command,
-                cwd=pack_dir,
-                env={
-                    **environ,
-                    IN_STAGE_ENV: "1",
-                    "REEL_BRIEF": str(video / "brief.md"),
-                    "REEL_INPUTS": dumps({name: str(path) for name, path in inputs.paths.items()}),
-                    "REEL_PARAMS": dumps(inputs.params, sort_keys=True, allow_nan=False),
-                    "REEL_STAGING": str(work),
-                },
-                stdin=DEVNULL,
-                stdout=log,
-                stderr=STDOUT,
-                # Keep the video locked if the CLI exits while this command is still running.
-                pass_fds=(lock_fd,),
-                check=False,
-            )
-            if result.returncode:
+            blocker_error = ""
+            if isinstance(stage, AgentStage):
+                if g1_revision is None:
+                    raise StagePrerequisiteError(
+                        "This video has no pinned G1 revision. Start a video with an approved G1."
+                    )
+                try:
+                    identity = read_approved_positioning(root, g1_revision)
+                except (ReelError, OSError) as error:
+                    raise StagePrerequisiteError(str(error)) from error
+                previous = None
+                if gate is not None and gate.rejection_pending:
+                    previous_dir = scratch / "previous"
+                    note = snapshot_rejected_artifacts(video, stage, gate, previous_dir).note
+                    previous = RejectedOutput(
+                        note,
+                        {name: previous_dir / artifact.path for name, artifact in stage.produces.items()},
+                    )
+                prompt = agent_prompt(
+                    stage,
+                    inputs.prompt,
+                    identity,
+                    inputs.paths,
+                    inputs.params,
+                    used_files=inputs.used_files,
+                    previous=previous,
+                )
+                exit_code = AGENT_ADAPTERS[stage.agent].run(stage.model, prompt, work, log, lock_fd)
+                try:
+                    check_agent_blocked(work)
+                except InvalidBlockerError as error:
+                    if not exit_code:
+                        raise
+                    blocker_error = str(error)
+                executor = f"Agent {stage.agent!r}"
+            else:
+                result = run(
+                    stage.command,
+                    cwd=pack_dir,
+                    env={
+                        **environ,
+                        IN_STAGE_ENV: "1",
+                        "REEL_BRIEF": str(video / "brief.md"),
+                        "REEL_INPUTS": dumps({name: str(path) for name, path in inputs.paths.items()}),
+                        "REEL_PARAMS": dumps(inputs.params, sort_keys=True, allow_nan=False),
+                        "REEL_STAGING": str(work),
+                    },
+                    stdin=DEVNULL,
+                    stdout=log,
+                    stderr=STDOUT,
+                    # Keep the video locked if the CLI exits while this command is still running.
+                    pass_fds=(lock_fd,),
+                    check=False,
+                    shell=False,
+                )
+                exit_code = result.returncode
+                executor = "Command"
+            if exit_code:
                 log.seek(0)
                 output = log.read().strip()[-1000:]
+                if blocker_error:
+                    output = "\n".join(filter(None, (output, blocker_error)))
                 detail = f": {output}" if output else ""
-                raise ReelError(f"Command exited with status {result.returncode}{detail}")
+                raise ReelError(f"{executor} exited with status {exit_code}{detail}")
 
         candidate = scratch / "candidate"
         snapshot_artifacts(work, candidate, stage.produces)

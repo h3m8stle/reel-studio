@@ -1,0 +1,444 @@
+import json
+import re
+import sys
+from hashlib import sha256
+
+import pytest
+import yaml
+from click.testing import CliRunner
+from pipeline_helpers import declare_check, set_max_retries, start_video
+
+from reel.agents import AGENT_ADAPTERS
+from reel.channel import ReelError
+from reel.cli import main
+from reel.positioning import read_approved_positioning
+from reel.video import VideoState
+
+
+class FakeAdapter:
+    def __init__(self):
+        self.calls = []
+        self.mode = "success"
+        self.output = "accepted\n"
+
+    def run(self, model, prompt, work, log, lock_fd):
+        previous = work.parent / "previous" / "script.md"
+        self.calls.append((model, prompt, previous.read_text() if previous.exists() else None))
+        assert not list(work.iterdir())
+        if self.mode == "missing":
+            return 0
+        if self.mode == "exit":
+            log.write("adapter diagnostic\n")
+            return 7
+        if self.mode == "crash":
+            (work / "BLOCKED.md").touch()
+            log.write("process crashed\n")
+            return 8
+        if self.mode == "symlink":
+            (work / "BLOCKED.md").symlink_to(previous)
+        elif self.mode == "blocked":
+            (work / "BLOCKED.md").write_text("The brief needs a source.\n")
+        (work / "script.md").write_text("bad\n" if self.mode == "check" else self.output)
+        return 0
+
+
+@pytest.fixture
+def agent_pack(channel):
+    pack = channel / "packs" / "demo"
+    (pack / "write.md").write_text("Write a short script.\n")
+    (pack / "guidance.md").write_text("Use a concrete detail.\n")
+    stage = {
+        "id": "write",
+        "executor": "agent",
+        "agent": "codex",
+        "model": "test-model",
+        "prompt": "write.md",
+        "uses": ["guidance.md"],
+        "needs": ["brief"],
+        "produces": {"script": {"path": "script.md"}},
+    }
+    (pack / "pack.yaml").write_text(yaml.safe_dump({"pipelines": {"text": {"stages": [stage]}}}))
+    return pack
+
+
+@pytest.fixture
+def fake_adapter(monkeypatch):
+    adapter = FakeAdapter()
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
+    return adapter
+
+
+def test_agent_receives_pinned_identity_and_runs_again_for_changed_prompt_and_model(
+    channel, tmp_path, agent_pack, fake_adapter
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    draft = channel / "g1" / "positioning.yaml"
+    original = draft.read_text()
+    updated = original.replace("goal:", "goal: Updated after video creation on the subject of ")
+    draft.write_text(updated)
+    revision = sha256(updated.encode()).hexdigest()
+    approved = runner.invoke(main, ["g1", "approve", revision, "--by", "Demo Owner"])
+    assert approved.exit_code == 0, approved.output
+
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    [(model, prompt, previous)] = fake_adapter.calls
+    assert model == "test-model"
+    assert original in prompt
+    assert updated not in prompt
+    assert "Write a short script." in prompt
+    assert "at most 4096 bytes" in prompt
+    assert str(channel / "videos/rain/brief.md") in prompt
+    context_json = prompt.split("Stage context (JSON):\n", 1)[1].split("\n\n", 1)[0]
+    assert json.loads(context_json)["uses"] == {"guidance.md": str(agent_pack / "guidance.md")}
+    assert previous is None
+    assert (channel / "videos/rain/artifacts/write/script.md").read_text() == "accepted\n"
+    unchanged = runner.invoke(main, ["tick", "rain"])
+    assert unchanged.exit_code == 0, unchanged.output
+    assert len(fake_adapter.calls) == 1
+
+    (agent_pack / "write.md").write_text("Write a revised script.\n")
+    changed_prompt = runner.invoke(main, ["tick", "rain"])
+    assert changed_prompt.exit_code == 0, changed_prompt.output
+    assert "Write a revised script." in fake_adapter.calls[1][1]
+
+    manifest = agent_pack / "pack.yaml"
+    manifest.write_text(manifest.read_text().replace("test-model", "other-model"))
+    changed_model = runner.invoke(main, ["tick", "rain"])
+    assert changed_model.exit_code == 0, changed_model.output
+    assert fake_adapter.calls[2][0] == "other-model"
+
+    (agent_pack / "guidance.md").write_text("Use a different detail.\n")
+    changed_uses = runner.invoke(main, ["tick", "rain"])
+    assert changed_uses.exit_code == 0, changed_uses.output
+    assert len(fake_adapter.calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("missing", "Missing artifact 'script': script.md"),
+        ("exit", "exited with status 7: adapter diagnostic"),
+        ("crash", "exited with status 8: process crashed"),
+        ("blocked", "The brief needs a source."),
+        ("symlink", "BLOCKED.md must be a regular UTF-8 file"),
+    ],
+)
+def test_agent_failures_leave_the_official_artifact_unpromoted(
+    channel, tmp_path, agent_pack, fake_adapter, mode, message
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    fake_adapter.mode = mode
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+    if mode == "crash":
+        assert "BLOCKED.md must explain why the stage is blocked" in result.output
+    video = channel / "videos/rain"
+    assert not (video / "artifacts/write/script.md").exists()
+    assert message in runner.invoke(main, ["status", "rain"]).output
+
+
+def test_reject_uses_exact_previous_output_until_checked_replacement_promotes(
+    channel, tmp_path, agent_pack, fake_adapter
+):
+    runner = CliRunner()
+    set_max_retries(channel, 1)
+    manifest = agent_pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    config["pipelines"]["text"]["stages"][0]["gate"] = "g2"
+    manifest.write_text(yaml.safe_dump(config))
+    declare_check(
+        agent_pack,
+        "pack.yaml",
+        "accepted-script",
+        "script",
+        ["sh", "-c", 'grep -qx accepted "$REEL_ARTIFACT"'],
+    )
+    start_video(tmp_path, runner)
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 0, first.output
+    gate = runner.invoke(main, ["gate", "show", "rain", "g2"])
+    [revision] = re.findall(r"Revision: ([0-9a-f]{64})", gate.output)
+    rejected = runner.invoke(
+        main, ["reject", "rain", "g2", revision, "--note", "Add context about the rain."]
+    )
+    assert rejected.exit_code == 0, rejected.output
+
+    video = channel / "videos/rain"
+    official = video / "artifacts/write/script.md"
+    original_manifest = manifest.read_text()
+    manifest.write_text(original_manifest.replace("path: script.md", "path: draft.md"))
+    renamed = runner.invoke(main, ["tick", "rain"])
+    assert renamed.exit_code == 1, renamed.output
+    assert "restore the previous declaration too" in renamed.output
+    manifest.write_text(original_manifest)
+
+    official.write_text("edited after rejection\n")
+    changed = runner.invoke(main, ["tick", "rain"])
+    assert changed.exit_code == 1, changed.output
+    assert f"Restore the artifacts for rejected gate 'g2' revision {revision}" in changed.output
+    assert len(fake_adapter.calls) == 1
+    official.write_text("accepted\n")
+
+    fake_adapter.mode = "check"
+    failed_check = runner.invoke(main, ["tick", "rain"])
+    assert failed_check.exit_code == 1, failed_check.output
+    assert "accepted-script" in failed_check.output
+    assert official.read_text() == "accepted\n"
+
+    fake_adapter.mode = "success"
+    retried = runner.invoke(main, ["tick", "rain"])
+    assert retried.exit_code == 0, retried.output
+    for _, prompt, previous in fake_adapter.calls[1:]:
+        assert previous == "accepted\n"
+        assert "Add context about the rain." in prompt
+        assert "/previous/script.md" in prompt
+    assert "Add context about the rain." in runner.invoke(main, ["gate", "show", "rain", "g2"]).output
+
+    (agent_pack / "write.md").write_text("Trigger a separate rerun.\n")
+    rerun = runner.invoke(main, ["tick", "rain"])
+    assert rerun.exit_code == 0, rerun.output
+    assert "Add context about the rain." not in fake_adapter.calls[-1][1]
+    assert fake_adapter.calls[-1][2] is None
+
+
+@pytest.mark.parametrize("state_saved", [False, True])
+def test_tick_recovers_agent_rejection_after_interrupted_promotion(
+    channel, tmp_path, monkeypatch, agent_pack, fake_adapter, state_saved
+):
+    runner = CliRunner()
+    manifest = agent_pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    config["pipelines"]["text"]["stages"][0]["gate"] = "g2"
+    manifest.write_text(yaml.safe_dump(config))
+    start_video(tmp_path, runner)
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 0, first.output
+    gate = runner.invoke(main, ["gate", "show", "rain", "g2"])
+    assert gate.exit_code == 0, gate.output
+    [revision] = re.findall(r"Revision: ([0-9a-f]{64})", gate.output)
+    rejected = runner.invoke(main, ["reject", "rain", "g2", revision, "--note", "Add context."])
+    assert rejected.exit_code == 0, rejected.output
+
+    fake_adapter.output = "new script\n"
+    save = VideoState.save
+
+    def interrupt_completion(state, path):
+        if state.stages["write"].status != "complete":
+            save(state, path)
+            return
+        if state_saved:
+            save(state, path)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VideoState, "save", interrupt_completion)
+        interrupted = runner.invoke(main, ["tick", "rain"])
+    assert interrupted.exit_code == 1, interrupted.output
+    assert "Aborted" in interrupted.output
+
+    recovered = runner.invoke(main, ["tick", "rain"])
+    assert recovered.exit_code == 0, recovered.output
+    artifact = channel / "videos/rain/artifacts/write/script.md"
+    assert artifact.read_text() == "new script\n"
+    assert len(fake_adapter.calls) == (2 if state_saved else 3)
+    for _, prompt, previous in fake_adapter.calls[1:]:
+        assert previous == "accepted\n"
+        assert "Add context." in prompt
+
+    (agent_pack / "write.md").write_text("Start a new run.\n")
+    rerun = runner.invoke(main, ["tick", "rain"])
+    assert rerun.exit_code == 0, rerun.output
+    assert fake_adapter.calls[-1][2] is None
+    assert "Add context." not in fake_adapter.calls[-1][1]
+
+
+@pytest.mark.parametrize("change", ["executor", "gate"])
+def test_pending_rejection_follows_the_gate_when_pack_changes(tmp_path, agent_pack, fake_adapter, change):
+    runner = CliRunner()
+    manifest = agent_pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    stage = config["pipelines"]["text"]["stages"][0]
+    stage["gate"] = "g2"
+    gated_agent = yaml.safe_dump(config)
+    if change == "executor":
+        for field in ("agent", "model", "prompt"):
+            del stage[field]
+        stage.update(executor="command", command=["sh", "write.sh"], uses=["write.sh"])
+    manifest.write_text(yaml.safe_dump(config))
+    start_video(tmp_path, runner)
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 0, first.output
+    gate = runner.invoke(main, ["gate", "show", "rain", "g2"])
+    assert gate.exit_code == 0, gate.output
+    [revision] = re.findall(r"Revision: ([0-9a-f]{64})", gate.output)
+    rejected = runner.invoke(main, ["reject", "rain", "g2", revision, "--note", "Add context."])
+    assert rejected.exit_code == 0, rejected.output
+
+    if change == "gate":
+        del stage["gate"]
+        manifest.write_text(yaml.safe_dump(config))
+        ungated = runner.invoke(main, ["tick", "rain"])
+        assert ungated.exit_code == 0, ungated.output
+
+    manifest.write_text(gated_agent)
+    retried = runner.invoke(main, ["tick", "rain"])
+    assert retried.exit_code == 0, retried.output
+    _, prompt, previous = fake_adapter.calls[-1]
+    if change == "executor":
+        assert "Add context." in prompt
+        assert previous == "Make a scene about rain.\n"
+    else:
+        assert "Add context." not in prompt
+        assert previous is None
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("input", "cannot use media artifact 'media'"),
+        ("output", "cannot produce media artifacts"),
+        ("reserved", "reserves BLOCKED.md in staging"),
+        ("prompt", "Expected a relative path"),
+        ("encoding", "must be UTF-8"),
+        ("model", "has an invalid model"),
+    ],
+)
+def test_check_rejects_invalid_agent_stages(agent_pack, tmp_path, change, message):
+    manifest = agent_pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    stages = config["pipelines"]["text"]["stages"]
+    stage = stages[0]
+    if change == "input":
+        stage["needs"].append("media")
+        stages.append(
+            {
+                "id": "render",
+                "executor": "command",
+                "command": ["true"],
+                "produces": {"media": {"path": "voice.wav", "media": True}},
+            }
+        )
+    elif change == "output":
+        stage["produces"]["script"]["media"] = True
+    elif change == "reserved":
+        stage["produces"]["script"]["path"] = "blocked.MD/script.md"
+    elif change == "prompt":
+        stage["prompt"] = "../outside.md"
+    elif change == "model":
+        stage["model"] = " test-model "
+    else:
+        (agent_pack / "write.md").write_bytes(b"\xff")
+    manifest.write_text(yaml.safe_dump(config))
+    runner = CliRunner()
+    checked = runner.invoke(main, ["check"])
+    assert checked.exit_code == 1, checked.output
+    assert message in checked.output
+    if change in {"model", "encoding"}:
+        assert "Pipeline demo.text:" in checked.output
+        brief = tmp_path / "brief.md"
+        brief.write_text("Make a scene about rain.\n")
+        created = runner.invoke(main, ["new", "rain", "--pipeline", "demo.text", "--brief", str(brief)])
+        assert created.exit_code == 1, created.output
+        assert message in created.output
+
+
+@pytest.mark.parametrize("problem", ["unpinned", "wrong-hash"])
+def test_agent_refuses_missing_or_modified_pinned_identity(
+    channel, tmp_path, agent_pack, fake_adapter, problem
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    state = channel / "videos/rain/state.json"
+    values = json.loads(state.read_text())
+    if problem == "unpinned":
+        del values["g1_revision"]
+        state.write_text(json.dumps(values))
+        expected = "no pinned G1 revision"
+    else:
+        snapshot = channel / "g1/revisions" / f"{values['g1_revision']}.yaml"
+        snapshot.write_text(snapshot.read_text() + "# edit\n")
+        expected = "does not match its approved revision"
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1, result.output
+    assert expected in result.output
+    assert not fake_adapter.calls
+
+
+def test_g1_snapshot_reader_rejects_revision_with_path_components(channel):
+    with pytest.raises(ReelError, match="Expected a SHA-256 hash"):
+        read_approved_positioning(channel, "../positioning")
+
+
+@pytest.mark.parametrize("login", ["chatgpt", "api-key", "permission-error"])
+def test_codex_adapter_requires_chatgpt_and_guards_subprocess(
+    channel, tmp_path, agent_pack, monkeypatch, login
+):
+    runner = CliRunner()
+    set_max_retries(channel, 0)
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    (channel / "videos").symlink_to(storage, target_is_directory=True)
+    start_video(tmp_path, runner)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    codex = fake_bin / "codex"
+    codex.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+assert os.environ["REEL_IN_STAGE"] == "1"
+assert "CODEX_API_KEY" not in os.environ
+assert "OPENAI_API_KEY" not in os.environ
+assert 'model_provider="openai"' in sys.argv
+if sys.argv[-2:] == ["login", "status"]:
+    if os.environ["REEL_TEST_CHATGPT_LOGIN"] == "yes":
+        print("Logged in using ChatGPT")
+    else:
+        print("Logged in using an API key")
+    sys.exit(0)
+assert os.environ["REEL_TEST_CHATGPT_LOGIN"] == "yes"
+assert sys.argv[-3:] == ["--model=test-model", "--", "-"]
+assert sys.argv[sys.argv.index("--sandbox") + 1] == "danger-full-access"
+assert "--skip-git-repo-check" in sys.argv
+assert 'approval_policy="never"' in sys.argv
+assert 'shell_environment_policy.set.REEL_IN_STAGE="1"' in sys.argv
+assert Path.cwd().name == "work"
+assert not any((parent / ".git").exists() for parent in Path.cwd().parents)
+assert "Write a short script." in sys.stdin.read()
+Path("script.md").write_text("Codex adapter wrote this.\\n")
+"""
+    )
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin), prepend=":")
+    monkeypatch.setenv("CODEX_API_KEY", "test-only")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    monkeypatch.setenv("REEL_TEST_CHATGPT_LOGIN", "no" if login == "api-key" else "yes")
+
+    def deny_launch(*args, **kwargs):
+        raise PermissionError("test permission failure")
+
+    with monkeypatch.context() as patch:
+        if login == "permission-error":
+            patch.setattr("reel.agents.run", deny_launch)
+        result = runner.invoke(main, ["tick", "rain"])
+    official = storage / "rain/artifacts/write/script.md"
+    if login == "chatgpt":
+        assert result.exit_code == 0, result.output
+        assert official.read_text() == "Codex adapter wrote this.\n"
+    else:
+        assert result.exit_code == 1, result.output
+        message = (
+            "requires a ChatGPT login" if login == "api-key" else "Cannot launch Codex to check its login"
+        )
+        assert message in result.output
+        assert not official.exists()
+        monkeypatch.setenv("REEL_TEST_CHATGPT_LOGIN", "yes")
+        retried = runner.invoke(main, ["tick", "rain"])
+        assert retried.exit_code == 0, retried.output
+        assert official.read_text() == "Codex adapter wrote this.\n"
