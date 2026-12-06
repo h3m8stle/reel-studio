@@ -30,7 +30,7 @@ from reel.pipeline import (
 from reel.stage_environment import IN_STAGE_ENV
 
 CHECK_TIMEOUT = 120
-MEDIA_CHECK_VERSION = 3
+MEDIA_CHECK_VERSION = 4
 
 
 class CheckResult(StrictModel):
@@ -138,7 +138,10 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
                     probe = MediaProbe.model_validate_json(output_file.read())
                 except ValidationError:
                     return CheckOutcome("error", "ffprobe returned invalid metadata")
-                detail = media_check_failure(definition.builtin, probe)
+                try:
+                    detail = media_check_failure(definition.builtin, probe, artifact)
+                except OSError as error:
+                    return CheckOutcome("error", f"could not inspect media: {error.strerror or error}")
                 if detail is not None:
                     return CheckOutcome("rejected", detail)
             return CheckOutcome("passed")

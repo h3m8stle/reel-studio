@@ -176,21 +176,30 @@ def test_builtin_media_check_blocks_promotion(channel, tmp_path, monkeypatch, ch
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="ffmpeg and ffprobe are needed for the generated media fixture",
 )
-@pytest.mark.parametrize("sample_type", ["mp4", "mov", "mov-isom", "wav"])
-def test_builtin_checks_verify_real_media(channel, tmp_path, sample_type):
+@pytest.mark.parametrize(
+    ("suffix", "brand", "codec"),
+    [
+        ("mp4", None, "mpeg4"),
+        ("mp4", "mp42", "mpeg4"),
+        ("mov", None, "mpeg4"),
+        ("mov", "isom", "qtrle"),
+        ("mov", "mp42", "qtrle"),
+        ("mov", "mp42", "mpeg4"),
+        ("wav", None, None),
+    ],
+)
+def test_builtin_checks_verify_real_media(channel, tmp_path, suffix, brand, codec):
     manifest = configure_media(channel)
     pack = yaml.safe_load(manifest.read_text())
     pack_dir = manifest.parent
-    suffix = "mov" if sample_type == "mov-isom" else sample_type
     sample = pack_dir / f"sample.{suffix}"
     inputs = ["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono"]
     expected_format = "mp4" if suffix == "mov" else suffix
     checks = {"format": {"kind": "format", "format": expected_format}, "audio": {"kind": "audio_present"}}
-    if suffix != "wav":
-        codec = "qtrle" if sample_type == "mov-isom" else "mpeg4"
+    if codec:
         inputs += ["-f", "lavfi", "-i", "color=s=32x18:r=10", "-c:v", codec]
-        if sample_type == "mov-isom":
-            inputs += ["-brand", "isom"]
+        if brand:
+            inputs += ["-brand", brand]
         checks["aspect"] = {"kind": "aspect_ratio", "width": 16, "height": 9}
     subprocess.run(["ffmpeg", "-v", "error", *inputs, "-t", "1", str(sample)], check=True)
     checks["duration"] = {"kind": "duration", "min_seconds": 1, "max_seconds": 1}
@@ -207,6 +216,8 @@ def test_builtin_checks_verify_real_media(channel, tmp_path, sample_type):
         result = runner.invoke(main, ["tick", "rain"])
         assert result.exit_code != 0
         assert "expected mp4 content" in result.output
+        if brand == "mp42" and codec == "mpeg4":
+            assert "QuickTime track handler" in result.output
         assert not Path("videos/rain/artifacts/voice").exists()
     else:
         assert "Waiting for gate 'voice-review'" in invoke(runner, "tick", "rain")
@@ -257,7 +268,7 @@ def test_clone_status_reports_missing_media_after_a_failed_rerender(channel, tmp
 
 @pytest.mark.parametrize(
     ("major", "compatible", "sample_entry"),
-    [("MSNV", "MSNVisomiso2avc1", None), ("zzzz", "zzzziso2mp41", None), ("isom", "isom", "avc1")],
+    [("MSNV", "MSNVisomiso2avc1", "avc1"), ("zzzz", "zzzziso2mp41", "mp4v"), ("isom", "isom", "avc1")],
 )
 def test_builtin_accepts_mp4_brands_and_sample_entries(
     channel, tmp_path, monkeypatch, major, compatible, sample_entry
@@ -274,7 +285,7 @@ def test_builtin_accepts_mp4_brands_and_sample_entries(
                 "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
                 "tags": {"major_brand": major, "compatible_brands": compatible},
             },
-            "streams": [{"codec_type": "video", "codec_tag_string": sample_entry}] if sample_entry else [],
+            "streams": [{"codec_type": "video", "codec_tag_string": sample_entry}],
         },
     )
     runner = CliRunner()

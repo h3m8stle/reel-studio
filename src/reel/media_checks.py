@@ -1,7 +1,9 @@
+from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from math import cos, isclose, radians, sin
 from pathlib import Path
+from typing import BinaryIO
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
@@ -72,9 +74,94 @@ def probe_command(artifact: Path) -> list[str]:
 MP4_BRANDS = {"mp41", "mp42", "avc1", "dash", "M4V ", "MSNV"}
 ISO_BASE_MEDIA_BRANDS = {"isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7", "iso8", "iso9"}
 MP4_AV_SAMPLE_ENTRIES = {
-    "video": {"mp4v", "avc1", "avc3", "hev1", "hvc1", "av01", "vp08", "vp09", "vvc1", "vvi1"},
-    "audio": {"mp4a", "ac-3", "ec-3", "ac-4", "alac", "fLaC", "Opus", "mha1", "mhm1", "ipcm", "fpcm"},
+    "video": {
+        "apv1",
+        "av01",
+        "avc1",
+        "avc3",
+        "avs3",
+        "dav1",
+        "drac",
+        "dvh1",
+        "dva1",
+        "dvav",
+        "dvhe",
+        "evc1",
+        "FFV1",
+        "hev1",
+        "hvc1",
+        "lvc1",
+        "mp4v",
+        "vc-1",
+        "vp08",
+        "vp09",
+        "vvc1",
+        "vvi1",
+    },
+    "audio": {
+        ".mp3",
+        "ac-3",
+        "ac-4",
+        "alac",
+        "apac",
+        "dtsc",
+        "dtse",
+        "dtsh",
+        "dtsl",
+        "ec-3",
+        "fLaC",
+        "fpcm",
+        "ipcm",
+        "mha1",
+        "mhm1",
+        "mlpa",
+        "mp4a",
+        "Opus",
+    },
 }
+
+
+def box_payloads(
+    stream: BinaryIO, hierarchy: tuple[bytes, ...], start: int, end: int
+) -> Iterator[tuple[int, int]]:
+    while end - start >= 8:
+        stream.seek(start)
+        header = stream.read(8)
+        if len(header) != 8:
+            return
+        size = int.from_bytes(header[:4], "big")
+        payload = start + 8
+        if size == 1:
+            extended_size = stream.read(8)
+            if len(extended_size) != 8:
+                return
+            size = int.from_bytes(extended_size, "big")
+            payload += 8
+        elif size == 0:
+            size = end - start
+
+        box_end = start + size
+        if not payload <= box_end <= end:
+            return
+        if header[4:] == hierarchy[0]:
+            if len(hierarchy) == 1:
+                yield payload, box_end
+            else:
+                yield from box_payloads(stream, hierarchy[1:], payload, box_end)
+        start = box_end
+
+
+def has_quicktime_track_handler(artifact: Path) -> bool:
+    with artifact.open("rb") as stream:
+        end = stream.seek(0, 2)
+        for start, stop in box_payloads(stream, (b"moov", b"trak", b"mdia", b"hdlr"), 0, end):
+            if stop - start >= 8:
+                # After the version and flags, QuickTime writes a component type
+                # (mhlr or dhlr). ISO Base Media reserves those four bytes as zero.
+                stream.seek(start + 4)
+                if stream.read(4) in {b"mhlr", b"dhlr"}:
+                    return True
+    return False
 
 
 def format_matches(check: FormatCheck, probe: MediaProbe) -> bool:
@@ -87,13 +174,11 @@ def format_matches(check: FormatCheck, probe: MediaProbe) -> bool:
         return False
     compatible = probe.format.tags.compatible_brands
     compatible_brands = {compatible[offset : offset + 4] for offset in range(0, len(compatible), 4)}
-    if brand in MP4_BRANDS or compatible_brands & {"mp41", "mp42"}:
-        return True
-    if brand not in ISO_BASE_MEDIA_BRANDS:
+    if brand not in MP4_BRANDS | ISO_BASE_MEDIA_BRANDS and not compatible_brands & {"mp41", "mp42"}:
         return False
 
-    # A generic ISO brand can also be used by MOV muxers. Require MP4 sample
-    # entries for the audio and video tracks when no MP4-specific brand is present.
+    # Brand declarations can identify candidates, but each media track still
+    # needs a sample entry used by MP4.
     tracks = [
         stream
         for stream in probe.streams
@@ -160,7 +245,7 @@ def check_duration(check: DurationCheck, value: str | None) -> str | None:
     return None
 
 
-def media_check_failure(check: MediaCheck, probe: MediaProbe) -> str | None:
+def media_check_failure(check: MediaCheck, probe: MediaProbe, artifact: Path) -> str | None:
     match check:
         case FormatCheck():
             if not format_matches(check, probe):
@@ -168,6 +253,8 @@ def media_check_failure(check: MediaCheck, probe: MediaProbe) -> str | None:
                 return (
                     f"expected {check.format} content, found {probe.format.format_name!r} (brand {brand!r})"
                 )
+            if check.format == "mp4" and has_quicktime_track_handler(artifact):
+                return "expected mp4 content, found a QuickTime track handler"
         case AspectRatioCheck():
             return check_aspect_ratio(check, probe.streams)
         case DurationCheck():
