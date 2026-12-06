@@ -97,6 +97,19 @@ _Avoid_: output, asset, product
 An **Artifact** containing audio, images, or video that the channel can regenerate
 from its retained production inputs.
 
+**Item**:
+One entry of an ordered list artifact: a unique `id` and the `data` a pack gives it. A
+scene is an item in the packs that use scenes.
+
+**Foreach stage**:
+A **Stage** that runs once per **Item** of a list artifact another stage made. Its
+attempts, fingerprint, checks and promotion are kept per item, so a failed or changed
+item runs alone.
+
+**Artifact collection**:
+An ordered group of artifacts produced by applying one **Stage** to a list of
+items. Each member belongs to one item in the list.
+
 **Fingerprint**:
 Everything a stage ran on, taken when it ran: its input artifacts, its own definition
 (the files and settings it uses) and the agent chosen for it. A stage whose fingerprint

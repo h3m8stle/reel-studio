@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps
 from pathlib import Path
@@ -16,9 +16,10 @@ from reel.artifacts import (
     official_paths,
     snapshot_artifacts,
 )
-from reel.channel import ReelError, StagePrerequisiteError
-from reel.checks import StageChecks
+from reel.channel import Name, ReelError, StagePrerequisiteError
+from reel.checks import BlockingCheckError, StageChecks
 from reel.cross_review import CrossReviewState, CrossReviewSummary, DefectKey
+from reel.fingerprint import digest_payload
 from reel.pipeline import Stage, StrictModel
 
 
@@ -30,8 +31,10 @@ class GateRejection(StrictModel):
 class GateState(StrictModel):
     review_round: int = Field(default=0, ge=0)
     approved_revision: str | None = None
+    approved_items: list[Name] | None = None
     last_rejection: GateRejection | None = None
     rejection_pending: bool = False
+    rejected_items: dict[Name, str] = Field(default_factory=dict)
     error: str | None = None
     error_revision: str | None = None
     # Present only for gates whose stage has a review stage, so schema_version stays 1.
@@ -219,3 +222,94 @@ def check_reviewed_artifacts(
             raise ReelError("Artifacts changed during approval checks. Run reel gate show again.")
         checks.verify_current_passes(stage, hashes)
         return {name: digest.official for name, digest in hashes.items()}
+
+
+def reviewed_item_hashes(stage: Stage, hashes: dict[str, ArtifactHashes]) -> dict[str, ArtifactHashes]:
+    return {
+        name: replace(value, check=digest_payload([Path(stage.produces[name].path).as_posix(), value.check]))
+        for name, value in hashes.items()
+    }
+
+
+def item_review_digest(hashes: dict[str, ArtifactHashes]) -> str:
+    return digest_payload(sorted((name, value.check) for name, value in hashes.items()))
+
+
+def collection_revision(video: Path, stage: Stage, gate: GateState | None, items: dict[str, str]) -> str:
+    return digest_payload(
+        [1, video.name, stage.gate, stage.id, gate.review_round if gate else 0, list(items.items())]
+    )
+
+
+def foreach_gate(
+    video: Path,
+    stage: Stage,
+    gate: GateState | None,
+    items: dict[str, dict[str, ArtifactHashes]],
+    *,
+    ready: bool,
+) -> GateReview | None:
+    if stage.gate is None:
+        return None
+    paths = {
+        f"{item}.{name}": video / path for item in items for name, path in official_paths(stage, item).items()
+    }
+    note = gate.last_rejection.note if gate and gate.last_rejection else None
+    if not ready:
+        return GateReview(stage.gate, stage.id, "upcoming", paths, note=note)
+    revision = collection_revision(
+        video,
+        stage,
+        gate,
+        {item: item_review_digest(reviewed_item_hashes(stage, hashes)) for item, hashes in items.items()},
+    )
+    if gate and gate.approved_revision == revision:
+        return GateReview(stage.gate, stage.id, "approved", paths, revision, note)
+    error = gate.error if gate and gate.error_revision == revision else None
+    return GateReview(stage.gate, stage.id, "waiting", paths, revision, note, error)
+
+
+def snapshot_rejected_item(stage: Stage, promotion: Promotion, gate: GateState, previous_dir: Path) -> str:
+    """Copy a rejected item's retained artifacts for its rerun and return the owner's note."""
+    if promotion.item is None or gate.last_rejection is None:
+        raise StagePrerequisiteError(f"Missing rejection record for {stage.id!r}.")
+    try:
+        promotion.validate_paths()
+        snapshot_artifacts(promotion.destination, previous_dir, stage.produces)
+        hashes = inspect_artifacts(previous_dir, stage.produces)
+        if item_review_digest(hashes) != gate.rejected_items[promotion.item]:
+            raise ReelError("Retained artifacts differ from the rejected revision.")
+    except (ReelError, OSError) as error:
+        raise StagePrerequisiteError(
+            f"Restore artifacts for {stage.id}[{promotion.item}] before retrying. {error}"
+        ) from error
+    return gate.last_rejection.note
+
+
+def verify_reviewed_items(
+    video: Path,
+    stage: Stage,
+    hashes: dict[str, dict[str, ArtifactHashes]],
+    checks: StageChecks,
+    lock_fd: int,
+    warn: Callable[[str], None],
+) -> None:
+    for item, expected in hashes.items():
+        label = f"{stage.id}[{item}]"
+        scoped = replace(checks, scope=f"{label}:")
+        try:
+            scoped.verify_current_passes(stage, expected)
+        except ReelError:
+            try:
+                with TemporaryDirectory(prefix="review-", dir=video / ".staging") as directory:
+                    candidate = Path(directory) / "candidate"
+                    snapshot_artifacts(
+                        Promotion(video, stage.id, item).destination, candidate, stage.produces
+                    )
+                    if expected != inspect_artifacts(candidate, stage.produces):
+                        raise ReelError("Artifacts changed before approval checks. Run reel gate show again.")
+                    scoped.run(stage, candidate, expected, lock_fd, warn)
+            except BlockingCheckError as error:
+                raise BlockingCheckError(f"{label}: {error.summary}", [f"{label}: {error}"]) from error
+            except (ReelError, OSError) as error:
+                raise ReelError(f"{label}: {error}") from error

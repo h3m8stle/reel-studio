@@ -7,14 +7,22 @@ import yaml
 
 from reel import pipeline
 from reel.channel import ReelError
-from reel.pipeline import ChannelSettings, UniqueKeysLoader
+from reel.pipeline import ChannelSettings, ItemsLoader, UniqueKeysLoader, load_items_yaml
 
-SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader", "UniqueKeysLoader"})
+SAFE_YAML_LOADERS = frozenset(
+    {"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader", "ItemsLoader", "UniqueKeysLoader"}
+)
 UNSAFE_YAML_FUNCS = frozenset({"unsafe_load", "unsafe_load_all", "full_load", "full_load_all", "load_all"})
 
 
-def test_unique_keys_loader_subclasses_safe_loader():
-    assert issubclass(UniqueKeysLoader, yaml.SafeLoader)
+@pytest.mark.parametrize("loader", [UniqueKeysLoader, ItemsLoader])
+def test_custom_loaders_subclass_safe_loader(loader):
+    assert issubclass(loader, yaml.SafeLoader)
+
+
+def test_items_loader_rejects_unsafe_yaml_tags():
+    with pytest.raises(yaml.constructor.ConstructorError, match="could not determine a constructor"):
+        load_items_yaml('- {id: scene, data: {text: !!python/object/apply:builtins.eval ["1 + 1"]}}')
 
 
 def test_config_read_rejects_unsafe_yaml_tags(tmp_path):

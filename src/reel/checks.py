@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
@@ -169,12 +169,32 @@ class StageChecks:
     declarations: tuple[DeclaredCheck, ...]
     results: dict[str, CheckResult]
     blocking_only: bool = False
+    scope: str = ""
 
     def prune(self, declarations: tuple[DeclaredCheck, ...] | None = None) -> None:
         current = self.declarations if declarations is None else declarations
-        configured = {check.key for check in current}
-        for key in self.results.keys() - configured:
+        configured = {self.scope + check.key for check in current}
+        if self.scope:
+            affected = {key for key in self.results if key.startswith(self.scope)}
+        else:
+            affected = {key for key in self.results if ":" not in key.split("/", 1)[0]}
+        for key in affected - configured:
             del self.results[key]
+
+    def prune_items(self, stage_id: str, items: Iterable[str]) -> bool:
+        """Drop the per-item results of retired items and of checks no longer declared."""
+        active = {f"{stage_id}[{item}]" for item in items}
+        configured = {check.key for check in self.declarations}
+        stale = []
+        for key in self.results:
+            if not key.startswith(f"{stage_id}["):
+                continue
+            scope, separator, check_key = key.partition("]:")
+            if f"{scope}]" not in active or not separator or check_key not in configured:
+                stale.append(key)
+        for key in stale:
+            del self.results[key]
+        return bool(stale)
 
     def current_declarations(self) -> tuple[DeclaredCheck, ...]:
         channel = ChannelSettings.read(self.root / "channel.yaml")
@@ -290,7 +310,7 @@ class StageChecks:
 
     def applicable_checks(self, checks: tuple[DeclaredCheck, ...], stage: Stage) -> dict[str, DeclaredCheck]:
         return {
-            check.key: check
+            self.scope + check.key: check
             for check in checks
             if check.definition.artifact in stage.produces
             and (check.definition.blocking or not self.blocking_only)

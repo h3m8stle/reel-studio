@@ -51,3 +51,37 @@ as interrupted and starts again.
 that agent stages take only text. It allows review stages to read media and no other
 agent stage. Regenerated media with a new hash makes the G3 review run again; this costs
 one agent run on a fresh clone, and the G3 approval is void in that case already.
+
+## Note (2026-12-06): state per item
+
+A video made with a `foreach` stage (ADR-0009) uses `state.json` version 2. Each stage
+record then also holds `items`, an attempt record per item ID (status, failures, error,
+fingerprint, artifact hashes), and `active_items`, the IDs the stage last ran for, in
+order. A video that has no `foreach` stage stays on version 1 and `reel` explains why
+when its pipeline later gains one: that needs a new pipeline name, because moving a v1
+video is out of scope.
+
+- Item artifacts live in `artifacts/<stage>/items/<id>/`. Text items are tracked; for a
+  media stage `reel new` ignores `artifacts/<stage>/items/` like any other media.
+- An item has its own promotion journal under `.staging/item-promotions/`, and the next
+  tick recovers each before it reads the list. An item missing on a fresh clone runs
+  again alone. If it is media, a gate on the stage keeps its approval when the new item
+  has the same hash, because the gate's revision is over the item hashes.
+- A collection gate records the IDs in its approved revision. Once a later stage has
+  run, missing text from those items must be restored. An item absent from the approved
+  revision can be made again. For an older v2 approval without a membership record,
+  the harness preserves all recorded text items until the next approval.
+- A returning ID gets a fresh retry budget when its membership is saved. A gated
+  item with changed hashes stays out of the collection until its artifact is restored
+  or the item runs again. Changed text requires an explicit retry.
+- A text item changed outside a gate is neither trusted nor overwritten: the tick stops
+  with the item named, and `reel tick --retry-item 'stage[item]'` makes it again.
+- The agent guard of ADR-0002 snapshots `items/<id>/` too, so an agent cannot edit one
+  item's output while it works on another or on a consumer (found while adding foreach,
+  when the guard still listed only single artifacts). The listing is made when an agent
+  run starts and not for command stages, because listing walks every item: listing it
+  before each command run made a cold tick quadratic (500 scenes: 3.9 s of 14 s).
+- `state.json` is saved twice per item attempt (marked running, then complete), so a
+  cold tick rewrites it 2N times. At 1 000 scenes the file is about 0.4 MB and the saves
+  take about 1 ms each: 2 s of a 15.6 s cold tick. Saving less often would give up
+  recovery after an interruption, so it stays.

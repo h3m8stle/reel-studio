@@ -18,6 +18,10 @@ def stage_params(stage: Stage, params: dict[str, VideoParam]) -> dict[str, Video
     return {name: params[name] for name in stage.params}
 
 
+def digest_payload(payload: object) -> str:
+    return sha256(dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def stage_fingerprint(
     stage: Stage,
     inputs: dict[str, Path],
@@ -47,5 +51,8 @@ def stage_fingerprint(
     declaration.pop("review", None)
     if declaration.get("rubric", "") is None:
         del declaration["rubric"]
-    payload = [1, declaration, dependencies, artifacts, params]
-    return sha256(dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    if stage.foreach is None:
+        del declaration["foreach"]
+    if not stage.needs_collections:
+        del declaration["needs_collections"]
+    return digest_payload([1, declaration, dependencies, artifacts, params])

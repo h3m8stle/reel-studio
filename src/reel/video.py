@@ -1,6 +1,6 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from hashlib import sha256
 from json import dumps
@@ -11,6 +11,7 @@ from shutil import copyfile
 from stat import S_ISREG
 from subprocess import DEVNULL, STDOUT, run
 from tempfile import TemporaryDirectory, TemporaryFile
+from time import monotonic, sleep
 from typing import Literal, Self, TextIO
 
 from pydantic import Field, ValidationError
@@ -26,7 +27,9 @@ from reel.agents import (
     check_agent_blocked,
 )
 from reel.artifacts import (
+    ArtifactHashes,
     Promotion,
+    artifact_hashes,
     discard_artifacts,
     inspect_artifacts,
     missing_artifacts,
@@ -35,6 +38,7 @@ from reel.artifacts import (
     snapshot_artifacts,
 )
 from reel.channel import (
+    NAME_ADAPTER,
     G1Revision,
     Name,
     ReelError,
@@ -64,17 +68,24 @@ from reel.cross_review import (
     validate_review,
     with_effective_severities,
 )
-from reel.fingerprint import VideoParam, stage_fingerprint, stage_params
+from reel.fingerprint import VideoParam, digest_payload, stage_fingerprint, stage_params
+from reel.foreach import Collection, Item, Member, read_items
 from reel.gates import (
     GateRejection,
     GateReview,
     GateState,
     ReviewRecord,
     check_reviewed_artifacts,
+    collection_revision,
+    foreach_gate,
     inspect_gate,
+    item_review_digest,
     rejected_without_artifacts,
     review_gate,
+    reviewed_item_hashes,
     snapshot_rejected_artifacts,
+    snapshot_rejected_item,
+    verify_reviewed_items,
 )
 from reel.integrity import (
     ArtifactGuard,
@@ -88,6 +99,7 @@ from reel.pipeline import (
     AgentStage,
     ChannelSettings,
     Config,
+    Foreach,
     ResolvedPipeline,
     RubricSeverities,
     Stage,
@@ -111,7 +123,7 @@ class VideoSettings(Config):
     params: dict[Name, VideoParam] = Field(default_factory=dict)
 
 
-class StageState(StrictModel):
+class AttemptState(StrictModel):
     status: StageStatus = "pending"
     failures: int = Field(default=0, ge=0)
     error: str | None = None
@@ -120,9 +132,15 @@ class StageState(StrictModel):
     attempt_fingerprint: Sha256Hex | None = None
 
 
+class StageState(AttemptState):
+    items: dict[Name, AttemptState] = Field(default_factory=dict)
+    active_items: list[Name] | None = None
+    unverified_items: list[Name] = Field(default_factory=list)
+
+
 class VideoState(StrictModel):
     # Gate records are optional for videos created before pipeline gates.
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
     g1_revision: G1Revision | None = None
     stages: dict[Name, StageState]
     check_results: dict[str, CheckResult] = Field(default_factory=dict)
@@ -132,7 +150,13 @@ class VideoState(StrictModel):
     def load(cls, video: Path) -> Self:
         path = video / "state.json"
         try:
-            return cls.model_validate_json(path.read_bytes())
+            state = cls.model_validate_json(path.read_bytes())
+            if state.schema_version == 1 and any(
+                stage.items or stage.active_items is not None or stage.unverified_items
+                for stage in state.stages.values()
+            ):
+                raise ReelError(f"Unexpected foreach state in v1 state file {path}.")
+            return state
         except ValidationError as error:
             raise ReelError(f"Invalid state in {path}: {error}") from error
 
@@ -150,19 +174,37 @@ class VideoState(StrictModel):
         for name, gate in self.gates.items():
             # Leave out unset fields so state written before them stays byte-identical.
             fields = {"rejection_pending"} if not gate.rejection_pending else set()
+            if gate.approved_items is None:
+                fields.add("approved_items")
+            if not gate.rejected_items:
+                fields.add("rejected_items")
             if gate.cross_review is None:
                 fields.add("cross_review")
             if fields:
                 gate_exclusions[name] = fields
+        stage_exclusions = {}
+        for name, stage in self.stages.items():
+            fields = {"items", "active_items"} if stage.active_items is None and not stage.items else set()
+            if not stage.unverified_items:
+                fields.add("unverified_items")
+            if fields:
+                stage_exclusions[name] = fields
         contents = (
-            self.model_dump_json(indent=2, exclude={"gates": gate_exclusions, **dict.fromkeys(exclude, True)})
+            self.model_dump_json(
+                indent=2,
+                exclude={
+                    "gates": gate_exclusions,
+                    "stages": stage_exclusions,
+                    **dict.fromkeys(exclude, True),
+                },
+            )
             + "\n"
         )
         write_atomically(video / "state.json", contents.encode("utf-8"), staging=staging)
 
 
 def stage_action(
-    progress: StageState, max_retries: int, *, stale: bool = False
+    progress: AttemptState, max_retries: int, *, stale: bool = False
 ) -> Literal["skip", "run", "exhausted"]:
     if progress.status == "complete" and stale:
         return "run"
@@ -213,16 +255,23 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
             rules = ["/.staging/"]
             for stage in resolved.stages:
                 if stage.produces_media:
-                    for path in official_paths(stage).values():
+                    paths = official_paths(stage).values()
+                    if stage.foreach:
+                        rules.append(f"/artifacts/{stage.id}/items/")
+                        continue
+                    for path in paths:
                         literal = "".join(
                             "\\" + char if char in r"\*?[] " else char for char in path.as_posix()
                         )
                         rules.append(f"/{literal}")
             (draft / ".gitignore").write_text("\n".join(rules) + "\n", encoding="utf-8")
             VideoState(
-                schema_version=1,
+                schema_version=2 if any(stage.foreach for stage in resolved.stages) else 1,
                 g1_revision=revision,
-                stages={stage.id: StageState() for stage in resolved.stages},
+                stages={
+                    stage.id: StageState(active_items=[] if stage.foreach else None)
+                    for stage in resolved.stages
+                },
             ).save(draft)
             draft.rename(video)
 
@@ -242,6 +291,14 @@ def video_pipeline(
     pipeline = load_pipeline(root, settings.pipeline, validate_checks=validate_checks)
     if set(state.stages) != {stage.id for stage in pipeline.stages}:
         raise ReelError("The pipeline's stages do not match this video's recorded state.")
+    if state.schema_version == 1 and any(stage.foreach for stage in pipeline.stages):
+        raise ReelError("This v1 video cannot use foreach. Restore its previous pipeline or run reel new.")
+    for stage in pipeline.stages:
+        recorded = state.stages[stage.id].active_items is not None
+        if recorded != (stage.foreach is not None):
+            raise ReelError(
+                f"Stage {stage.id!r} changed its foreach configuration. Restore its pipeline or run reel new."
+            )
     return pipeline
 
 
@@ -287,7 +344,7 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
             try:
                 if not S_ISREG(fstat(fd).st_mode):
                     raise ReelError(f"Video lock must be a regular file: {lock_path}.")
-                flock(fd, LOCK_EX | LOCK_NB)
+                lock_exclusively(fd)
             except BlockingIOError as error:
                 close(fd)
                 raise ReelError(
@@ -511,7 +568,7 @@ def cross_review_summary(
 
 @dataclass(frozen=True)
 class StageReport:
-    status: StageStatus | Literal["stale", "waiting", "missing", "blocked"]
+    status: StageStatus | Literal["stale", "waiting", "missing", "blocked", "modified"]
     detail: str | None = None
 
 
@@ -520,11 +577,15 @@ class VideoStatus:
     stages: dict[str, StageReport]
     gates: tuple[GateReview, ...] = ()
     error: str | None = None
+    # A tick was changing the state, so only recorded progress is shown and no gates.
+    deferred: bool = False
 
 
 def stage_input_paths(video: Path, pipeline: ResolvedPipeline) -> dict[str, Path]:
     paths = {"brief": video / "brief.md"}
     for stage in pipeline.stages:
+        if stage.foreach:
+            continue
         paths.update({name: video / path for name, path in official_paths(stage).items()})
     return paths
 
@@ -536,6 +597,8 @@ class StageInputs:
     fingerprint: str
     used_files: dict[str, Path]
     prompt: str
+    item: Item | None = None
+    collections: dict[str, Collection] = field(default_factory=dict)
 
 
 def stage_inputs(
@@ -544,6 +607,7 @@ def stage_inputs(
     stage: Stage,
     paths: dict[str, Path],
     video_params: dict[str, VideoParam],
+    collections: dict[str, Collection],
 ) -> StageInputs:
     names = stage.needs
     if is_review_stage(stage) and "brief" not in names:
@@ -559,7 +623,372 @@ def stage_inputs(
         name: resolve_used_file(pipeline.pack_dir, f"Stage {stage.id!r}", name) for name in stage.uses
     }
     fingerprint = stage_fingerprint(stage, selected, params, used_files, prompt)
-    return StageInputs(selected, params, fingerprint, used_files, prompt)
+    selected_collections = {}
+    for name in stage.needs_collections:
+        if name not in collections:
+            raise ReelError(f"Stage {stage.id!r} is waiting for collection {name!r}.")
+        selected_collections[name] = collections[name]
+    if selected_collections:
+        fingerprint = digest_payload(
+            [
+                fingerprint,
+                {name: collection.fingerprint_data for name, collection in selected_collections.items()},
+            ]
+        )
+    return StageInputs(selected, params, fingerprint, used_files, prompt, collections=selected_collections)
+
+
+@dataclass(frozen=True)
+class ItemPlan:
+    inputs: StageInputs
+    report: StageReport
+    hashes: dict[str, ArtifactHashes] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ForeachPlan:
+    source: Path
+    items: tuple[Item, ...]
+    plans: dict[str, ItemPlan]
+    selector: Foreach
+
+    @property
+    def hashes(self) -> dict[str, dict[str, ArtifactHashes]]:
+        return {item: work.hashes for item, work in self.plans.items()}
+
+    def collections(self, video: Path, stage: Stage) -> dict[str, Collection]:
+        return {
+            name: Collection(
+                stage.id,
+                self.source,
+                self.selector,
+                name,
+                tuple(
+                    Member(
+                        item.id,
+                        Promotion(video, stage.id, item.id).destination / stage.produces[name].path,
+                        self.plans[item.id].hashes[name],
+                    )
+                    for item in self.items
+                ),
+                self.items,
+            )
+            for name in stage.produces
+        }
+
+
+class MissingItemArtifactError(ReelError):
+    pass
+
+
+def item_artifacts(video: Path, stage: Stage, item: str) -> dict[str, ArtifactHashes]:
+    paths = official_paths(stage, item)
+    hashes = {}
+    for name, path in paths.items():
+        label = f"{stage.id}[{item}].{name}"
+        try:
+            missing = missing_artifacts(video, (path,))
+            if not missing:
+                hashes[name] = artifact_hashes(video / path)
+        except (ReelError, OSError) as error:
+            raise ReelError(f"{label}: {error}") from error
+        if missing:
+            raise MissingItemArtifactError(f"{label}: missing")
+    return hashes
+
+
+def foreach_plan(
+    video: Path,
+    pipeline: ResolvedPipeline,
+    stage: Stage,
+    progress: StageState,
+    paths: dict[str, Path],
+    video_params: dict[str, VideoParam],
+) -> ForeachPlan:
+    foreach = stage.foreach
+    if foreach is None:
+        raise ReelError(f"Stage {stage.id!r} has no foreach source.")
+    source = paths[foreach.artifact]
+    items = read_items(video, source, foreach)
+    shared = stage_inputs(video, pipeline, stage, paths, video_params, {})
+    plans = {}
+    verified_members = set(progress.active_items or ()).difference(progress.unverified_items)
+    for item in items:
+        inputs = replace(
+            shared, item=item, fingerprint=digest_payload([shared.fingerprint, item.model_dump()])
+        )
+        attempt = progress.items.get(item.id, AttemptState())
+        if attempt.status != "complete":
+            plans[item.id] = ItemPlan(inputs, StageReport(attempt.status, attempt.error))
+            continue
+        if attempt.fingerprint != inputs.fingerprint:
+            plans[item.id] = ItemPlan(inputs, StageReport("stale", "Item fingerprint changed."))
+            continue
+        try:
+            hashes = item_artifacts(video, stage, item.id)
+        except ReelError as error:
+            plans[item.id] = ItemPlan(
+                inputs,
+                StageReport(
+                    "missing" if isinstance(error, MissingItemArtifactError) else "blocked", str(error)
+                ),
+            )
+            continue
+        if stage.gate is None or item.id not in verified_members:
+            changed = next(
+                (
+                    name
+                    for name, artifact in hashes.items()
+                    if attempt.artifacts.get(name) != artifact.official
+                ),
+                None,
+            )
+            if changed:
+                detail = f"{stage.id}[{item.id}].{changed}: modified since promotion."
+                plans[item.id] = ItemPlan(inputs, StageReport("modified", detail))
+                continue
+        plans[item.id] = ItemPlan(inputs, StageReport("complete"), hashes)
+    return ForeachPlan(source, items, plans, foreach)
+
+
+def foreach_report(stage: Stage, plan: ForeachPlan, status: StageStatus) -> StageReport:
+    current = plan.plans
+    pending = [(item, value.report) for item, value in current.items() if value.report.status != "complete"]
+    progress = f"{len(current) - len(pending)}/{len(current)} complete"
+    if not pending:
+        return StageReport(status, progress)
+    details = []
+    for item, report in pending[:5]:
+        label = f"{stage.id}[{item}]"
+        detail = report.detail or report.status
+        details.append(detail if detail.startswith(label) else f"{label}: {report.status} ({detail})")
+    if len(pending) > 5:
+        details.append(f"{len(pending) - 5} more")
+    return StageReport(pending[0][1].status, f"{progress}. {'; '.join(details)}")
+
+
+def verify_earlier_gates(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, earlier: list[int]
+) -> None:
+    if not earlier:
+        return
+    sources = stage_input_paths(video, pipeline)
+    for index in earlier:
+        stage = pipeline.stages[index]
+        if stage.foreach and stage.gate is not None:
+            gate = state.gates[stage.gate]
+            seen = read_items(video, sources[stage.foreach.artifact], stage.foreach)
+            digest = collection_revision(
+                video,
+                stage,
+                gate,
+                {
+                    item.id: item_review_digest(
+                        reviewed_item_hashes(stage, item_artifacts(video, stage, item.id))
+                    )
+                    for item in seen
+                },
+            )
+            if digest == gate.approved_revision:
+                continue
+            raise ReelError(f"Gate {stage.gate!r} changed during the tick.")
+        previous = stage_gate_review(video, pipeline, state, index)
+        if previous is not None and previous.status != "approved":
+            raise ReelError(f"Gate {previous.id!r} changed during the tick. {previous.error or ''}".strip())
+
+
+def plan_item_attempt(
+    stage: Stage,
+    item: str,
+    attempt: AttemptState,
+    work: ItemPlan,
+    max_retries: int,
+    *,
+    retry: bool,
+    preserve_approved_text: bool,
+    video_name: str,
+) -> int | Literal["exhausted"] | None:
+    report = work.report
+    if report.status == "complete":
+        return None
+    label = f"{stage.id}[{item}]"
+    if report.status == "blocked":
+        raise ReelError(report.detail or f"{label}: blocked.")
+    if report.status == "modified" and not stage.produces_media and not retry:
+        raise ReelError(f"{report.detail} Restore it or run reel tick --retry-item '{label}' {video_name}.")
+    if report.status == "missing" and preserve_approved_text:
+        raise ReelError(f"{report.detail}. Restore the approved artifact or start a new video.")
+    if (
+        retry
+        or attempt.status == "complete"
+        or attempt.attempt_fingerprint
+        not in (
+            None,
+            work.inputs.fingerprint,
+        )
+    ):
+        return 0
+    if attempt.failures > max_retries:
+        return "exhausted"
+    return attempt.failures
+
+
+def run_foreach(
+    root: Path,
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    stage: Stage,
+    paths: dict[str, Path],
+    video_params: dict[str, VideoParam],
+    max_retries: int,
+    lock_fd: int,
+    checks: StageChecks,
+    warn: Callable[[str], None],
+    *,
+    retry_item: tuple[str, str] | None,
+    earlier_gates: list[int],
+) -> tuple[GateReview | None, dict[str, Collection]]:
+    progress = state.stages[stage.id]
+    gate = state.gates.get(stage.gate) if stage.gate is not None else None
+    plan = foreach_plan(video, pipeline, stage, progress, paths, video_params)
+    active = list(plan.plans)
+    target = retry_item[1] if retry_item is not None and retry_item[0] == stage.id else None
+    if target is not None:
+        selected = plan.plans.get(target)
+        if selected is None:
+            raise ReelError(f"Cannot retry {stage.id}[{target}]: item is absent from the foreach source.")
+        if selected.report.status == "complete":
+            raise ReelError(f"Cannot retry {stage.id}[{target}]: item is already complete.")
+    before = set(progress.active_items or ())
+    changed = progress.active_items != active
+    if changed:
+        for item in active:
+            if item in before or (attempt := progress.items.get(item)) is None:
+                continue
+            attempt.failures = 0
+        if gate:
+            gate.rejected_items = {
+                item: gate.rejected_items[item] for item in active if item in gate.rejected_items
+            }
+        progress.active_items = active
+    # A returning result may still be missing or stale when membership is saved.
+    # Keep checking its recorded hashes until it is verified or an attempt starts.
+    previous_members = before.difference(progress.unverified_items)
+    unverified = []
+    if stage.gate is not None:
+        unverified = [
+            item
+            for item, work in plan.plans.items()
+            if item not in previous_members
+            and work.report.status != "complete"
+            and (attempt := progress.items.get(item)) is not None
+            and attempt.status == "complete"
+        ]
+    verification_changed = progress.unverified_items != unverified
+    progress.unverified_items = unverified
+    pruned = checks.prune_items(stage.id, active)
+    if changed or verification_changed or pruned:
+        state.save(video)
+    stage_index = pipeline.stages.index(stage)
+    preserve_approved_text = (
+        not stage.produces_media
+        and gate is not None
+        and gate.approved_revision is not None
+        and any(state.stages[later.id].status != "pending" for later in pipeline.stages[stage_index + 1 :])
+    )
+    approved_items: set[str] = set()
+    if preserve_approved_text and gate is not None:
+        # Earlier v2 records lack membership. Preserve their text conservatively.
+        approved_items = set(gate.approved_items if gate.approved_items is not None else progress.items)
+    ran_item = False
+    for item, work in plan.plans.items():
+        attempt = progress.items.setdefault(item, AttemptState())
+        decision = plan_item_attempt(
+            stage,
+            item,
+            attempt,
+            work,
+            max_retries,
+            retry=target == item,
+            preserve_approved_text=item in approved_items,
+            video_name=video.name,
+        )
+        if decision is None:
+            continue
+        if decision == "exhausted":
+            if attempt.status == "running":
+                attempt.status = progress.status = "failed"
+                attempt.error = "The previous attempt was interrupted."
+                state.save(video)
+            raise ReelError(
+                f"{stage.id}[{item}]: retries exhausted ({attempt.failures}/{max_retries + 1}): "
+                f"{attempt.error}"
+            )
+        if item in progress.unverified_items:
+            progress.unverified_items.remove(item)
+        attempt.failures = decision
+        attempt.status = "running"
+        attempt.attempt_fingerprint = work.inputs.fingerprint
+        attempt.error = None
+        progress.status = "running"
+        ran_item = True
+        state.save(video)
+        promotion = Promotion(video, stage.id, item)
+        guard = ArtifactGuard(video, stage.id)
+        scoped_checks = replace(checks, scope=f"{stage.id}[{item}]:")
+        try:
+            attempt.artifacts = run_stage(
+                root,
+                pipeline.pack_dir,
+                stage,
+                promotion,
+                work.inputs,
+                guard=guard,
+                guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
+                g1_revision=state.g1_revision,
+                gate=gate if gate and item in gate.rejected_items else None,
+                lock_fd=lock_fd,
+                checks=scoped_checks,
+                warn=warn,
+            )
+        except (ReelError, OSError) as error:
+            promotion.recover(committed=False)
+            attempt.status = progress.status = "failed"
+            if not isinstance(error, StagePrerequisiteError):
+                attempt.failures += 1
+            attempt.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
+            if isinstance(error, OfficialArtifactsChangedError):
+                rerun_changed_media(state, error.changed, stage.id)
+                state.save(video)
+                # Discard only after state records the failure and the media to make again.
+                guard.discard()
+            else:
+                state.save(video)
+            exhausted = "; retries exhausted" if attempt.failures > max_retries else ""
+            raise ReelError(
+                f"{stage.id}[{item}]: failed ({attempt.failures}/{max_retries + 1}{exhausted}): {error}"
+            ) from error
+        attempt.status = "complete"
+        attempt.failures = 0
+        attempt.fingerprint = work.inputs.fingerprint
+        attempt.attempt_fingerprint = None
+        if gate:
+            gate.rejected_items.pop(item, None)
+        state.save(video)
+        clean_committed_promotion(promotion, warn)
+        plan.plans[item] = ItemPlan(work.inputs, StageReport("complete"), item_artifacts(video, stage, item))
+        verify_earlier_gates(video, pipeline, state, earlier_gates)
+    if changed or progress.status != "complete":
+        progress.status = "complete"
+        if gate:
+            gate.rejected_items.clear()
+        state.save(video)
+    collections = plan.collections(video, stage)
+    if ran_item:
+        recheck_collections(video, collections)
+    review = foreach_gate(video, stage, gate, plan.hashes, ready=True)
+    return review, collections
 
 
 def recorded_reports(state: VideoState) -> dict[str, StageReport]:
@@ -588,6 +1017,7 @@ def inspect_pipeline(
     reports = recorded_reports(state)
     gates = []
     paths = stage_input_paths(video, pipeline)
+    collections: dict[str, Collection] = {}
     unavailable: dict[str, bool] = {}
     # Review stage id -> index and currency of the stage whose gate waits for it.
     held_gates: dict[str, tuple[int, bool]] = {}
@@ -595,15 +1025,52 @@ def inspect_pipeline(
     for index, stage in enumerate(pipeline.stages):
         progress = state.stages[stage.id]
         current = True
-        waiting_on = sorted(set(stage.needs).intersection(unavailable))
+        declared_inputs = {*stage.needs, *stage.needs_collections}
+        if stage.foreach:
+            declared_inputs.add(stage.foreach.artifact)
+        waiting_on = sorted(declared_inputs.intersection(unavailable))
+        if stage.foreach:
+            gate = state.gates.get(stage.gate) if stage.gate else None
+            item_hashes: dict[str, dict[str, ArtifactHashes]] = {}
+            plan = None
+            if waiting_on:
+                report = StageReport("waiting", f"Inputs pending: {', '.join(waiting_on)}.")
+            else:
+                try:
+                    plan = foreach_plan(video, pipeline, stage, progress, paths, video_params)
+                    report = foreach_report(stage, plan, progress.status)
+                    item_hashes = plan.hashes
+                except (ReelError, OSError) as error:
+                    report = StageReport("blocked", str(error))
+            reports[stage.id] = report
+            complete = report.status == "complete"
+            review = foreach_gate(video, stage, gate, item_hashes, ready=reachable and complete)
+            if review is not None:
+                gates.append(review)
+            ready = complete and (review is None or review.status == "approved")
+            if ready and plan is not None:
+                collections.update(plan.collections(video, stage))
+            if not ready:
+                unavailable.update(dict.fromkeys(stage.produces, True))
+            reachable = reachable and ready
+            continue
         if waiting_on:
             current = not any(unavailable[name] for name in waiting_on)
-            if progress.status == "complete":
-                reports[stage.id] = StageReport("waiting", f"Inputs pending: {', '.join(waiting_on)}.")
+            if progress.status == "complete" or set(waiting_on).intersection(stage.needs_collections):
+                grouping = {
+                    name: stage_report.detail
+                    for earlier in pipeline.stages[:index]
+                    if (stage_report := reports[earlier.id]).status != "complete"
+                    for name in earlier.produces
+                }
+                detail = ", ".join(
+                    f"{name} ({grouping[name]})" if grouping.get(name) else name for name in waiting_on
+                )
+                reports[stage.id] = StageReport("waiting", f"Inputs pending: {detail}.")
         elif progress.status == "complete" or progress.fingerprint is not None:
             current = False
             try:
-                inputs = stage_inputs(video, pipeline, stage, paths, video_params)
+                inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
                 current = progress.fingerprint == inputs.fingerprint
                 if progress.status == "complete":
                     reports[stage.id] = completed_stage_report(video, stage, progress, current=current)
@@ -699,20 +1166,95 @@ def awaiting_revision(report: StageReport, current: bool, review: GateReview | N
     )
 
 
+def tick_active(video: Path) -> bool:
+    staging = video / ".staging"
+    if staging.is_symlink():
+        raise ReelError("Video staging must not use a symbolic link.")
+    try:
+        descriptor = open_fd(staging / "tick.lock", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        if not S_ISREG(fstat(descriptor).st_mode):
+            raise ReelError("Video lock must be a regular file.")
+        try:
+            flock(descriptor, LOCK_SH | LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        close(descriptor)
+
+
+def state_identity(video: Path) -> tuple[int, int, int]:
+    stat = (video / "state.json").stat()
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def foreach_progress_detail(stage: str, progress: StageState) -> str:
+    records = {item: progress.items.get(item, AttemptState()) for item in progress.active_items or ()}
+    completed = sum(attempt.status == "complete" for attempt in records.values())
+    item = next((name for name, attempt in records.items() if attempt.status == "running"), None)
+    detail = f"{completed}/{len(records)} recorded complete"
+    return detail if item is None else f"{detail}. {stage}[{item}]"
+
+
+def deferred_status(state: VideoState) -> VideoStatus:
+    reports = recorded_reports(state)
+    for stage, progress in state.stages.items():
+        if progress.active_items is None:
+            continue
+        detail = foreach_progress_detail(stage, progress)
+        reports[stage] = StageReport(progress.status, f"{detail}. Tick active; verification deferred.")
+    return VideoStatus(reports, deferred=True)
+
+
+# How often `reel status` inspects a v2 video again when its state changed meanwhile.
+STATUS_ATTEMPTS = 3
+
+
 def video_status(root: Path, name: str) -> VideoStatus:
     video = find_video(root, name)
-    state = VideoState.load(video)
-    try:
-        with shared_packs_lock(root):
-            settings = VideoSettings.read(video / "video.yaml")
-            pipeline = video_pipeline(root, settings, state, validate_checks=False)
-            return inspect_pipeline(video, pipeline, state, settings.params)
-    except (ReelError, OSError) as error:
-        return VideoStatus(recorded_reports(state), error=str(error))
+    for _ in range(STATUS_ATTEMPTS):
+        identity = state_identity(video)
+        state = VideoState.load(video)
+        if state.schema_version == 2 and tick_active(video):
+            return deferred_status(state)
+        try:
+            with shared_packs_lock(root):
+                settings = VideoSettings.read(video / "video.yaml")
+                pipeline = video_pipeline(root, settings, state, validate_checks=False)
+                status = inspect_pipeline(video, pipeline, state, settings.params)
+        except (ReelError, OSError) as error:
+            status = VideoStatus(recorded_reports(state), error=str(error))
+        if state.schema_version != 2:
+            return status
+        if tick_active(video):
+            return deferred_status(VideoState.load(video))
+        if identity != state_identity(video):
+            # Another command saved the state while it was inspected; look again.
+            continue
+        for stage, progress in state.stages.items():
+            if progress.status != "running":
+                continue
+            detail = status.stages[stage].detail
+            if progress.active_items is not None:
+                recorded = foreach_progress_detail(stage, progress)
+                if detail and status.stages[stage].status != "running":
+                    recorded = f"{recorded}. {detail}"
+                detail = recorded
+            interrupted = "Interrupted; run reel tick."
+            status.stages[stage] = StageReport(
+                "blocked", f"{detail.rstrip('.')}. {interrupted}" if detail else interrupted
+            )
+        return status
+    return deferred_status(VideoState.load(video))
 
 
 def show_gate(root: Path, name: str, gate: str | None) -> GateReview:
     status = video_status(root, name)
+    if status.deferred:
+        raise ReelError(f"Video {name!r} is being ticked; run reel gate show again when the tick ends.")
     if status.error:
         raise ReelError(status.error)
     reviews = status.gates
@@ -724,6 +1266,26 @@ def show_gate(root: Path, name: str, gate: str | None) -> GateReview:
     raise ReelError(f"Unknown gate {gate!r} for video {name!r}.")
 
 
+# `reel status` probes the video lock with a shared lock it holds for an instant
+# (flock can only tell a holder by conflicting with it). A command that needs
+# the lock for itself waits this long for such probes before it reports that
+# the video is running.
+PROBE_WAIT_SECONDS = 0.5
+
+
+def lock_exclusively(fd: int) -> None:
+    """Take the video lock, waiting out status probes; raise BlockingIOError if it is held."""
+    deadline = monotonic() + PROBE_WAIT_SECONDS
+    while True:
+        try:
+            flock(fd, LOCK_EX | LOCK_NB)
+            return
+        except BlockingIOError:
+            if monotonic() >= deadline:
+                raise
+            sleep(0.01)
+
+
 @contextmanager
 def lock_video(video: Path) -> Iterator[int]:
     staging = video / ".staging"
@@ -733,7 +1295,7 @@ def lock_video(video: Path) -> Iterator[int]:
     staging.mkdir(exist_ok=True)
     with lock_path.open("a") as lock:
         try:
-            flock(lock, LOCK_EX | LOCK_NB)
+            lock_exclusively(lock.fileno())
         except BlockingIOError as error:
             raise ReelError(f"Video {video.name!r} is already running.") from error
         interrupted = False
@@ -748,7 +1310,9 @@ def lock_video(video: Path) -> Iterator[int]:
                 flock(lock, LOCK_UN)
 
 
-def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> str | None:
+def tick_video(
+    root: Path, name: str, warn: Callable[[str], None], *, retry_item: str | None = None
+) -> str | None:
     video = find_video(root, name)
     with lock_video(video) as lock_fd:
         state = VideoState.load(video)
@@ -773,8 +1337,30 @@ def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> str | None
             for gate in retired_rejections:
                 gate.rejection_pending = False
             state.save(video)
+        selection = None
+        if retry_item is not None:
+            stage_id, separator, item = retry_item.partition("[")
+            if not separator or not item.endswith("]"):
+                raise ReelError("Expected --retry-item 'stage[item]'.")
+            try:
+                stage_id = NAME_ADAPTER.validate_python(stage_id)
+                item = NAME_ADAPTER.validate_python(item[:-1])
+            except ValidationError as error:
+                raise ReelError("Expected --retry-item 'stage[item]'.") from error
+            if not any(stage.id == stage_id and stage.foreach for stage in pipeline.stages):
+                raise ReelError(f"Unknown foreach stage {stage_id!r}.")
+            selection = (stage_id, item)
         return run_pipeline(
-            root, video, pipeline, state, video_settings.params, settings.max_retries, lock_fd, checks, warn
+            root,
+            video,
+            pipeline,
+            state,
+            video_settings.params,
+            settings.max_retries,
+            lock_fd,
+            checks,
+            warn,
+            retry_item=selection,
         )
 
 
@@ -822,6 +1408,11 @@ def decide_gate(
         stage = next(stage for stage in pipeline.stages if stage.id == review.stage)
         record = state.gates.setdefault(gate, GateState())
         progress = state.stages[stage.id]
+        if stage.foreach:
+            # A foreach stage has no review stage, so this refuses --accept-defects.
+            review_acceptance(video, pipeline, state, stage, status, gate, accept_reason)
+            decide_foreach_gate(root, video, pipeline, state, stage, record, revision, note, lock_fd, warn)
+            return
         if note is not None:
             record.last_rejection = GateRejection(revision=revision, note=note)
             record.rejection_pending = True
@@ -954,10 +1545,16 @@ def review_acceptance(
 def rerun_changed_media(state: VideoState, changed: tuple[GuardedArtifact, ...], agent_stage_id: str) -> None:
     for artifact in changed:
         if artifact.media and artifact.stage in state.stages:
-            progress = state.stages[artifact.stage]
-            if progress.status == "complete":
+            stage_progress = state.stages[artifact.stage]
+            # An item's media is made again by its own item, not by the whole foreach stage.
+            progress = stage_progress if artifact.item is None else stage_progress.items.get(artifact.item)
+            if progress is not None and progress.status == "complete":
                 progress.status = "pending"
                 progress.error = f"Stage {agent_stage_id!r} changed {artifact.path}; it runs again."
+
+
+def recorded_items(state: VideoState) -> dict[str, list[str]]:
+    return {stage_id: list(progress.items) for stage_id, progress in state.stages.items() if progress.items}
 
 
 def recover_agent_guards(video: Path, state: VideoState) -> None:
@@ -979,8 +1576,76 @@ def verify_official_artifacts(guard: ArtifactGuard, snapshot: GuardSnapshot, sta
     guard.discard()
 
 
+def decide_foreach_gate(
+    root: Path,
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    stage: Stage,
+    gate: GateState,
+    revision: str,
+    note: str | None,
+    lock_fd: int,
+    warn: Callable[[str], None],
+) -> None:
+    parameters = VideoSettings.read(video / "video.yaml").params
+    progress = state.stages[stage.id]
+    paths = stage_input_paths(video, pipeline)
+    plan = foreach_plan(video, pipeline, stage, progress, paths, parameters)
+    complete = foreach_report(stage, plan, progress.status).status == "complete"
+    review = foreach_gate(video, stage, gate, plan.hashes, ready=complete)
+    if review is None or review.status != "waiting" or review.revision != revision:
+        raise ReelError("The review changed. Run reel gate show again.")
+    hashes = {item: reviewed_item_hashes(stage, value) for item, value in plan.hashes.items()}
+    if note is not None:
+        gate.last_rejection = GateRejection(revision=revision, note=note)
+        gate.rejected_items = {item: item_review_digest(value) for item, value in hashes.items()}
+        gate.review_round += 1
+        gate.approved_revision = gate.error = gate.error_revision = None
+        gate.approved_items = None
+        for item in hashes:
+            attempt = progress.items[item]
+            attempt.status = "pending"
+            attempt.failures = 0
+            attempt.error = None
+        progress.status = "pending"
+        state.save(video)
+        return
+
+    channel = ChannelSettings.read(root / "channel.yaml")
+    declarations = (*declared_checks(root, "channel", channel.checks), *pipeline.checks)
+    checks = StageChecks(root, pipeline.pack_dir, declarations, state.check_results, blocking_only=True)
+    try:
+        verify_reviewed_items(video, stage, hashes, checks, lock_fd, warn)
+        settings = VideoSettings.read(video / "video.yaml")
+        latest = video_pipeline(root, settings, state, validate_checks=False)
+        if pipeline.pack_dir != latest.pack_dir or pipeline.stages != latest.stages:
+            raise ReelError("The pipeline changed during approval checks. Run reel gate show again.")
+        current = inspect_pipeline(video, latest, state, settings.params)
+        active = next((value for value in current.gates if value.is_active), None)
+        if active is None or active.id != stage.gate or active.revision != revision:
+            raise ReelError("The review changed during approval checks. Run reel gate show again.")
+        for item, expected in hashes.items():
+            replace(checks, scope=f"{stage.id}[{item}]:").verify_current_passes(stage, expected)
+    except (ReelError, OSError) as error:
+        gate.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
+        gate.error_revision = revision
+        state.save(video)
+        raise
+    for item, value in hashes.items():
+        progress.items[item].artifacts = {name: digest.official for name, digest in value.items()}
+    gate.approved_revision = revision
+    gate.approved_items = list(hashes)
+    gate.error = gate.error_revision = None
+    state.save(video)
+
+
 def recover_promotions(video: Path, state: VideoState) -> None:
     for stage_id, progress in state.stages.items():
+        for item, attempt in progress.items.items():
+            Promotion(video, stage_id, item).recover(committed=attempt.status == "complete")
+        if progress.active_items is not None:
+            continue
         promotion = Promotion(video, stage_id)
         if promotion.journal.exists():
             promotion.recover(committed=progress.status == "complete")
@@ -1008,11 +1673,15 @@ def run_pipeline(
     lock_fd: int,
     checks: StageChecks,
     warn: Callable[[str], None],
+    retry_item: tuple[str, str] | None = None,
 ) -> str | None:
+    # The pass that reaches the foreach stage takes the retry, so a later round
+    # does not retry an item that is already complete again.
+    retry = [retry_item] if retry_item is not None else []
     # Each round is bounded by the cross-review caps, so this loop ends.
     while True:
         outcome = run_pipeline_pass(
-            root, video, pipeline, state, video_params, max_retries, lock_fd, checks, warn
+            root, video, pipeline, state, video_params, max_retries, lock_fd, checks, warn, retry=retry
         )
         if not isinstance(outcome, RoundStarted):
             return outcome
@@ -1035,15 +1704,40 @@ def run_pipeline_pass(
     lock_fd: int,
     checks: StageChecks,
     warn: Callable[[str], None],
+    *,
+    retry: list[tuple[str, str]],
 ) -> str | None | RoundStarted:
     paths = stage_input_paths(video, pipeline)
-    guarded = guarded_artifacts(pipeline)
+    collections: dict[str, Collection] = {}
     approved_gates: list[int] = []
     for index, stage in enumerate(pipeline.stages):
         progress = state.stages[stage.id]
+        if stage.foreach:
+            retry_item = retry.pop() if retry and retry[0][0] == stage.id else None
+            review, made = run_foreach(
+                root,
+                video,
+                pipeline,
+                state,
+                stage,
+                paths,
+                video_params,
+                max_retries,
+                lock_fd,
+                checks,
+                warn,
+                retry_item=retry_item,
+                earlier_gates=approved_gates,
+            )
+            if review is not None and review.status == "waiting":
+                return review.id
+            if review is not None and review.status == "approved":
+                approved_gates.append(index)
+            collections.update(made)
+            continue
         promotion = Promotion(video, stage.id)
         guard = ArtifactGuard(video, stage.id)
-        inputs = stage_inputs(video, pipeline, stage, paths, video_params)
+        inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
         current = progress.fingerprint == inputs.fingerprint
         # The maker and review stage of a cross-review share the maker's gate cycle.
         maker = reviewed_stage(pipeline, index)
@@ -1145,7 +1839,7 @@ def run_pipeline_pass(
                     promotion,
                     inputs,
                     guard=guard,
-                    guarded=guarded,
+                    guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
                     g1_revision=state.g1_revision,
                     gate=gate,
                     lock_fd=lock_fd,
@@ -1154,6 +1848,9 @@ def run_pipeline_pass(
                     review_record=recorded_review(state, stage),
                     defects=defects,
                     review_task=review_task,
+                    before_promotion=(lambda: verify_earlier_gates(video, pipeline, state, approved_gates))
+                    if inputs.collections
+                    else None,
                 )
             except (ReelError, OSError) as error:
                 promotion.recover(committed=False)
@@ -1180,18 +1877,11 @@ def run_pipeline_pass(
                 # The rerun a round asked for is done; the next maker run is not part of it.
                 record.round_pending = False
             state.save(video)
-            try:
-                promotion.recover(committed=True)
-            except OSError as error:
-                warn(f"Could not clean up promotion for stage {stage.id!r}: {error}")
+            clean_committed_promotion(promotion, warn)
             # An executor can change an earlier official input while this tick holds the lock.
             # Check those approvals again before another stage can consume the changed input.
-            for earlier in approved_gates:
-                previous = stage_gate_review(video, pipeline, state, earlier)
-                if previous is not None and previous.status != "approved":
-                    raise ReelError(
-                        f"Gate {previous.id!r} changed during the tick. {previous.error or ''}".strip()
-                    )
+            if not inputs.collections:
+                verify_earlier_gates(video, pipeline, state, approved_gates)
             review = stage_gate_review(video, pipeline, state, index, review_clear=review_clear)
         gate_index = index
         if stage.review is not None:
@@ -1317,6 +2007,21 @@ def log_tail(log: TextIO, extra: str = "") -> str:
     return f": {output}" if output else ""
 
 
+def clean_committed_promotion(promotion: Promotion, warn: Callable[[str], None]) -> None:
+    try:
+        promotion.recover(committed=True)
+    except OSError as error:
+        item = f"[{promotion.item}]" if promotion.item is not None else ""
+        warn(f"Could not clean up promotion for {promotion.stage_id}{item}: {error}")
+
+
+def recheck_collections(video: Path, collections: dict[str, Collection]) -> None:
+    checked: set[Path] = set()
+    for collection in collections.values():
+        collection.recheck(video, check_source=collection.source not in checked)
+        checked.add(collection.source)
+
+
 def run_stage(
     root: Path,
     pack_dir: Path,
@@ -1325,7 +2030,8 @@ def run_stage(
     inputs: StageInputs,
     *,
     guard: ArtifactGuard,
-    guarded: tuple[GuardedArtifact, ...],
+    # Listing the guarded artifacts walks every item, so only an agent run asks for it.
+    guarded: Callable[[], tuple[GuardedArtifact, ...]],
     g1_revision: G1Revision | None,
     gate: GateState | None,
     lock_fd: int,
@@ -1334,6 +2040,7 @@ def run_stage(
     review_record: ReviewRecord | None = None,
     defects: tuple[Defect, ...] = (),
     review_task: ReviewerRun | None = None,
+    before_promotion: Callable[[], None] | None = None,
 ) -> dict[str, str]:
     """Run a stage in staging and promote its outputs once they pass checks.
 
@@ -1341,10 +2048,20 @@ def run_stage(
     `review_task` is set when the stage is a review stage.
     """
     video = promotion.video
+    recheck_collections(video, inputs.collections)
     with TemporaryDirectory(prefix=f"{stage.id}-", dir=video / ".staging") as directory:
         scratch = Path(directory)
         work = scratch / "work"
         work.mkdir()
+        item_path = None
+        if inputs.item is not None:
+            item_path = scratch / "item.json"
+            item_path.write_text(inputs.item.model_dump_json(), encoding="utf-8")
+        manifest_paths = {}
+        for name, collection in inputs.collections.items():
+            manifest_path = scratch / f"collection-{name}.json"
+            collection.write(manifest_path)
+            manifest_paths[name] = str(manifest_path)
         # A background process can inherit stdout after the stage command exits.
         # Log to a file so checking the result does not wait for it to close a pipe.
         with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
@@ -1364,7 +2081,11 @@ def run_stage(
                 previous_paths = {
                     name: previous_dir / artifact.path for name, artifact in stage.produces.items()
                 }
-                if gate is not None and gate.rejection_pending and gate.last_rejection is not None:
+                if promotion.item is not None and gate is not None:
+                    # Only an item the owner rejected gets its gate (ADR-0013 per item).
+                    note = snapshot_rejected_item(stage, promotion, gate, previous_dir)
+                    previous = RejectedOutput(note, previous_paths)
+                elif gate is not None and gate.rejection_pending and gate.last_rejection is not None:
                     if rejected_without_artifacts(video, stage, gate, review_record):
                         # The run cap stopped this stage before it made anything to keep.
                         previous = RejectedOutput(gate.last_rejection.note, {})
@@ -1398,6 +2119,8 @@ def run_stage(
                     previous=previous,
                     reviewed=reviewed,
                     review_task=task,
+                    item=item_path,
+                    collections=manifest_paths,
                 )
                 adapter = AGENT_ADAPTERS[stage.agent]
                 # The prompt names official artifacts by absolute path and Codex runs
@@ -1405,7 +2128,7 @@ def run_stage(
                 # prompt. Command stages are pack code trusted like the harness
                 # (ADR-0002), and hashing every artifact, media included, before each
                 # render would slow Long videos, so only agent stages are guarded.
-                snapshot = guard.capture(guarded)
+                snapshot = guard.capture(guarded())
                 try:
                     exit_code = adapter.run(stage.model, prompt, work, log, lock_fd)
                 except (ReelError, OSError) as error:
@@ -1423,8 +2146,18 @@ def run_stage(
                     blocker_error = str(error)
                 executor = f"Agent {stage.agent!r}"
             else:
+                context = {
+                    "REEL_COLLECTIONS": dumps(manifest_paths),
+                    "REEL_ITEM": str(item_path) if item_path is not None else "",
+                    "REEL_REJECTION_NOTE_FILE": "",
+                }
+                if promotion.item is not None and gate is not None and gate.last_rejection is not None:
+                    note_path = scratch / "rejection-note.txt"
+                    note_path.write_text(gate.last_rejection.note, encoding="utf-8")
+                    context["REEL_REJECTION_NOTE_FILE"] = str(note_path)
                 env = {
                     **environ,
+                    **context,
                     IN_STAGE_ENV: "1",
                     "REEL_BRIEF": str(video / "brief.md"),
                     "REEL_INPUTS": dumps({name: str(path) for name, path in inputs.paths.items()}),
@@ -1474,5 +2207,8 @@ def run_stage(
         hashes = inspect_artifacts(candidate, stage.produces)
 
         checks.run(stage, candidate, hashes, lock_fd, warn)
+        recheck_collections(video, inputs.collections)
+        if before_promotion is not None:
+            before_promotion()
         promotion.install(candidate)
         return {name: artifact.official for name, artifact in hashes.items()}

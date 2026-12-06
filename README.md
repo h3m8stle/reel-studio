@@ -324,3 +324,88 @@ uv run reel --version
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit and pull request rules.
+
+### Running one stage for each item
+
+A pack can generate a text artifact such as `scene-list.yaml` and refer to it
+by its artifact name. The file is an ordered YAML or JSON array. Each entry has
+a unique `id` and a `data` object containing pack-defined fields.
+
+```yaml
+- id: intro
+  data:
+    narration: Why is the sky blue?
+- id: scattering
+  data:
+    narration: Air scatters blue light more strongly than red light.
+```
+
+A `foreach` stage receives one item at a time. Declare its outputs once and
+give a downstream stage access to a complete ordered collection.
+
+```yaml
+- id: render
+  executor: command
+  command: [python3, render.py]
+  uses: [render.py]
+  foreach:
+    artifact: scene-list
+    format: yaml
+  produces:
+    clip:
+      path: clip.mp4
+      media: true
+- id: assemble
+  executor: command
+  command: [python3, assemble.py]
+  uses: [assemble.py]
+  needs_collections: [clip]
+  produces:
+    final:
+      path: final.mp4
+      media: true
+```
+
+`REEL_ITEM` is the path to a temporary JSON file containing the current
+`{id, data}` object. `REEL_COLLECTIONS` maps artifact names to temporary
+JSON manifests with `schema_version: 1` and an ordered `items` array of
+`{id, path}` entries. Agent context has corresponding `item` and
+`collections` fields. Use `needs` and `REEL_INPUTS` for ordinary artifacts.
+
+The source must be a list of at most 1000 items in at most 1 MiB, and YAML
+anchors and aliases are rejected. Use a stable ID across edits and reordering. Changing an item reruns that
+item. Reordering changes the order supplied to downstream stages. Failed
+attempts count against the item's retry limit. After fixing an external
+cause that did not change its fingerprint, run
+`reel tick VIDEO --retry-item 'render[scattering]'`. The same option explicitly
+regenerates a modified text artifact outside a gate.
+
+An `agent` stage can use `foreach` and `needs_collections` too. It reads its
+item and collections from the paths in its prompt context, and, like any agent
+stage, it may not change official artifacts. `reel` checks every item's
+artifacts after the run: a text item an agent changed is restored and the run
+fails, and a media item is made again by its own item.
+
+Removing an item drops it from the collection and the gate's review. Its
+directory stays, and its result is reused if the same ID returns with the
+same fingerprint and artifact hashes. A returning item gets a fresh retry
+budget. If its text artifact was edited while absent, restore it or use
+`--retry-item` to regenerate it.
+While a tick runs, `reel status` shows the recorded progress of each
+`foreach` stage and says verification is deferred; after an interrupted tick
+it names the item that was running.
+
+A gate attached to a `foreach` stage reviews the whole collection, in order,
+under one revision, so a new order is reviewed again. Rejecting it reruns the
+reviewed members one by one; an interrupted tick resumes with the ones left.
+An agent item revises its own previous output with the note. A command can read
+the note from the path in `REEL_REJECTION_NOTE_FILE` during a rejected item
+attempt; make the output depend only on the item and inputs, because a lost
+media item is made again without the note and keeps the approval only if its
+bytes match. New videos using a `foreach` pipeline use state version 2. To
+introduce `foreach` in a pack with active v1 videos, add a new pipeline name
+and use it for new videos.
+
+Cross-review does not cover items or collections yet: `reel check` rejects a
+stage with `review:` or a review stage that declares `foreach` or
+`needs_collections`.

@@ -352,3 +352,19 @@ def test_recovery_refuses_a_backup_the_agent_changed(channel, tmp_path, adapter)
     assert guard_journal(video).exists()
     assert (video / "artifacts/write/script.md").read_text() == "tampered\n"
     assert adapter.calls == ["write", "review"]
+
+
+def test_guard_journal_of_single_artifacts_keeps_the_pre_foreach_format(channel, tmp_path, adapter):
+    # Only foreach items record an item, so a journal an older harness wrote or
+    # reads back for ordinary stages has the same fields.
+    configure_pack(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    def interrupt(video):
+        raise KeyboardInterrupt
+
+    adapter.tamper = interrupt
+    assert "Aborted" in tick(runner).output
+    manifest = json.loads((guard_journal(channel / "videos/rain") / "manifest.json").read_text())
+    assert {key for artifact in manifest["artifacts"] for key in artifact} == {"path", "stage", "media"}
