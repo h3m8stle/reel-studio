@@ -338,16 +338,20 @@ def stage_gate_review(
         downstream_started=downstream_started,
         current=current,
         reviewed=recorded_review(state, stage),
-        run_capped=run_capped(state, stage),
+        run_capped=run_capped(state, stage, current=current),
     )
 
 
-def run_capped(state: VideoState, stage: Stage) -> bool:
-    """Whether the run cap stopped a reviewed stage before it completed."""
+def run_capped(state: VideoState, stage: Stage, *, current: bool) -> bool:
+    """Whether the run cap stopped a reviewed stage before it made current output.
+
+    That covers a stage that never completed and one whose output is stale, so
+    the owner can reject either and start a new cycle.
+    """
     record = gate_record(state, stage) if stage.review is not None else None
-    return (
-        record is not None and record.escalation == "run_cap" and state.stages[stage.id].status != "complete"
-    )
+    if record is None or record.escalation != "run_cap":
+        return False
+    return state.stages[stage.id].status != "complete" or not current
 
 
 def recorded_review(state: VideoState, stage: Stage) -> ReviewRecord | None:
@@ -858,6 +862,7 @@ def decide_gate(
                 current_review = next((item for item in current_status.gates if item.is_active), None)
                 if current_review is None or current_review.id != gate or current_review.revision != revision:
                     raise ReelError("The review changed during approval checks. Run reel gate show again.")
+                verify_review_unchanged(video, pipeline, state, stage)
             except (ReelError, OSError) as error:
                 record.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
                 record.error_revision = revision
@@ -890,9 +895,26 @@ def reset_review_attempts(state: VideoState, stage: Stage, *, rerun: bool) -> No
     progress = state.stages[stage.review]
     progress.failures = 0
     progress.attempt_fingerprint = None
-    if rerun and progress.status != "complete":
+    if rerun:
+        # Scheduled even if the maker's output does not change, so the owner's note
+        # reaches a fresh review. The recorded review hash stays until it runs, so
+        # the rejected revision can still be checked when the maker reruns.
         progress.status = "pending"
         progress.error = None
+
+
+def verify_review_unchanged(video: Path, pipeline: ResolvedPipeline, state: VideoState, stage: Stage) -> None:
+    """Refuse an approval whose review file changed while the approval checks ran.
+
+    The verdict and any accepted defects were computed from bytes that matched
+    the hash recorded at promotion, so the file must still match that hash.
+    """
+    if stage.review is None or not state.stages[stage.review].artifacts:
+        return
+    try:
+        promoted_review_bytes(video, state, review_stage_of(pipeline, stage))
+    except (ReelError, OSError) as error:
+        raise ReelError("The review changed during approval checks. Run reel gate show again.") from error
 
 
 def review_acceptance(
@@ -1094,7 +1116,7 @@ def run_pipeline_pass(
                 # The cap covers the maker too (ADR-0017). Without reviewed output
                 # the gate waits with nothing to approve until the owner rejects.
                 escalate(video, state, stage, "run_cap")
-                capped_review = stage_gate_review(video, pipeline, state, index)
+                capped_review = stage_gate_review(video, pipeline, state, index, current=current)
                 if capped_review is not None and capped_review.status == "waiting":
                     return capped_review.id
                 raise ReelError(f"Stage {stage.id!r} reached the cap of {MAX_RUNS} agent runs.")

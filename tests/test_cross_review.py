@@ -6,9 +6,11 @@ from time import monotonic, sleep
 import pytest
 import yaml
 from click.testing import CliRunner
-from pipeline_helpers import set_max_retries, start_video
+from pipeline_helpers import declare_check, set_max_retries, start_video
 
 from reel import agents
+from reel import cross_review as cross_review_module
+from reel import video as video_module
 from reel.agents import AGENT_ADAPTERS
 from reel.cli import main
 from reel.video import VideoState
@@ -1212,3 +1214,86 @@ def process_is_gone(pid):
             return True
         sleep(0.05)
     return False
+
+
+def shrink_run_cap(monkeypatch, runs):
+    monkeypatch.setattr(cross_review_module, "MAX_RUNS", runs)
+    monkeypatch.setattr(video_module, "MAX_RUNS", runs)
+
+
+TAMPER_REVIEW = """video="$(dirname "$(dirname "$(dirname "$(dirname "$REEL_ARTIFACT")")")")"
+printf '{"defects": []}' > "$video/artifacts/check-script/review.json"
+"""
+
+
+def test_accepting_defects_refuses_a_review_changed_during_approval_checks(
+    channel, tmp_path, monkeypatch, review_pack, adapter
+):
+    shrink_run_cap(monkeypatch, 3)
+    adapter.review_for = lambda number, copies: {"defects": [defect()]}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert "Waiting for gate 'script-review'" in result.output, result.output
+    assert cross_review(channel).escalation == "run_cap"
+    revision = shown_revision(runner)
+
+    # A blocking check that first runs at approval rewrites the review it was judged by.
+    (review_pack / "tamper.sh").write_text(TAMPER_REVIEW)
+    declare_check(review_pack, "pack.yaml", "tamper", "script", ["sh", "tamper.sh"], uses=["tamper.sh"])
+    args = ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "Fine."]
+    refused = runner.invoke(main, args)
+    assert refused.exit_code == 1, refused.output
+    assert "The review changed during approval checks" in refused.output
+    gate = VideoState.load(channel / "videos/rain").gates["script-review"]
+    assert gate.approved_revision is None
+    assert gate.cross_review.acceptances == []
+
+
+def test_a_stale_maker_past_the_run_cap_can_be_rejected(channel, tmp_path, monkeypatch, review_pack, adapter):
+    shrink_run_cap(monkeypatch, 2)
+    adapter.review_for = lambda number, copies: {"defects": [defect()]} if number == 1 else {"defects": []}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'script-review'" in runner.invoke(main, ["tick", "rain"]).output
+    assert cross_review(channel).escalation == "run_cap"
+
+    (review_pack / "write.md").write_text("Write a different script.\n")
+    ticked = runner.invoke(main, ["tick", "rain"])
+    assert "Waiting for gate 'script-review'" in ticked.output, ticked.output
+    shown = gate_output(runner)
+    assert "script-review (write): waiting" in shown
+    assert "nothing to approve" in shown
+    assert adapter.calls == ["maker", "reviewer"]
+
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", shown_revision(runner), "--note", "Shorter."]
+    )
+    assert rejected.exit_code == 0, rejected.output
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"]
+    assert "Shorter." in adapter.maker_prompts[-1]
+    assert "Cross-review: clear" in gate_output(runner)
+
+
+def test_reject_reviews_identical_output_again_with_the_owner_note(channel, tmp_path, review_pack, adapter):
+    adapter.review_for = lambda number, copies: {"defects": [defect()]} if number == 1 else {"defects": []}
+    runner = reach_no_progress(tmp_path, adapter)
+    adapter.review_for = lambda number, copies: {"defects": []}
+    assert adapter.calls == ["maker", "reviewer", "maker"]
+
+    note = "The rain detail is intended."
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", shown_revision(runner), "--note", note]
+    )
+    assert rejected.exit_code == 0, rejected.output
+    assert status_lines(runner)["script-review (write)"] == "upcoming"
+
+    # The maker writes the same script; the reviewer still runs again and gets the note.
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'script-review'" in result.output
+    assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer"]
+    assert f"Owner's rejection note:\n{note}" in adapter.reviews[-1].prompt
+    assert "Cross-review: clear" in gate_output(runner)
