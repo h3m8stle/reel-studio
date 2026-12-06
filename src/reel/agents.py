@@ -9,7 +9,7 @@ from typing import Protocol, TextIO
 
 from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
 from reel.fingerprint import VideoParam
-from reel.pipeline import BLOCKED_FILENAME, AgentStage
+from reel.pipeline import BLOCKED_FILENAME, REVIEW_FILENAME, AgentStage
 from reel.stage_environment import IN_STAGE_ENV
 
 BLOCKED_LIMIT = 4096
@@ -92,6 +92,22 @@ class RejectedOutput:
     paths: dict[str, Path]
 
 
+@dataclass(frozen=True)
+class ReviewedOutput:
+    """The maker's outputs a review found blocking defects in (ADR-0017)."""
+
+    defects_json: str
+    paths: dict[str, Path]
+
+
+@dataclass(frozen=True)
+class ReviewTask:
+    """What a review stage needs beyond an ordinary agent stage."""
+
+    target: str
+    previous_defects: Path | None
+
+
 def agent_prompt(
     stage: AgentStage,
     instructions: str,
@@ -101,6 +117,8 @@ def agent_prompt(
     *,
     used_files: dict[str, Path],
     previous: RejectedOutput | None,
+    reviewed: ReviewedOutput | None = None,
+    review_task: ReviewTask | None = None,
 ) -> str:
     context = {
         "stage": stage.id,
@@ -110,15 +128,29 @@ def agent_prompt(
         "outputs": {name: artifact.path for name, artifact in stage.produces.items()},
     }
     review = ""
-    if stage.rubric is not None:
+    if stage.rubric is not None and review_task is not None:
         context["rubric"] = {
             "criteria": str(used_files[stage.rubric.criteria]),
             "severities": str(used_files[stage.rubric.severities]),
         }
+        context["review_target"] = review_task.target
         review = (
             "This is a review stage. The inputs are copies of the artifacts to review. "
-            "Judge them against the rubric and record defects; do not fix them.\n\n"
+            "Judge them against the rubric and record defects; do not fix them. "
+            f"Write {REVIEW_FILENAME} as a JSON object with a `defects` list and an optional "
+            "`cannot_judge` list. Each defect has `code` (from the severities file), `location`, "
+            "`excerpt` (quoted exactly from the artifact), `suggestion`, `target` (the review_target) "
+            "and optionally `severity` (higher than the rubric's, never lower) and `status` "
+            "(`open` or `resolved`). List each rubric item you cannot judge as "
+            '{"item": ..., "reason": ...} instead of guessing. The file has no verdict.\n\n'
         )
+        if review_task.previous_defects is not None:
+            context["previous_defects"] = str(review_task.previous_defects)
+            review += (
+                "This is not the first review. Repeat each of your previous defects with the same "
+                "code, excerpt and target and mark it `open` or `resolved`. Add a new defect only "
+                "at blocker severity.\n\n"
+            )
     prompt = review + (
         "Run this Reel stage. Read inputs without modifying them. Write every declared output "
         "at its relative path under the current staging directory. Create parent directories as needed. "
@@ -136,6 +168,14 @@ def agent_prompt(
             "Read the previous outputs without modifying them and write replacements to staging.\n"
             f"Previous output paths (JSON):\n{dumps(paths, ensure_ascii=False, indent=2)}\n"
             f"Owner's rejection note:\n{previous.note}\n"
+        )
+    if reviewed is not None:
+        paths = {name: str(path) for name, path in reviewed.paths.items()}
+        prompt += (
+            "\nRevise the previous outputs to fix the blocking defects a reviewer found. "
+            "Read the previous outputs without modifying them and write replacements to staging.\n"
+            f"Previous output paths (JSON):\n{dumps(paths, ensure_ascii=False, indent=2)}\n"
+            f"Reviewer's blocking defects (JSON):\n{reviewed.defects_json}"
         )
     return prompt
 

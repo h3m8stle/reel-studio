@@ -162,6 +162,8 @@ type Severity = Literal["blocker", "major", "minor"]
 class RubricSeverities(Config):
     # The rubric fixes the severity of every defect code (ADR-0017).
     severities: dict[Name, Severity] = Field(min_length=1)
+    # Rubric items the reviewer must judge; one it cannot judge goes to the owner.
+    required: list[Name] = Field(default_factory=list)
 
 
 class AgentStage(StageDefinition):
@@ -176,6 +178,7 @@ class AgentStage(StageDefinition):
 type Stage = Annotated[CommandStage | AgentStage, Field(discriminator="executor")]
 
 BLOCKED_FILENAME = "BLOCKED.md"
+REVIEW_FILENAME = "review.json"
 
 
 def is_review_stage(stage: Stage) -> bool:
@@ -227,6 +230,10 @@ def validate_reviews(stages: dict[str, Stage], producers: dict[str, str]) -> dic
             raise ReelError(f"Review stage {reviewer.id!r} must review exactly one other stage.")
         if reviewer.gate is not None or reviewer.review is not None:
             raise ReelError(f"Review stage {reviewer.id!r} cannot have its own gate or review.")
+        if [artifact.path for artifact in reviewer.produces.values()] != [REVIEW_FILENAME]:
+            raise ReelError(
+                f"Review stage {reviewer.id!r} must produce exactly one artifact at {REVIEW_FILENAME}."
+            )
         if isinstance(stage, AgentStage) and (stage.agent, stage.model) == (reviewer.agent, reviewer.model):
             raise ReelError(
                 f"Review stage {reviewer.id!r} must use a different agent or model than stage {stage.id!r}."

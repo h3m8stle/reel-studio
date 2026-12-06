@@ -14,7 +14,15 @@ from typing import Literal, Self
 
 from pydantic import Field, ValidationError
 
-from reel.agents import AGENT_ADAPTERS, InvalidBlockerError, RejectedOutput, agent_prompt, check_agent_blocked
+from reel.agents import (
+    AGENT_ADAPTERS,
+    InvalidBlockerError,
+    RejectedOutput,
+    ReviewedOutput,
+    ReviewTask,
+    agent_prompt,
+    check_agent_blocked,
+)
 from reel.artifacts import (
     Promotion,
     discard_artifacts,
@@ -34,9 +42,22 @@ from reel.channel import (
     validate_name,
 )
 from reel.checks import BlockingCheckError, CheckResult, StageChecks
-from reel.cross_review import copy_reviewer_inputs
+from reel.cross_review import (
+    MAX_RUNS,
+    Defect,
+    Review,
+    ReviewerRun,
+    artifact_texts,
+    copy_reviewer_inputs,
+    decide_review,
+    defects_json,
+    parse_review,
+    validate_review,
+)
 from reel.fingerprint import VideoParam, stage_fingerprint, stage_params
 from reel.gates import (
+    CrossReviewState,
+    Escalation,
     GateRejection,
     GateReview,
     GateState,
@@ -52,10 +73,12 @@ from reel.integrity import (
     guarded_artifacts,
 )
 from reel.pipeline import (
+    REVIEW_FILENAME,
     AgentStage,
     ChannelSettings,
     Config,
     ResolvedPipeline,
+    RubricSeverities,
     Stage,
     StrictModel,
     declared_checks,
@@ -68,6 +91,8 @@ from reel.stage_environment import IN_STAGE_ENV, require_outside_stage
 from reel.storage import write_atomically
 
 type StageStatus = Literal["pending", "running", "failed", "complete"]
+
+REVIEW_DEFECTS_ENV = "REEL_REVIEW_DEFECTS"
 
 
 class VideoSettings(Config):
@@ -110,9 +135,14 @@ class VideoState(StrictModel):
             exclude.add("check_results")
         if not self.gates:
             exclude.add("gates")
-        gate_exclusions = {
-            name: {"rejection_pending"} for name, gate in self.gates.items() if not gate.rejection_pending
-        }
+        gate_exclusions: dict[str, set[str]] = {}
+        for name, gate in self.gates.items():
+            # Leave out unset fields so state written before them stays byte-identical.
+            fields = {"rejection_pending"} if not gate.rejection_pending else set()
+            if gate.cross_review is None:
+                fields.add("cross_review")
+            if fields:
+                gate_exclusions[name] = fields
         contents = (
             self.model_dump_json(indent=2, exclude={"gates": gate_exclusions, **dict.fromkeys(exclude, True)})
             + "\n"
@@ -296,7 +326,63 @@ def stage_gate_review(
         reachable=reachable,
         downstream_started=downstream_started,
         current=current,
+        review_file=recorded_review_file(state, stage),
     )
+
+
+def recorded_review_file(state: VideoState, stage: Stage) -> str | None:
+    """Return the hash of the last review file promoted for a reviewed stage."""
+    if stage.review is None:
+        return None
+    return next(iter(state.stages[stage.review].artifacts.values()), None)
+
+
+def cross_review_record(state: VideoState, stage: Stage) -> CrossReviewState:
+    if stage.gate is None:
+        raise ReelError(f"Stage {stage.id!r} has no gate.")
+    record = state.gates.setdefault(stage.gate, GateState())
+    if record.cross_review is None:
+        record.cross_review = CrossReviewState()
+    return record.cross_review
+
+
+def review_severities(pack_dir: Path, reviewer: AgentStage) -> RubricSeverities:
+    if reviewer.rubric is None:
+        raise ReelError(f"Review stage {reviewer.id!r} has no rubric.")
+    path = resolve_used_file(pack_dir, f"Review stage {reviewer.id!r}", reviewer.rubric.severities)
+    return RubricSeverities.read(path)
+
+
+def official_review(video: Path, pack_dir: Path, reviewer: Stage) -> tuple[Review, RubricSeverities]:
+    if not isinstance(reviewer, AgentStage):
+        raise ReelError(f"Review stage {reviewer.id!r} must be an agent stage.")
+    severities = review_severities(pack_dir, reviewer)
+    contents = (Promotion(video, reviewer.id).destination / REVIEW_FILENAME).read_bytes()
+    return parse_review(contents, severities), severities
+
+
+def runs_per_round(maker: Stage) -> int:
+    # A round runs the maker, if it is an agent, and then its reviewer.
+    return 2 if isinstance(maker, AgentStage) else 1
+
+
+def review_settled(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage, *, reviewer_current: bool
+) -> bool:
+    """Whether the review lets the maker's gate open: clear, or escalated to the owner.
+
+    Without a current review the gate opens only when the reviewer failed past its
+    retries or could not run within the run cap.
+    """
+    gate = state.gates.get(maker.gate) if maker.gate is not None else None
+    record = gate.cross_review if gate is not None else None
+    reviewer = next(stage for stage in pipeline.stages if stage.id == maker.review)
+    if not reviewer_current:
+        return record is not None and record.escalation in {"reviewer_failed", "run_cap"}
+    if record is not None and record.escalation is not None:
+        return True
+    review, severities = official_review(video, pipeline.pack_dir, reviewer)
+    return decide_review(record or CrossReviewState(), review, severities, runs_per_round(maker)) == "clear"
 
 
 @dataclass(frozen=True)
@@ -426,7 +512,17 @@ def inspect_pipeline(
         gate_index, gate_current, review_clear = index, current, True
         if stage.id in held_gates:
             gate_index, gate_current = held_gates.pop(stage.id)
-            review_clear = reports[stage.id].status == "complete"
+            review_clear = False
+            try:
+                review_clear = review_settled(
+                    video,
+                    pipeline,
+                    state,
+                    pipeline.stages[gate_index],
+                    reviewer_current=reports[stage.id].status == "complete",
+                )
+            except (ReelError, OSError) as error:
+                reports[stage.id] = StageReport("blocked", str(error))
         gated = pipeline.stages[gate_index]
         review = stage_gate_review(
             video,
@@ -573,6 +669,8 @@ def decide_gate(
             record.approved_revision = None
             record.error = None
             record.error_revision = None
+            # An owner action starts a new cross-review cycle (ADR-0017).
+            record.cross_review = None
             progress.status = "pending"
             progress.failures = 0
             progress.error = None
@@ -583,7 +681,16 @@ def decide_gate(
                 checks = StageChecks(
                     root, pipeline.pack_dir, declarations, state.check_results, blocking_only=True
                 )
-                hashes = check_reviewed_artifacts(video, stage, record, revision, checks, lock_fd, warn)
+                hashes = check_reviewed_artifacts(
+                    video,
+                    stage,
+                    record,
+                    revision,
+                    checks,
+                    lock_fd,
+                    warn,
+                    review_file=recorded_review_file(state, stage),
+                )
                 current_settings = VideoSettings.read(video / "video.yaml")
                 current = video_pipeline(root, current_settings, state, validate_checks=False)
                 if pipeline.pack_dir != current.pack_dir or pipeline.stages != current.stages:
@@ -601,6 +708,7 @@ def decide_gate(
             record.approved_revision = revision
             record.error = None
             record.error_revision = None
+            record.cross_review = None
         state.save(video)
 
 
@@ -644,6 +752,13 @@ def recover_promotions(video: Path, state: VideoState) -> None:
             discard_artifacts(promotion.destination)
 
 
+class RoundStarted:
+    """A review sent defects back to the maker; the pipeline is walked again."""
+
+
+ROUND_STARTED = RoundStarted()
+
+
 def run_pipeline(
     root: Path,
     video: Path,
@@ -655,6 +770,33 @@ def run_pipeline(
     checks: StageChecks,
     warn: Callable[[str], None],
 ) -> str | None:
+    # Each round is bounded by the cross-review caps, so this loop ends.
+    while True:
+        outcome = run_pipeline_pass(
+            root, video, pipeline, state, video_params, max_retries, lock_fd, checks, warn
+        )
+        if not isinstance(outcome, RoundStarted):
+            return outcome
+
+
+def reviewed_stage(pipeline: ResolvedPipeline, index: int) -> Stage | None:
+    """Return the stage the review stage at `index` reviews; it runs just before it."""
+    if index > 0 and pipeline.stages[index - 1].review == pipeline.stages[index].id:
+        return pipeline.stages[index - 1]
+    return None
+
+
+def run_pipeline_pass(
+    root: Path,
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    video_params: dict[str, VideoParam],
+    max_retries: int,
+    lock_fd: int,
+    checks: StageChecks,
+    warn: Callable[[str], None],
+) -> str | None | RoundStarted:
     paths = stage_input_paths(video, pipeline)
     guarded = guarded_artifacts(pipeline)
     approved_gates: list[int] = []
@@ -664,6 +806,9 @@ def run_pipeline(
         guard = ArtifactGuard(video, stage.id)
         inputs = stage_inputs(video, pipeline, stage, paths, video_params)
         current = progress.fingerprint == inputs.fingerprint
+        # The maker and review stage of a cross-review share the maker's gate cycle.
+        maker = reviewed_stage(pipeline, index)
+        cycle_stage = maker if maker is not None else (stage if stage.review is not None else None)
         # A reviewed stage's gate can only be approved or blocked here; it opens after its review.
         review_clear = stage.review is None
         review = stage_gate_review(video, pipeline, state, index, current=current, review_clear=review_clear)
@@ -685,15 +830,47 @@ def run_pipeline(
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
         if progress.attempt_fingerprint not in (None, inputs.fingerprint):
             progress.failures = 0
-        action = stage_action(progress, max_retries, stale=not current or bool(missing))
+        action: Literal["skip", "run", "exhausted", "capped"] = stage_action(
+            progress, max_retries, stale=not current or bool(missing)
+        )
         if action == "exhausted":
             if progress.status == "running":
                 progress.status = "failed"
                 progress.error = "The previous attempt was interrupted."
                 checks.prune()
                 state.save(video)
-            raise ReelError(f"Stage {stage.id!r} retries exhausted: {progress.error}")
+            if maker is None:
+                raise ReelError(f"Stage {stage.id!r} retries exhausted: {progress.error}")
+            # A reviewer that keeps failing never passes; the owner decides at the gate.
+            escalate(video, state, maker, "reviewer_failed")
+        record = cross_review_record(state, cycle_stage) if cycle_stage is not None else None
+        if (
+            action == "run"
+            and record is not None
+            and isinstance(stage, AgentStage)
+            and record.runs >= MAX_RUNS
+        ):
+            if maker is not None:
+                escalate(video, state, maker, "run_cap")
+                action = "capped"
+            elif record.triggered_by is not None and current and not missing and progress.artifacts:
+                # Failed maker runs promote nothing, so the official outputs are still
+                # the ones last reviewed; the review stage reports the run cap.
+                progress.status = "complete"
+                progress.failures = 0
+                progress.error = None
+                progress.attempt_fingerprint = None
+                state.save(video)
+                action = "capped"
         if action == "run":
+            defects: tuple[Defect, ...] = ()
+            review_task = None
+            if record is not None:
+                defects, review_task = cross_review_inputs(video, pipeline, index, maker, record)
+                # Counted with the run's start, so an interrupted run still counts.
+                if isinstance(stage, AgentStage):
+                    record.runs += 1
+                record.escalation = None
             if progress.status == "complete":
                 progress.failures = 0
             progress.status = "running"
@@ -716,6 +893,9 @@ def run_pipeline(
                     lock_fd=lock_fd,
                     checks=checks,
                     warn=warn,
+                    review_file=recorded_review_file(state, stage),
+                    defects=defects,
+                    review_task=review_task,
                 )
             except (ReelError, OSError) as error:
                 promotion.recover(committed=False)
@@ -756,10 +936,13 @@ def run_pipeline(
         if stage.review is not None:
             # Decided after its review stage, which comes next.
             review = None
-        elif index > 0 and pipeline.stages[index - 1].review == stage.id:
-            # This review stage is complete and current, so its stage's gate can open.
+        elif maker is not None:
             gate_index = index - 1
-            review = stage_gate_review(video, pipeline, state, gate_index)
+            reviewer_current = action in {"run", "skip"} and progress.status == "complete"
+            if reviewer_current and record is not None and start_round(video, pipeline, state, maker, record):
+                return ROUND_STARTED
+            settled = review_settled(video, pipeline, state, maker, reviewer_current=reviewer_current)
+            review = stage_gate_review(video, pipeline, state, gate_index, review_clear=settled)
         if review is not None:
             if review.status in {"blocked", "missing"}:
                 raise ReelError(f"Gate {review.id!r} is {review.status}. {review.error}")
@@ -768,6 +951,66 @@ def run_pipeline(
             if review.status == "approved":
                 approved_gates.append(gate_index)
     return None
+
+
+def cross_review_inputs(
+    video: Path, pipeline: ResolvedPipeline, index: int, maker: Stage | None, record: CrossReviewState
+) -> tuple[tuple[Defect, ...], ReviewerRun | None]:
+    """Return the blocking defects a maker rerun must fix, or what its review stage needs.
+
+    Both come from the official review that caused the last maker rerun, if any.
+    """
+    stage = pipeline.stages[index]
+    if maker is None:
+        if record.triggered_by is None:
+            return (), None
+        review, _ = official_review(video, pipeline.pack_dir, pipeline.stages[index + 1])
+        return review.blocking, None
+    if not isinstance(stage, AgentStage):
+        raise ReelError(f"Review stage {stage.id!r} must be an agent stage.")
+    previous = None
+    if record.triggered_by is not None:
+        previous = official_review(video, pipeline.pack_dir, stage)[0].open_defects
+    return (), ReviewerRun(review_severities(pipeline.pack_dir, stage), maker.id, previous)
+
+
+def escalate(video: Path, state: VideoState, maker: Stage, reason: Escalation | None) -> None:
+    record = cross_review_record(state, maker)
+    if record.escalation != reason:
+        record.escalation = reason
+        state.save(video)
+
+
+def start_round(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage, record: CrossReviewState
+) -> bool:
+    """Act on a current review: send blocking defects back to the maker or settle the gate.
+
+    The decision depends only on recorded state and the official review, and a
+    round is recorded with the maker's reset in one save, so a tick interrupted
+    on either side of that save neither skips nor repeats a round.
+    """
+    gate = state.gates.get(maker.gate) if maker.gate is not None else None
+    if gate is not None and gate.approved_revision is not None:
+        index = next(index for index, stage in enumerate(pipeline.stages) if stage.id == maker.id)
+        approved = stage_gate_review(video, pipeline, state, index)
+        if approved is not None and approved.status == "approved":
+            return False
+    reviewer = next(stage for stage in pipeline.stages if stage.id == maker.review)
+    review, severities = official_review(video, pipeline.pack_dir, reviewer)
+    decision = decide_review(record, review, severities, runs_per_round(maker))
+    if decision != "rerun":
+        escalate(video, state, maker, None if decision == "clear" else decision)
+        return False
+    record.rounds += 1
+    record.triggered_by = review.verdict_key
+    record.escalation = None
+    progress = state.stages[maker.id]
+    progress.status = "pending"
+    progress.failures = 0
+    progress.error = None
+    state.save(video)
+    return True
 
 
 def run_stage(
@@ -784,7 +1027,15 @@ def run_stage(
     lock_fd: int,
     checks: StageChecks,
     warn: Callable[[str], None],
+    review_file: str | None = None,
+    defects: tuple[Defect, ...] = (),
+    review_task: ReviewerRun | None = None,
 ) -> dict[str, str]:
+    """Run a stage in staging and promote its outputs once they pass checks.
+
+    `defects` are the blocking defects a review sends back to this stage, and
+    `review_task` is set when the stage is a review stage.
+    """
     video = promotion.video
     with TemporaryDirectory(prefix=f"{stage.id}-", dir=video / ".staging") as directory:
         scratch = Path(directory)
@@ -804,18 +1055,29 @@ def run_stage(
                 except (ReelError, OSError) as error:
                     raise StagePrerequisiteError(str(error)) from error
                 previous = None
+                reviewed = None
+                previous_dir = scratch / "previous"
+                previous_paths = {
+                    name: previous_dir / artifact.path for name, artifact in stage.produces.items()
+                }
                 if gate is not None and gate.rejection_pending:
-                    previous_dir = scratch / "previous"
-                    note = snapshot_rejected_artifacts(video, stage, gate, previous_dir).note
-                    previous = RejectedOutput(
-                        note,
-                        {name: previous_dir / artifact.path for name, artifact in stage.produces.items()},
-                    )
+                    note = snapshot_rejected_artifacts(video, stage, gate, previous_dir, review_file).note
+                    previous = RejectedOutput(note, previous_paths)
+                elif defects:
+                    # Defects reach the maker as a rejection note does (ADR-0013).
+                    snapshot_artifacts(promotion.destination, previous_dir, stage.produces)
+                    reviewed = ReviewedOutput(defects_json(defects), previous_paths)
                 artifact_paths, used_files = inputs.paths, inputs.used_files
-                if stage.rubric is not None:
+                task = None
+                if review_task is not None:
                     # A reviewer reads copies in its own scratch directory, never the maker's log.
                     copies = copy_reviewer_inputs(scratch, artifact_paths, used_files)
                     artifact_paths, used_files = copies.artifacts, copies.used_files
+                    previous_defects = None
+                    if review_task.previous is not None:
+                        previous_defects = scratch / "previous-defects.json"
+                        previous_defects.write_text(defects_json(review_task.previous), encoding="utf-8")
+                    task = ReviewTask(review_task.target, previous_defects)
                 prompt = agent_prompt(
                     stage,
                     inputs.prompt,
@@ -824,6 +1086,8 @@ def run_stage(
                     inputs.params,
                     used_files=used_files,
                     previous=previous,
+                    reviewed=reviewed,
+                    review_task=task,
                 )
                 adapter = AGENT_ADAPTERS[stage.agent]
                 # The prompt names official artifacts by absolute path and Codex runs
@@ -846,17 +1110,24 @@ def run_stage(
                     blocker_error = str(error)
                 executor = f"Agent {stage.agent!r}"
             else:
+                env = {
+                    **environ,
+                    IN_STAGE_ENV: "1",
+                    "REEL_BRIEF": str(video / "brief.md"),
+                    "REEL_INPUTS": dumps({name: str(path) for name, path in inputs.paths.items()}),
+                    "REEL_PARAMS": dumps(inputs.params, sort_keys=True, allow_nan=False),
+                    "REEL_STAGING": str(work),
+                }
+                env.pop(REVIEW_DEFECTS_ENV, None)
+                if defects:
+                    # Commands do not read prompts, so defects arrive as a file (ADR-0017).
+                    defects_file = scratch / "review-defects.json"
+                    defects_file.write_text(defects_json(defects), encoding="utf-8")
+                    env[REVIEW_DEFECTS_ENV] = str(defects_file)
                 result = run(
                     stage.command,
                     cwd=pack_dir,
-                    env={
-                        **environ,
-                        IN_STAGE_ENV: "1",
-                        "REEL_BRIEF": str(video / "brief.md"),
-                        "REEL_INPUTS": dumps({name: str(path) for name, path in inputs.paths.items()}),
-                        "REEL_PARAMS": dumps(inputs.params, sort_keys=True, allow_nan=False),
-                        "REEL_STAGING": str(work),
-                    },
+                    env=env,
                     stdin=DEVNULL,
                     stdout=log,
                     stderr=STDOUT,
@@ -878,6 +1149,16 @@ def run_stage(
         candidate = scratch / "candidate"
         snapshot_artifacts(work, candidate, stage.produces)
         hashes = inspect_artifacts(candidate, stage.produces)
+        if review_task is not None:
+            # Only a valid review file is promoted; the checks above it never count as a pass.
+            review = parse_review((candidate / REVIEW_FILENAME).read_bytes(), review_task.severities)
+            reviewed_texts = artifact_texts(path for name, path in inputs.paths.items() if name != "brief")
+            validate_review(
+                review,
+                target=review_task.target,
+                artifact_texts=reviewed_texts,
+                previous=review_task.previous,
+            )
 
         checks.run(stage, candidate, hashes, lock_fd, warn)
         promotion.install(candidate)
