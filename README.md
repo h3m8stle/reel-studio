@@ -113,7 +113,8 @@ tools with the channel owner's permissions and writes the declared output paths
 relative to staging. The fingerprint includes the adapter, model, prompt, and
 any additional pack files listed in `uses`. The `reel check` command validates
 the pack without running Codex and rejects agent inputs or outputs marked
-`media: true`.
+`media: true`. An agent run that takes longer than 45 minutes is stopped, with
+every process it started, and counts as a failed attempt.
 
 An agent that cannot proceed can write its reason in `BLOCKED.md` at the staging
 root. A blocker or failed check prevents promotion. After a gate rejection, the
@@ -278,7 +279,10 @@ reviewed artifacts once whitespace is normalised, a suggestion, and the reviewed
 stage as `target`. An optional `severity` may raise the rubric's severity but
 never lower it, and an optional `status` is `open` (the default) or `resolved`.
 An invalid file fails the run like a crash: it counts towards `max_retries` and
-is never promoted.
+is never promoted. Before promotion the harness writes each defect's severity, as
+computed from the rubric, into the file, so an approved review keeps the
+severities it was judged with. A review file edited after promotion no longer
+matches the gate's revision: the review stage runs again.
 
 Code computes the verdict. Blocker and major defects block; minor defects are
 only listed. While blocking defects are open, the reviewed stage runs again
@@ -292,14 +296,17 @@ The gate also waits, with a reason, when a limit stops the loop: five reviews
 (`round_cap`), twelve agent runs for the gate cycle including retries
 (`run_cap`), the same defects after a rerun (`no_progress`), a required item the
 reviewer cannot judge (`cannot_judge`), or a reviewer that failed past its
-retries (`reviewer_failed`). `reel status` and `reel gate show` show the
+retries (`reviewer_failed`). The run cap also stops the reviewed stage: if it
+never produced anything, the gate waits with nothing to approve, and you reject
+it with a note to start a new cycle. `reel status` and `reel gate show` show the
 verdict, the counts, the open blocking defects and the reason; `gate show` also
 lists minor defects. Such a gate is approved only with
 `reel approve VIDEO GATE REVISION --accept-defects --reason "..."`. The reason
 and the accepted defects, keyed by code and excerpt, are kept in `state.json`
 and in the approved revision. The same defect raised on a later revision no
-longer blocks. Rejecting with a note, or approving, resets the loop; the next
-reviewer receives your rejection note, which outranks the rubric. While a gate
+longer blocks. Rejecting with a note, or approving, resets the loop and gives the
+review stage fresh retries; the next reviewer receives your rejection note, which
+outranks the rubric. While a gate
 is approved its review is frozen: editing the rubric or the reviewer's model
 does not run the review again.
 

@@ -276,6 +276,18 @@ def parse_review(contents: bytes, severities: RubricSeverities, *, frozen: bool 
     return Review(tuple(defects), items)
 
 
+def with_effective_severities(contents: bytes, review: Review) -> bytes:
+    """Return a parsed review file with every defect's effective severity written in.
+
+    The field is part of the reviewer's schema already, so the promoted file stays
+    valid; only an omitted or lower-than-computed value changes.
+    """
+    data = loads(contents.decode("utf-8"))
+    for entry, defect in zip(data["defects"], review.defects, strict=True):
+        entry["severity"] = defect.severity
+    return (dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def validate_review(
     review: Review, *, target: str, artifact_texts: Iterable[str], previous: tuple[Defect, ...] | None
 ) -> None:

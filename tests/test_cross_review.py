@@ -1,11 +1,14 @@
 import json
+import os
 from dataclasses import dataclass
+from time import monotonic, sleep
 
 import pytest
 import yaml
 from click.testing import CliRunner
 from pipeline_helpers import set_max_retries, start_video
 
+from reel import agents
 from reel.agents import AGENT_ADAPTERS
 from reel.cli import main
 from reel.video import VideoState
@@ -40,6 +43,7 @@ class ReviewAdapter:
         self.maker_prompts = []
         self.tamper = None
         self.mode = "pass"
+        self.maker_exit = 0
         self.drafts = ["A script about rain.\n"]
         self.review_for = clear_review
 
@@ -50,7 +54,7 @@ class ReviewAdapter:
             draft = self.drafts[min(len(self.maker_prompts), len(self.drafts) - 1)]
             self.maker_prompts.append(prompt)
             (work / "script.md").write_text(draft)
-            return 0
+            return self.maker_exit
         scratch = work.parent
         context_json = prompt.split("Stage context (JSON):\n", 1)[1]
         context = json.loads(context_json.split("\n\nChannel identity", 1)[0])
@@ -1046,3 +1050,165 @@ def test_an_unreadable_previous_review_after_a_rubric_change_is_reviewed_afresh(
     assert "Reviewer's blocking defects" not in adapter.maker_prompts[1]
     assert "previous_defects" not in adapter.reviews[1].context
     assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"]
+
+
+def test_a_review_file_changed_after_promotion_is_reviewed_again(channel, tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    revision = shown_revision(runner)
+
+    # Someone edits the promoted review; its verdict no longer matches the revision.
+    review_file = channel / "videos/rain/artifacts/check-script/review.json"
+    review_file.write_text(json.dumps({"defects": [defect()]}))
+    lines = status_lines(runner)
+    assert lines["check-script"] == "stale — The review file changed after it was promoted."
+    assert lines["script-review (write)"] == "upcoming"
+    refused = runner.invoke(main, ["approve", "rain", "script-review", revision])
+    assert refused.exit_code == 1
+
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'script-review'" in result.output
+    assert adapter.calls == ["maker", "reviewer", "reviewer"]
+    assert json.loads(review_file.read_text())["defects"] == []
+
+
+def test_the_run_cap_stops_a_maker_that_never_succeeded(channel, tmp_path, review_pack, adapter):
+    set_max_retries(channel, 15)
+    adapter.maker_exit = 5
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    for _ in range(20):
+        result = runner.invoke(main, ["tick", "rain"])
+        if result.exit_code == 0:
+            break
+        assert "Stage 'write' failed" in result.output
+    assert adapter.calls == ["maker"] * 12
+    assert "Waiting for gate 'script-review'" in result.output
+    assert cross_review(channel).escalation == "run_cap"
+    shown = gate_output(runner)
+    assert "script-review (write): waiting" in shown
+    assert "nothing to approve" in shown
+    revision = shown_revision(runner)
+    refused = runner.invoke(
+        main, ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "Ship it."]
+    )
+    assert refused.exit_code == 1
+    assert "nothing to approve" in refused.output
+
+    rejected = runner.invoke(main, ["reject", "rain", "script-review", revision, "--note", "Try a haiku."])
+    assert rejected.exit_code == 0, rejected.output
+    adapter.maker_exit = 0
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert "Waiting for gate 'script-review'" in resumed.output
+    assert adapter.calls == ["maker"] * 13 + ["reviewer"]
+    assert "Try a haiku." in adapter.maker_prompts[-1]
+
+
+def test_reject_gives_a_failed_reviewer_new_attempts(channel, tmp_path, review_pack, adapter):
+    set_max_retries(channel, 0)
+    adapter.mode = "exit"
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    runner.invoke(main, ["tick", "rain"])
+    assert "Waiting for gate" in runner.invoke(main, ["tick", "rain"]).output
+    assert cross_review(channel).escalation == "reviewer_failed"
+
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", shown_revision(runner), "--note", "Again."]
+    )
+    assert rejected.exit_code == 0, rejected.output
+    progress = VideoState.load(channel / "videos/rain").stages["check-script"]
+    assert (progress.status, progress.failures, progress.error) == ("pending", 0, None)
+
+    adapter.mode = "pass"
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    # The maker writes the same script again; the reviewer still gets a new attempt.
+    assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"]
+    assert cross_review(channel).escalation is None
+    assert "Cross-review: clear" in gate_output(runner)
+
+
+def test_an_approved_review_keeps_the_severities_it_was_judged_with(channel, tmp_path, review_pack, adapter):
+    adapter.review_for = lambda number, copies: {"defects": [defect("typo", "script")]}
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    review_file = channel / "videos/rain/artifacts/check-script/review.json"
+    # The harness records the severity it computed when the review was promoted.
+    assert json.loads(review_file.read_text())["defects"][0]["severity"] == "minor"
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    (review_pack / "severities.yaml").write_text(
+        "severities:\n  factual-error: blocker\n  weak-hook: major\n  typo: major\n"
+    )
+    shown = gate_output(runner)
+    assert "Minor defect: [minor] typo at line 1: 'script'" in shown
+    assert "Blocking defect" not in shown
+
+
+FAKE_CODEX = """#!/bin/sh
+case "$*" in
+  *"login status"*) echo "Logged in using ChatGPT"; exit 0 ;;
+esac
+cat > /dev/null
+case "$*" in
+  *--model=maker*) echo "A script about rain." > script.md; exit 0 ;;
+esac
+echo "reviewing slowly"
+sleep 30 &
+echo $$ $! > "$FAKE_CODEX_PIDS"
+wait
+"""
+
+
+@pytest.mark.parametrize("max_retries", [1, 0])
+def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
+    channel, tmp_path, monkeypatch, review_pack, max_retries
+):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    codex = bin_dir / "codex"
+    codex.write_text(FAKE_CODEX)
+    codex.chmod(0o755)
+    pids = tmp_path / "pids"
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_CODEX_PIDS", str(pids))
+    monkeypatch.setattr(agents, "AGENT_TIMEOUT_SECONDS", 1)
+    set_max_retries(channel, max_retries)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    started = monotonic()
+    result = runner.invoke(main, ["tick", "rain"])
+    assert monotonic() - started < 20
+    assert result.exit_code == 1, result.output
+    assert "Stage 'check-script' failed" in result.output
+    assert "timed out after 1 seconds" in result.output
+    assert "reviewing slowly" in result.output
+    for pid in map(int, pids.read_text().split()):
+        assert process_is_gone(pid)
+    progress = VideoState.load(channel / "videos/rain").stages["check-script"]
+    assert (progress.status, progress.failures) == ("failed", 1)
+
+    if max_retries == 0:
+        waiting = runner.invoke(main, ["tick", "rain"])
+        assert "Waiting for gate 'script-review'" in waiting.output, waiting.output
+        assert cross_review(channel).escalation == "reviewer_failed"
+
+
+def process_is_gone(pid):
+    # A killed process can stay a zombie briefly until it is reaped.
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        sleep(0.05)
+    return False

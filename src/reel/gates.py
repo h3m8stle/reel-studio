@@ -48,6 +48,8 @@ class GateReview:
     note: str | None = None
     error: str | None = None
     cross_review: CrossReviewSummary | None = None
+    # The run cap stopped the stage before it made anything: the owner can only reject.
+    nothing_to_approve: bool = False
 
     @property
     def is_active(self) -> bool:
@@ -78,6 +80,21 @@ def review_revision(
         accepted = sorted(key.as_list() for key in reviewed.accepted) if reviewed is not None else []
         fields.append([file, accepted])
     return sha256(dumps(fields).encode()).hexdigest()
+
+
+def empty_revision(video: Path, stage: Stage, round_number: int, reviewed: ReviewRecord | None) -> str:
+    """The revision of a gate that has no artifacts to show."""
+    return review_revision(video, stage, round_number, {}, reviewed)
+
+
+def rejected_without_artifacts(
+    video: Path, stage: Stage, gate: GateState, reviewed: ReviewRecord | None
+) -> bool:
+    """Whether the owner's pending rejection was of a gate with nothing to approve."""
+    rejection = gate.last_rejection
+    return rejection is not None and rejection.revision == empty_revision(
+        video, stage, gate.review_round - 1, reviewed
+    )
 
 
 def inspect_gate(
@@ -123,13 +140,29 @@ def review_gate(
     downstream_started: bool,
     current: bool = True,
     reviewed: ReviewRecord | None = None,
+    run_capped: bool = False,
 ) -> GateReview:
+    """Review a stage's gate; `run_capped` means the run cap stopped the stage itself."""
     gate = stage.gate
     if gate is None:
         raise ReelError(f"Stage {stage.id!r} has no gate.")
     paths = {name: video / relative for name, relative in official_paths(stage).items()}
     note = record.last_rejection.note if record.last_rejection else None
     upcoming = GateReview(gate, stage.id, "upcoming", paths, note=note)
+    if run_capped and reachable:
+        # ADR-0017 caps every agent run of a gate cycle; the owner decides even
+        # when the stage never produced output, by rejecting with a note.
+        return GateReview(
+            gate,
+            stage.id,
+            "waiting",
+            paths,
+            empty_revision(video, stage, record.review_round, reviewed),
+            note,
+            f"The cap of agent runs was reached before stage {stage.id!r} made anything to review, "
+            "so there is nothing to approve. Reject the gate with a note to start a new cycle.",
+            nothing_to_approve=True,
+        )
     if record.approved_revision is None and (not complete or not reachable):
         return upcoming
     downstream_error = None
