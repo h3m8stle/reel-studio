@@ -1,9 +1,12 @@
-from collections.abc import Callable
-from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from json import dumps
-from os import environ
+from os import O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, close, environ, fdopen, fstat
+from os import open as open_fd
 from pathlib import Path
 from shutil import copyfile
+from stat import S_ISREG
 from subprocess import DEVNULL, STDOUT, run
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Literal, Self
@@ -11,7 +14,7 @@ from typing import Literal, Self
 from pydantic import Field, ValidationError
 
 from reel.artifacts import Promotion, discard_artifacts, inspect_artifacts, snapshot_artifacts
-from reel.channel import G1Revision, Name, ReelError, validate_name
+from reel.channel import G1Revision, Name, ReelError, channel_path, open_directory_nofollow, validate_name
 from reel.checks import BlockingCheckError, CheckResult, StageChecks
 from reel.pipeline import (
     ChannelSettings,
@@ -76,26 +79,45 @@ def video_path(root: Path, name: str) -> Path:
     return root / "videos" / name
 
 
+@contextmanager
+def shared_packs_lock(root: Path) -> Iterator[None]:
+    packs_dir = root / "packs"
+    if not packs_dir.exists() and not packs_dir.is_symlink():
+        yield
+        return
+    if packs_dir.is_symlink():
+        raise ReelError(f"Channel packs path must not be a symbolic link: {packs_dir}.")
+    resolved_packs = channel_path(root.resolve(), packs_dir)
+    lock_fd = open_directory_nofollow(resolved_packs, "Channel packs directory")
+    try:
+        flock(lock_fd, LOCK_SH)
+        yield
+    finally:
+        flock(lock_fd, LOCK_UN)
+        close(lock_fd)
+
+
 def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
     ChannelSettings.read(root / "channel.yaml")
     revision = active_g1_revision(root)
-    resolved = load_pipeline(root, pipeline)
-    video = video_path(root, name)
-    if video.exists() or video.is_symlink():
-        raise ReelError(f"Video {name!r} already exists.")
-    video.parent.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=video.parent) as scratch:
-        draft = Path(scratch) / name
-        draft.mkdir()
-        copyfile(brief, draft / "brief.md")
-        (draft / "video.yaml").write_text(f"pipeline: {dumps(pipeline)}\n", encoding="utf-8")
-        (draft / ".gitignore").write_text("/.staging/\n", encoding="utf-8")
-        VideoState(
-            schema_version=1,
-            g1_revision=revision,
-            stages={stage.id: StageState() for stage in resolved.stages},
-        ).save(draft)
-        draft.rename(video)
+    with shared_packs_lock(root):
+        resolved = load_pipeline(root, pipeline)
+        video = video_path(root, name)
+        if video.exists() or video.is_symlink():
+            raise ReelError(f"Video {name!r} already exists.")
+        video.parent.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=video.parent) as scratch:
+            draft = Path(scratch) / name
+            draft.mkdir()
+            copyfile(brief, draft / "brief.md")
+            (draft / "video.yaml").write_text(f"pipeline: {dumps(pipeline)}\n", encoding="utf-8")
+            (draft / ".gitignore").write_text("/.staging/\n", encoding="utf-8")
+            VideoState(
+                schema_version=1,
+                g1_revision=revision,
+                stages={stage.id: StageState() for stage in resolved.stages},
+            ).save(draft)
+            draft.rename(video)
 
 
 def find_video(root: Path, name: str) -> Path:
@@ -107,6 +129,63 @@ def find_video(root: Path, name: str) -> Path:
 
 def video_status(root: Path, name: str) -> dict[str, StageState]:
     return VideoState.load(find_video(root, name)).stages
+
+
+def video_uses_pack(video_dir: Path, pack: str) -> bool:
+    settings_path = video_dir / "video.yaml"
+    try:
+        fd = open_fd(settings_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        try:
+            if not S_ISREG(fstat(fd).st_mode):
+                return True
+        except BaseException:
+            close(fd)
+            raise
+        with fdopen(fd, "rb") as stream:
+            contents = stream.read()
+        settings = VideoSettings.parse(contents, settings_path)
+    except (OSError, ReelError):
+        return True
+    return settings.pipeline.startswith(f"{pack}.")
+
+
+@contextmanager
+def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
+    videos_dir = root / "videos"
+    if not videos_dir.is_dir():
+        yield
+        return
+    locked_fds: list[int] = []
+    try:
+        for video_dir in sorted(videos_dir.iterdir(), key=lambda item: item.name):
+            if not video_dir.is_dir() or not video_uses_pack(video_dir, pack):
+                continue
+            staging = video_dir / ".staging"
+            if staging.is_symlink():
+                raise ReelError("Video staging must not use a symbolic link.")
+            staging.mkdir(exist_ok=True)
+            lock_path = staging / "tick.lock"
+            fd = open_fd(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+            try:
+                if not S_ISREG(fstat(fd).st_mode):
+                    raise ReelError(f"Video lock must be a regular file: {lock_path}.")
+                flock(fd, LOCK_EX | LOCK_NB)
+            except BlockingIOError as error:
+                close(fd)
+                raise ReelError(
+                    f"Cannot update pack {pack!r} while video {video_dir.name!r} is running."
+                ) from error
+            except BaseException:
+                close(fd)
+                raise
+            locked_fds.append(fd)
+        yield
+    finally:
+        for fd in reversed(locked_fds):
+            try:
+                flock(fd, LOCK_UN)
+            finally:
+                close(fd)
 
 
 def tick_video(root: Path, name: str, warn: Callable[[str], None]) -> None:

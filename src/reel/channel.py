@@ -1,13 +1,16 @@
-from importlib.resources import as_file, files
+from importlib.resources import files
+from os import O_DIRECTORY, O_NOFOLLOW, O_RDONLY
+from os import open as open_fd
 from pathlib import Path
-from shutil import copytree
+from stat import S_ISREG
 from subprocess import CalledProcessError, run
 from typing import Annotated
 
 from pydantic import StringConstraints, TypeAdapter, ValidationError
 
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
-G1Revision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+G1Revision = Sha256Hex
 NAME_ADAPTER = TypeAdapter(Name)
 
 
@@ -25,15 +28,39 @@ def validate_name(name: str, kind: str) -> None:
         ) from error
 
 
+def channel_path(root: Path, path: Path) -> Path:
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ReelError(f"Cannot resolve channel path {path}.") from error
+    if not resolved.is_relative_to(root.resolve()):
+        raise ReelError(f"Path points outside the channel: {path}.")
+    return resolved
+
+
+def independent_file(path: Path, description: str) -> Path:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ReelError(f"{description} must be an independent file: {path}.")
+    return path
+
+
+def open_directory_nofollow(path: Path, description: str) -> int:
+    try:
+        return open_fd(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    except OSError as error:
+        raise ReelError(f"{description} must be an actual directory: {path}.") from error
+
+
 def init_channel(root: Path, pack: str | None = None) -> None:
     root = root.resolve()
-    resources = files("reel")
-    resource = None
     if pack is not None:
-        validate_name(pack, "pack")
-        resource = resources.joinpath("packs", pack)
-        if not resource.is_dir():
-            raise ReelError(f"Pack {pack!r} does not ship with the kit.")
+        from reel.pack import add_pack, verify_kit_pack
+
+        verify_kit_pack(pack)
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise ReelError(f"Channel directory is not empty: {root}")
@@ -48,11 +75,10 @@ def init_channel(root: Path, pack: str | None = None) -> None:
     (root / "channel.yaml").write_text("max_retries: 2\n", encoding="utf-8")
     positioning = root / "g1"
     positioning.mkdir()
-    template = resources.joinpath("templates", "positioning.yaml")
+    template = files("reel").joinpath("templates", "positioning.yaml")
     (positioning / "positioning.yaml").write_bytes(template.read_bytes())
-    if resource is not None:
-        with as_file(resource) as source:
-            copytree(source, root / "packs" / resource.name)
+    if pack is not None:
+        add_pack(root, pack)
 
 
 def find_channel() -> Path:

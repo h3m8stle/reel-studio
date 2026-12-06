@@ -5,6 +5,7 @@ from click.core import Context
 
 from reel import __version__
 from reel.channel import ReelError, find_channel, init_channel
+from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
 from reel.positioning import approve_g1, read_active_g1_revision, read_g1_draft
 from reel.video import new_video, tick_video, video_status
@@ -59,10 +60,49 @@ def approve_positioning(revision: str, owner: str) -> None:
     click.echo(f"Approved and applied G1 revision {revision}.")
 
 
+@main.group()
+def pack() -> None:
+    """Install and update channel copies of kit packs."""
+
+
+@pack.command("add")
+@click.argument("name")
+def pack_add(name: str) -> None:
+    """Copy a pack from the kit into this channel."""
+    add_pack(find_channel(), name)
+    click.echo(f"Added pack {name!r} to the channel.")
+
+
+@pack.command("update")
+@click.argument("name")
+@click.option("--force", is_flag=True, help="Overwrite local edits in the channel's pack copy.")
+def pack_update(name: str, force: bool) -> None:
+    """Update an installed channel pack from the kit."""
+    result = update_pack(find_channel(), name, force=force)
+    if result.diff:
+        click.echo(result.diff, nl=not result.diff.endswith("\n"))
+    if result.outcome == "up_to_date":
+        click.echo(f"Pack {name!r} is already up to date.")
+    elif result.outcome == "baseline_recorded":
+        click.echo(f"Pack {name!r} already matches the kit; recorded install baseline.")
+    elif result.outcome == "kit_unchanged_local_edits":
+        click.echo(f"Pack {name!r} is already at the current kit version; keeping local edits.")
+    elif result.outcome == "conflict":
+        raise ReelError(
+            f"Pack {name!r} has local edits in this channel. "
+            f"Commit or save them, then run reel pack update {name} --force to overwrite."
+        )
+    else:
+        click.echo(f"Updated pack {name!r} from the kit.")
+
+
 @main.command()
 def check() -> None:
     """Validate the channel settings and every installed pipeline."""
-    for warning in check_channel(find_channel()):
+    root = find_channel()
+    check_installed_pack_digests(root)
+    warnings = check_channel(root)
+    for warning in warnings:
         show_warning(warning)
     click.echo("Channel configuration and pipelines are valid.")
 
