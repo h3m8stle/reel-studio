@@ -1,0 +1,170 @@
+# Cross-review by another agent blocks a gate until no blocking defect is open
+
+Before the owner reaches G2 (script) and G3 (finished video), a second agent reviews what
+the first one made. The owner stays the last gate, and the original design's warning that
+an AI verdict standing alone is weak still holds: the reviewer writes defects, code counts
+them, and only code decides whether the review is clear. This is v1 work. Calibrated
+rubrics, a mandatory different-vendor reviewer and the claims ledger stay in v3.
+
+## Where the review sits
+
+A gate belongs to the stage that makes the reviewed artifact, and `run_pipeline` stops at
+the first waiting gate, so a reviewer cannot be an ordinary stage after it: the owner
+would see the gate before the review ran, and defects fed back through `needs` would be a
+cycle, which the pipeline rejects. The reviewer is therefore its own stage declaration,
+with its own agent, model, prompt, rubric and fingerprint, attached to the gated stage
+with `review: <stage>`. The gate opens only when the gated stage is complete and its review
+is clear. Video review takes an ordered list (`[extract, judge]`) so a `command` stage
+can prepare what the judge reads before the gate.
+
+The reviewer's agent or model must differ from the maker's, not necessarily the vendor.
+With only the Codex adapter installed this means a different model; `reel check` compares
+the (agent, model) pair, and `model` is always explicit. `reel check` also rejects a
+review without a rubric, and a review whose `needs` include a log or a `BLOCKED.md`.
+
+## Independence
+
+Each review run is a fresh agent process in a fresh scratch directory. It receives copies
+of the artifacts in its `needs`, the brief, the channel identity and the rubric, never the
+maker's log, its `BLOCKED.md` or its reasoning. After the run the harness compares the
+hashes of the official artifacts, and a changed hash fails the run, so a reviewer cannot
+edit the product to pass it. The pack writes the rubric and lists it in `uses`, so it is
+part of the reviewer's fingerprint; a channel changes it by editing its pack copy
+(ADR-0008). The owner's rejection note outranks the rubric when both are given.
+
+The limit under [ADR-0002](0002-no-sandbox.md): isolation is by what the harness passes
+and verifies, not by what the agent could read on disk. A prompt injection planted in a
+source or script is caught only by the owner at the gate.
+
+From the second round the reviewer is also given its own previous defects and marks each
+`resolved` or `open`; it may add new defects only at blocker severity. Judging from
+scratch every round would let two defects take turns failing and burn the budget.
+
+## The review file
+
+The reviewer writes a file with a schema (ADR-0013). Each defect has a code, a location, an
+excerpt, a suggestion and, for video, a `target`: the stage, and the `foreach` item, that
+must make it again. The schema has no field for a verdict; code computes it. The rubric
+fixes the severity of every defect code (`blocker`, `major`, `minor`) and the reviewer may
+raise a severity, never lower it. Blocker and major defects block; minor ones are shown by
+`reel gate show` and are not sent back. An excerpt must occur in the artifact after
+whitespace is normalised, and a video defect must point at a tile or timestamp of the
+contact sheet or a span of the narration; a defect that does not is an invalid file. An
+item the reviewer cannot judge is recorded as such and is never guessed. If the item is
+required by the rubric it goes straight to the owner, because the reviewer could
+otherwise mark everything "cannot judge" to pass.
+
+## The loop and its limits
+
+While a blocking defect is open, the gated stage does not become reviewable by the owner
+and the stage named by each defect's `target` runs again with the defects in its prompt,
+the way a rejection note reaches it (ADR-0013). Commands do not read prompts: `command`
+stages named as targets receive the defect list as a file in their inputs.
+
+A round is one run of the maker caused by a review, so there are at most four reruns and
+five reviews. `cross_review.rounds` counts them. It is separate from `failures` and
+`max_retries`, which keep counting runs that crash or fail a check, and from the gate's
+`review_round`, which counts the owner's rejections and is part of the review revision.
+A second counter caps all agent runs of a gate cycle, retries included, at twelve: the
+worst case without it is 27. Both reset only on an owner action. Whichever cap trips is
+named by `reel status` and `reel gate show`. The loop also stops when a maker run
+produces the same review as the one that triggered it (`no_progress`): the defects were
+sent back once and nothing changed.
+
+Five rounds instead of three: with the severity rules and the carried defects above the
+loop converges, and the extra rounds fix defects that three would pass to the owner; the
+twelve-run cap bounds the cost on a subscription plan. The values are defaults, to be
+tuned on real Shorts. Making them settings in `channel.yaml` changes a channel file
+format and needs the owner's approval in the implementation ticket.
+
+When a limit trips, the gate opens as `waiting` with the open defects and the reason
+(`round_cap`, `run_cap`, `no_progress`, `cannot_judge`, `reviewer_failed`). No new video
+status is added. The owner either rejects with a note, which resets the loop, or runs
+`reel approve --accept-defects --reason "..."`, which records the accepted defects, each
+keyed by code and excerpt, against the revision approved. On a later revision the same
+defect is shown as accepted by the owner and costs no round. Blockers can be accepted: the
+owner is the last gate and the reason is kept in `state.json`. A running stage cannot call
+`reel approve` or `reel reject` (ADR-0007) and the same guard covers `--accept-defects`.
+
+A reviewer that crashes, times out or writes an invalid file has failed a run: it counts
+towards `failures`, is never a pass, and nothing is promoted. When its retries are used
+up the gate is `waiting` with `reviewer_failed`, approvable only with `--accept-defects`.
+`blocked` keeps its meaning of artifacts that cannot be read.
+
+## Fingerprints and stale
+
+The reviewer's fingerprint holds the hashes of the artifacts it reads, its rubric, agent
+and model (ADR-0011). Defects given back to the maker are not part of the maker's
+fingerprint, as a rejection note is not. When the maker runs again with a new hash the
+reviewer is stale and reviews again; with an unchanged hash it stays current, and the
+`no_progress` rule above ends the loop instead of repeating it. Only the review stage
+and what depends on it run again when its rubric, agent or model change.
+
+An approved gate freezes its review. Editing a rubric after G2 is approved does not make
+the reviewer stale, because that would make every later gate unreachable. This is an
+exception to the rule in ADR-0011 that a stale stage makes everything after it stale.
+`reel check` rejects a later stage that needs a review artifact, so the exception cannot
+spread. The review revision is built from the artifact hashes, the round, and, only when
+the gate has a reviewer, the hash of the review file and the accepted defects. Changing
+the revision of every gate would void every existing approval on upgrade.
+
+`GateState` gains an optional `cross_review` record (rounds, runs, the review that
+triggered the last rerun, the escalation reason and the accepted defects). It is
+optional, so `schema_version` stays 1. The reviewer's own progress lives in its
+`StageState`. A second reviewer or a calibrated rubric later needs no migration: the
+gate is clear when all its reviewers are.
+
+## Reviewing video
+
+Under [ADR-0012](0012-state-lives-in-the-channel-repository-media-does-not.md) a review
+stage may read `media: true` artifacts and writes only text; no other agent stage may.
+It does not read the final video. A `command` stage makes a contact sheet (3×3 tiles, a
+timestamp burned into each, about one frame every two seconds), a narration transcript
+with times (for synthesized voices this is the script with timings) and the subtitle text.
+These are artifacts made by a `command` stage, not by an agent, and the reviewer's `needs`
+name only them. The sheet is `media: true` and not committed; on a fresh clone it is made
+again and usually has the same hash.
+
+Reading images is a capability of an agent adapter, and `reel check` rejects a video
+review whose adapter lacks it. The Claude Code and Codex CLIs document reading local images
+in a non-interactive run; Antigravity's headless documentation does not mention it, so it
+is not used for video review until it passes a capability probe on the installed version.
+A defect routes to the stage or scene named by its `target`, never to an agent making
+media. A media artifact that changes hash makes the review run again, including after a
+clone; the approval of G3 is void in that case already.
+
+## Considered Options
+
+- The reviewer as an ordinary pipeline stage: it cannot run before the gate it protects
+  and cannot send defects back without a cycle (above).
+- A reviewer before the gate, with the gate moved to a final stage that makes nothing: the
+  gate shows only its own stage's outputs, so the owner would see the review file and not
+  the script, and the loop still needs harness logic.
+- The whole loop inside one agent stage, promoting only a clean result: an interruption in
+  round four throws away every run so far, `failures` would count whole loops, and a
+  capped loop has nothing to show the owner.
+- Counting rounds in `failures` and `max_retries`: a crashed run and a verdict with defects
+  are different events, and `max_retries` is set per channel.
+- Every open defect blocks: reviewers raise many small points, and the limit is reached
+  over style.
+- The reviewer sets severity: it could lower a blocker to pass its own review.
+- Accepting defects one by one with a separate command: more state, and a waiver tied to
+  the artifact hash is lost when the maker runs again.
+- A new `needs_decision` video status: older versions, which load state with
+  `extra="forbid"`, would reject the file.
+- Trusting the AI verdict alone, as the original design allowed for its `ai_chấm` items,
+  which it then called a weakness: here only code counts defects and the owner decides.
+
+## Consequences
+
+Pack authors declare the review, its rubric with a severity per code, and the `target` a
+defect may name; `reel check` verifies each. Adding a reviewer to a pack changes its stage
+ids, and a video already in progress must match the pipeline exactly. A review costs
+agent runs: at worst twelve per gate cycle. The stage that makes a video from scenes must
+be a separate stage from the stage that renders it, or a G3 defect cannot reach the scene
+that caused it.
+
+Today the harness gives an agent stage the official path of every artifact it needs and
+runs Codex with `danger-full-access`, and checks a changed official artifact only for gates
+already approved. The review stage must therefore work on copies and verify hashes as
+described above; fixing the same gap for every agent stage is tracked in #51.

@@ -118,6 +118,30 @@ A rule an artifact must pass, verified by code; a blocking check failing stops t
 artifact from being promoted.
 _Avoid_: test, validation, DoD
 
+**Cross-review**:
+A review of an artifact by a **Reviewer** other than the stage that made it, which must
+leave no blocking **Defect** open before the owner reaches the gate for that artifact.
+_Avoid_: AI review, second opinion, QA pass
+
+**Reviewer**:
+The stage that makes a **Cross-review**, run by an agent or model different from the
+stage that made the artifact.
+_Avoid_: judge, grader, checker
+
+**Defect**:
+A flaw a **Reviewer** finds in an artifact, with a code, a severity (blocker, major or
+minor), a location and an excerpt. Blocker and major defects are blocking.
+_Avoid_: finding, issue, error
+
+**Review round**:
+One run of the stage that made the artifact, caused by the open defects of a
+**Cross-review**.
+_Avoid_: retry, iteration, attempt
+
+**Accepted defect**:
+A defect the owner chose to approve the artifact with, recorded with a reason.
+_Avoid_: waiver, override, ignored defect
+
 **Gate**:
 A point where work stops until the owner approves or rejects what was made before
 continuing—covering channel-level positioning approval (G1) as well as stops inside a

@@ -6,13 +6,15 @@ when that answer validated. In `reel` an agent stage returns files only: the age
 writes its outputs into the stage's staging folder and, when it cannot go on, a
 `BLOCKED.md` saying why. The harness reads the exit code and the log, runs the checks and
 promotes. A run that exits cleanly but wrote nothing is caught by the checks as a
-missing artifact. The three CLIs return structured output in different ways, and v1 has
-no review that needs it, so one file-based contract is what all three adapters can meet
-(ADR-0010).
+missing artifact. The three CLIs return structured output in different ways, so one
+file-based contract is what all three adapters can meet (ADR-0010); a review's verdict is
+a file with a schema that code validates, not a structured answer from the CLI.
 
 ## Consequences
 
-Structured answers come back with `ai_review` in phase v3, as an addition to this
-contract rather than a replacement. When a stage is run again after a rejection, its
-prompt points to the stage's previous output so the agent edits it instead of
-starting over.
+Cross-review ([ADR-0017](0017-cross-review-blocks-until-no-open-defects.md)) returns
+files with a schema in v1, under this contract. Calibrated rubrics, mandatory
+cross-vendor review and the claims ledger stay in v3 as additions. When a stage is run
+again after a rejection, its prompt points to the stage's previous output so the agent
+edits it instead of starting over. Defects from a review reach the maker the same way a
+rejection note does.
