@@ -100,7 +100,7 @@ def review_gate(
     if not reachable:
         return upcoming
     missing_detail = f"Missing artifacts: {', '.join(map(str, missing))}" if missing else None
-    if missing_detail and downstream_error:
+    if missing_detail and downstream_error and not stage.produces_media:
         return GateReview(
             gate, stage.id, "blocked", paths, revision, note, f"{missing_detail}. {downstream_error}"
         )

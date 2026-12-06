@@ -1,20 +1,24 @@
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from json import dumps
 from os import environ, killpg
 from pathlib import Path
 from signal import SIG_DFL, SIGKILL, SIGTERM, getsignal, signal
-from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired
+from subprocess import DEVNULL, Popen, TimeoutExpired
 from tempfile import TemporaryFile
 from threading import current_thread, main_thread
 from types import FrameType
 from typing import Literal
 
+from pydantic import ValidationError
+
 from reel.artifacts import ArtifactHashes, verify_staged_artifacts
 from reel.channel import ReelError
+from reel.media_checks import MediaProbe, media_check_failure, probe_command
 from reel.pipeline import (
+    BuiltinCheck,
     ChannelSettings,
     DeclaredCheck,
     Stage,
@@ -26,6 +30,7 @@ from reel.pipeline import (
 from reel.stage_environment import IN_STAGE_ENV
 
 CHECK_TIMEOUT = 120
+MEDIA_CHECK_VERSION = 4
 
 
 class CheckResult(StrictModel):
@@ -53,7 +58,10 @@ def definition_hash(check: DeclaredCheck) -> str:
         with path.open("rb") as stream:
             files.append((name, file_digest(stream, "sha256").hexdigest()))
     definition = check.definition.model_dump(exclude={"uses"})
-    payload = dumps([1, check.label, definition, files], sort_keys=True).encode("utf-8")
+    identity = [1, check.label, definition, files]
+    if isinstance(check.definition, BuiltinCheck):
+        identity.append(MEDIA_CHECK_VERSION)
+    payload = dumps(identity, sort_keys=True).encode("utf-8")
     return sha256(payload).hexdigest()
 
 
@@ -83,17 +91,28 @@ def interrupt_on_termination() -> Iterator[None]:
 
 
 def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOutcome:
+    definition = check.definition
+    if isinstance(definition, BuiltinCheck):
+        if not artifact.is_file():
+            return CheckOutcome("rejected", "built-in media checks require a regular file")
+        command = probe_command(artifact)
+    else:
+        command = definition.command
     # A checker may start child processes. A file also avoids waiting for inherited pipes.
-    with TemporaryFile() as log:
+    with (
+        TemporaryFile() as log,
+        TemporaryFile() if isinstance(definition, BuiltinCheck) else nullcontext(log) as output_file,
+    ):
         try:
             with (
                 Popen(
-                    check.definition.command,
+                    command,
+                    shell=False,
                     cwd=check.directory,
                     env={**environ, IN_STAGE_ENV: "1", "REEL_ARTIFACT": str(artifact)},
                     stdin=DEVNULL,
-                    stdout=log,
-                    stderr=STDOUT,
+                    stdout=output_file,
+                    stderr=log,
                     pass_fds=(lock_fd,),
                     start_new_session=True,
                 ) as process,
@@ -113,13 +132,28 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
             return CheckOutcome("error", f"could not run command: {error.strerror or error}")
 
         if status == 0:
+            if isinstance(definition, BuiltinCheck):
+                output_file.seek(0)
+                try:
+                    probe = MediaProbe.model_validate_json(output_file.read())
+                except ValidationError:
+                    return CheckOutcome("error", "ffprobe returned invalid metadata")
+                try:
+                    detail = media_check_failure(definition.builtin, probe, artifact)
+                except OSError as error:
+                    return CheckOutcome("error", f"could not inspect media: {error.strerror or error}")
+                if detail is not None:
+                    return CheckOutcome("rejected", detail)
             return CheckOutcome("passed")
         end = log.seek(0, 2)
         log.seek(max(0, end - 1000))
         output = log.read(1000).decode("utf-8", errors="replace").strip()
-        if status == 1:
+        if isinstance(definition, BuiltinCheck):
+            reason = f"ffprobe exited with status {status}"
+        elif status == 1:
             return CheckOutcome("rejected", output)
-        reason = f"command exited with status {status}"
+        else:
+            reason = f"command exited with status {status}"
         return CheckOutcome("error", f"{reason}: {output}" if output else reason)
 
 

@@ -143,7 +143,15 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
             draft.mkdir()
             copyfile(brief, draft / "brief.md")
             (draft / "video.yaml").write_text(f"pipeline: {dumps(pipeline)}\n", encoding="utf-8")
-            (draft / ".gitignore").write_text("/.staging/\n", encoding="utf-8")
+            rules = ["/.staging/"]
+            for stage in resolved.stages:
+                if stage.produces_media:
+                    for path in official_paths(stage).values():
+                        literal = "".join(
+                            "\\" + char if char in r"\*?[] " else char for char in path.as_posix()
+                        )
+                        rules.append(f"/{literal}")
+            (draft / ".gitignore").write_text("\n".join(rules) + "\n", encoding="utf-8")
             VideoState(
                 schema_version=1,
                 g1_revision=revision,
@@ -299,14 +307,18 @@ def recorded_reports(state: VideoState) -> dict[str, StageReport]:
     return {stage: StageReport(progress.status, progress.error) for stage, progress in state.stages.items()}
 
 
-def completed_stage_report(video: Path, stage: Stage, progress: StageState, *, current: bool) -> StageReport:
+def missing_artifact_detail(video: Path, stage: Stage) -> str | None:
     missing = missing_artifacts(video, official_paths(stage).values())
-    detail = f"Missing artifacts: {', '.join(map(str, missing))}." if missing else None
+    return f"Missing artifacts: {', '.join(map(str, missing))}." if missing else None
+
+
+def completed_stage_report(video: Path, stage: Stage, progress: StageState, *, current: bool) -> StageReport:
+    detail = missing_artifact_detail(video, stage)
     if not current:
         if progress.fingerprint is None:
             detail = f"No recorded fingerprint. {detail}" if detail else "No recorded fingerprint."
         return StageReport("stale", detail)
-    if missing:
+    if detail:
         return StageReport("missing", detail)
     return StageReport(progress.status, progress.error)
 
@@ -337,6 +349,20 @@ def inspect_pipeline(
             except (ReelError, OSError) as error:
                 if progress.status == "complete":
                     reports[stage.id] = StageReport("blocked", str(error))
+
+        report = reports[stage.id]
+        if (
+            stage.produces_media
+            and progress.artifacts
+            and report.status in {"waiting", "running", "failed", "pending"}
+        ):
+            try:
+                missing_detail = missing_artifact_detail(video, stage)
+                if missing_detail:
+                    detail = f"{report.detail} {missing_detail}" if report.detail else missing_detail
+                    reports[stage.id] = StageReport(report.status, detail)
+            except (ReelError, OSError) as error:
+                reports[stage.id] = StageReport("blocked", str(error))
 
         review = stage_gate_review(video, pipeline, state, index, reachable=reachable, current=current)
         if review is not None:
@@ -522,7 +548,7 @@ def run_pipeline(
         if review is not None:
             if review.status == "blocked":
                 raise ReelError(f"Gate {review.id!r} is blocked. {review.error}")
-            if review.status == "missing":
+            if review.status == "missing" and not stage.produces_media:
                 progress.status = "pending"
                 progress.failures = 0
             if review.status == "approved" and progress.status != "complete":

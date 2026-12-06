@@ -11,6 +11,11 @@ stage may take only text artifacts as inputs (`reel check` rejects a pipeline wh
 agent stage needs a `media: true` artifact). So a fresh clone, or media made again with a
 different hash, reruns `command` stages but never sends an agent off to redo work.
 
+A stage that produces media declares all of its outputs as media. The harness
+promotes a stage's outputs together, so this boundary lets it restore missing media
+after a later stage has run while preserving the tracked text that stage used.
+For example, a render stage reads the script from a separate stage.
+
 ## Considered Options
 
 - Commit everything: media of a Long runs to hundreds of megabytes per video and would
@@ -18,11 +23,18 @@ different hash, reruns `command` stages but never sends an agent off to redo wor
 - Keep state outside the channel, as the previous harness did under `.reel/`: a clone
   would lose which scripts were approved, and a video would no longer be tied to the
   pack copy that made it (ADR-0008).
+- Allow a stage to mix media and text outputs. Recovery would then need to verify
+  that regenerated text matches the retained artifacts before promoting the outputs
+  together.
 
 ## Consequences
 
-Making the same media again may not give the same hash (a voice model may not be
-deterministic), which voids the approval of the gate after it. `reel` never commits for
-the owner, so a `state.json` committed while a run is half done is harmless: a stage found
-`running` is treated as interrupted and starts again. The rule that agent stages take
-only text will have to be revisited if a later phase lets an agent review a video (v3).
+Regenerated media can have a different hash, for example when a voice model is
+nondeterministic. A gate that reviews the changed artifact requires approval of the
+new review revision. Downstream stages that consume changed media run again under
+[ADR-0011](0011-stale-follows-the-stage-fingerprint.md). Once a downstream stage
+completes, its gate keeps its approval if its own review revision still matches.
+
+The owner commits `state.json`. A stage recorded as `running` in a clone is treated
+as interrupted and starts again. A later phase that lets an agent review a video
+will need to revisit the rule that agent stages take only text.

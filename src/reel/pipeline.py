@@ -2,11 +2,11 @@ from collections.abc import Hashable
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from unicodedata import category, normalize
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node
 
@@ -65,11 +65,56 @@ class Config(StrictModel):
             raise ReelError(f"Invalid configuration in {path}: {error}") from error
 
 
-class Check(StrictModel):
+class FormatCheck(StrictModel):
+    kind: Literal["format"]
+    format: Literal["mp4", "wav"]
+
+
+class AspectRatioCheck(StrictModel):
+    kind: Literal["aspect_ratio"]
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+
+
+class DurationCheck(StrictModel):
+    kind: Literal["duration"]
+    min_seconds: FiniteFloat | None = Field(default=None, ge=0)
+    max_seconds: FiniteFloat | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> Self:
+        if self.min_seconds is None and self.max_seconds is None:
+            raise ValueError("Duration requires at least one bound.")
+        if self.min_seconds is not None and self.max_seconds is not None:
+            if self.min_seconds > self.max_seconds:
+                raise ValueError("Duration minimum exceeds maximum.")
+        return self
+
+
+class AudioPresentCheck(StrictModel):
+    kind: Literal["audio_present"]
+
+
+type MediaCheck = Annotated[
+    FormatCheck | AspectRatioCheck | DurationCheck | AudioPresentCheck,
+    Field(discriminator="kind"),
+]
+
+
+class CommandCheck(StrictModel):
     artifact: Name
     command: list[str] = Field(min_length=1)
     uses: list[str] = Field(default_factory=list)
     blocking: bool = True
+
+
+class BuiltinCheck(StrictModel):
+    artifact: Name
+    builtin: MediaCheck
+    blocking: bool = True
+
+
+type Check = CommandCheck | BuiltinCheck
 
 
 class ChannelSettings(Config):
@@ -79,6 +124,7 @@ class ChannelSettings(Config):
 
 class Artifact(StrictModel):
     path: str
+    media: bool = False
 
 
 class Stage(StrictModel):
@@ -90,6 +136,10 @@ class Stage(StrictModel):
     needs: list[Name] = Field(default_factory=list)
     params: list[Name] = Field(default_factory=list)
     produces: dict[Name, Artifact] = Field(min_length=1)
+
+    @property
+    def produces_media(self) -> bool:
+        return all(artifact.media for artifact in self.produces.values())
 
 
 class Pipeline(StrictModel):
@@ -111,6 +161,9 @@ class Pipeline(StrictModel):
                 raise ReelError(f"Stage {stage.id!r} has an invalid command.")
             for name in stage.uses:
                 resolve_used_file(pack_dir, f"Stage {stage.id!r}", name)
+
+            if any(artifact.media for artifact in stage.produces.values()) and not stage.produces_media:
+                raise ReelError(f"Stage {stage.id!r} must produce only media or only text artifacts.")
 
             output_paths: list[Path] = []
             for name, artifact in stage.produces.items():
@@ -173,6 +226,8 @@ class DeclaredCheck:
 
     def used_files(self) -> tuple[tuple[str, Path], ...]:
         files = []
+        if isinstance(self.definition, BuiltinCheck):
+            return ()
         root = self.directory.resolve()
         for name in sorted(set(self.definition.uses)):
             path = self.directory / relative_path(name)
@@ -182,6 +237,8 @@ class DeclaredCheck:
         return tuple(files)
 
     def validate_command(self) -> None:
+        if isinstance(self.definition, BuiltinCheck):
+            return
         command = self.definition.command
         if not command[0] or any("\x00" in argument for argument in command):
             raise ReelError(f"Check {self.label} has an invalid command.")
