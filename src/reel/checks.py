@@ -23,7 +23,7 @@ from reel.pipeline import (
     load_pack,
     pack_checks,
 )
-from reel.positioning import IN_STAGE_ENV
+from reel.stage_environment import IN_STAGE_ENV
 
 CHECK_TIMEOUT = 120
 
@@ -47,6 +47,7 @@ class BlockingCheckError(ReelError):
 
 
 def definition_hash(check: DeclaredCheck) -> str:
+    check.validate_command()
     files = []
     for name, path in check.used_files():
         with path.open("rb") as stream:
@@ -133,6 +134,7 @@ class StageChecks:
     pack_dir: Path
     declarations: tuple[DeclaredCheck, ...]
     results: dict[str, CheckResult]
+    blocking_only: bool = False
 
     def prune(self, declarations: tuple[DeclaredCheck, ...] | None = None) -> None:
         current = self.declarations if declarations is None else declarations
@@ -153,7 +155,7 @@ class StageChecks:
         lock_fd: int,
         warn: Callable[[str], None],
     ) -> None:
-        declarations = applicable_checks(self.declarations, stage)
+        declarations = self.applicable_checks(self.declarations, stage)
         definitions = {key: snapshot(check) for key, check in declarations.items()}
         outcomes: dict[str, CheckOutcome] = {}
         verdicts: dict[str, CheckResult] = {}
@@ -208,6 +210,18 @@ class StageChecks:
         if summaries:
             raise BlockingCheckError("; ".join(summaries), details)
 
+    def verify_current_passes(self, stage: Stage, hashes: dict[str, ArtifactHashes]) -> None:
+        for key, check in self.applicable_checks(self.current_declarations(), stage).items():
+            result = self.results.get(key)
+            digest, _ = snapshot(check)
+            if (
+                result is None
+                or not result.passed
+                or (result.artifact_hash, result.definition_hash)
+                != (hashes[check.definition.artifact].check, digest)
+            ):
+                raise ReelError(f"Check {check.label} has no current passing result. Run reel approve again.")
+
     def check_for_definition_changes(
         self,
         stage: Stage,
@@ -218,7 +232,7 @@ class StageChecks:
     ) -> set[str]:
         configured = self.current_declarations()
         self.prune(configured)
-        current = applicable_checks(configured, stage)
+        current = self.applicable_checks(configured, stage)
         changed = set()
         for key in dict.fromkeys((*declarations, *current)):
             previous = declarations.get(key)
@@ -230,7 +244,8 @@ class StageChecks:
             check = latest or declarations[key]
             message = f"Definition of check {check.label} changed during the stage."
             if (previous and previous.definition.blocking) or (latest and latest.definition.blocking):
-                raise ReelError(f"{message} Run tick again.")
+                retry = "approve" if self.blocking_only else "tick"
+                raise ReelError(f"{message} Run {retry} again.")
             if key not in reported:
                 warn(
                     f"{message} Result discarded. "
@@ -239,9 +254,13 @@ class StageChecks:
                 changed.add(key)
         return changed
 
-
-def applicable_checks(checks: tuple[DeclaredCheck, ...], stage: Stage) -> dict[str, DeclaredCheck]:
-    return {check.key: check for check in checks if check.definition.artifact in stage.produces}
+    def applicable_checks(self, checks: tuple[DeclaredCheck, ...], stage: Stage) -> dict[str, DeclaredCheck]:
+        return {
+            check.key: check
+            for check in checks
+            if check.definition.artifact in stage.produces
+            and (check.definition.blocking or not self.blocking_only)
+        }
 
 
 def snapshot(check: DeclaredCheck) -> tuple[str | None, str]:

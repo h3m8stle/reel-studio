@@ -8,7 +8,7 @@ from importlib.resources import as_file, files
 from importlib.resources.abc import Traversable
 from io import BufferedReader
 from json import dumps
-from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, chmod, close, environ, fdopen, fstat, readlink
+from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, chmod, close, fdopen, fstat, readlink
 from os import open as open_fd
 from pathlib import Path
 from shutil import copyfile, copytree
@@ -29,7 +29,7 @@ from reel.channel import (
     validate_name,
 )
 from reel.pipeline import load_pack, pack_checks, resolve_pipeline, validate_pack_checks
-from reel.positioning import IN_STAGE_ENV
+from reel.stage_environment import require_outside_stage
 from reel.storage import write_atomically
 from reel.video import hold_pack_video_locks
 
@@ -54,8 +54,7 @@ class PackUpdateResult:
 
 
 def ensure_outside_stage() -> None:
-    if environ.get(IN_STAGE_ENV) == "1":
-        raise ReelError("Packs cannot be added or updated from inside a Reel stage.")
+    require_outside_stage("Packs cannot be added or updated")
 
 
 def kit_packs_dir() -> Traversable | Path:

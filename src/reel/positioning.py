@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 from fcntl import LOCK_EX, flock
 from hashlib import sha256
 from json import loads
-from os import O_DIRECTORY, O_RDONLY, close, environ
+from os import O_DIRECTORY, O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -12,10 +12,10 @@ from pydantic import AwareDatetime, Field, StringConstraints, TypeAdapter, Valid
 
 from reel.channel import G1Revision, ReelError, channel_path, independent_file
 from reel.pipeline import Config, StrictModel
+from reel.stage_environment import require_outside_stage
 from reel.storage import write_atomically
 
 Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-IN_STAGE_ENV = "REEL_IN_STAGE"
 MISSING_DRAFT = "No G1 draft found. Copy the blank draft from the Reel README to g1/positioning.yaml."
 G1_REVISION_ADAPTER = TypeAdapter(G1Revision)
 
@@ -153,8 +153,7 @@ def active_g1_revision(root: Path) -> str:
 
 
 def approve_g1(root: Path, revision: str, owner: str) -> None:
-    if environ.get(IN_STAGE_ENV) == "1":
-        raise ReelError("G1 cannot be approved from inside a Reel stage.")
+    require_outside_stage("G1 cannot be approved")
     owner = owner.strip()
     if not owner:
         raise ReelError("The approving owner name must not be blank.")

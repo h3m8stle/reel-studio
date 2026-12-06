@@ -83,6 +83,7 @@ class Artifact(StrictModel):
 
 class Stage(StrictModel):
     id: Name
+    gate: Name | None = None
     executor: Literal["command"]
     command: list[str] = Field(min_length=1)
     uses: list[str] = Field(default_factory=list)
@@ -96,10 +97,15 @@ class Pipeline(StrictModel):
     def ordered_stages(self, pack_dir: Path) -> tuple[Stage, ...]:
         stages: dict[str, Stage] = {}
         producers: dict[str, str] = {}
+        gates: set[str] = set()
         for stage in self.stages:
             if stage.id in stages:
                 raise ReelError(f"Duplicate stage {stage.id!r}.")
             stages[stage.id] = stage
+            if stage.gate is not None:
+                if stage.gate in gates:
+                    raise ReelError(f"Duplicate gate {stage.gate!r}.")
+                gates.add(stage.gate)
             if not stage.command[0] or any("\x00" in argument for argument in stage.command):
                 raise ReelError(f"Stage {stage.id!r} has an invalid command.")
             for name in stage.uses:
@@ -176,10 +182,13 @@ class DeclaredCheck:
             files.append((name, path))
         return tuple(files)
 
-    def validate(self) -> None:
+    def validate_command(self) -> None:
         command = self.definition.command
         if not command[0] or any("\x00" in argument for argument in command):
             raise ReelError(f"Check {self.label} has an invalid command.")
+
+    def validate(self) -> None:
+        self.validate_command()
         self.used_files()
 
 
@@ -218,6 +227,8 @@ def relative_path(value: str) -> Path:
 
 def load_pack(pack_dir: Path) -> Pack:
     manifest = pack_dir / "pack.yaml"
+    if pack_dir.is_symlink() or manifest.is_symlink():
+        raise ReelError(f"Pack directory and manifest must not use a symbolic link: {manifest}")
     if not manifest.is_file():
         raise ReelError(f"Pack manifest is missing: {manifest}")
     return Pack.read(manifest)
@@ -230,7 +241,7 @@ def resolve_pipeline(pack_dir: Path, name: str, pipeline: Pipeline) -> ResolvedP
         raise ReelError(f"Pipeline {pack_dir.name}.{name}: {error}") from error
 
 
-def load_pipeline(root: Path, qualified_name: str) -> ResolvedPipeline:
+def load_pipeline(root: Path, qualified_name: str, *, validate_checks: bool = True) -> ResolvedPipeline:
     pack, separator, name = qualified_name.partition(".")
     if not separator:
         raise ReelError(f"Use a pack-prefixed pipeline name such as demo.text; got {qualified_name!r}.")
@@ -243,7 +254,8 @@ def load_pipeline(root: Path, qualified_name: str) -> ResolvedPipeline:
         raise ReelError(f"Unknown pipeline {qualified_name!r}.")
     resolved = resolve_pipeline(pack_dir, name, pipeline)
     checks = pack_checks(pack_dir, manifest)
-    validate_pack_checks(manifest, checks)
+    if validate_checks:
+        validate_pack_checks(manifest, checks)
     return ResolvedPipeline(pack_dir, resolved.stages, checks)
 
 

@@ -97,6 +97,26 @@ or rejection when the check definition and the snapshot's contents, declared pat
 and permission bits still match. Execution errors are tried again on eligible ticks.
 Run `reel check` to validate declarations without executing commands.
 
+## Review pipeline artifacts
+
+Add an optional `gate` ID to a stage in `pack.yaml`. Each ID must be unique
+within that pipeline. The gate covers all artifacts declared in that stage's
+`produces` mapping and pauses `reel tick` after the stage passes its checks and
+promotes its artifacts. Use `reel status VIDEO` to see stage progress and all
+gate states. `reel gate show VIDEO [GATE]` shows the active gate by default or
+the gate you name, with its artifact paths and review revision when available.
+
+Inspect the artifacts and pass the revision shown by `gate show` to
+`reel approve VIDEO GATE REVISION`. If you edit an artifact, run `gate show` again
+for the new revision. Approval runs only applicable blocking checks with
+missing or outdated results. A failed check leaves the gate waiting. After an
+approval, run `reel tick VIDEO` to continue.
+
+Use `reel reject VIDEO GATE REVISION --note "Describe what to change"` to record
+feedback and return the producing stage for another attempt. The next tick
+preserves the official artifacts until the replacement passes its checks and is
+promoted. The gate then opens a new review round.
+
 ## Development
 
 ```bash
