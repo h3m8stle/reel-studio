@@ -6,12 +6,11 @@ from json import loads
 from os import O_DIRECTORY, O_RDONLY, close, environ
 from os import open as open_fd
 from pathlib import Path
-from stat import S_ISREG
 from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
-from reel.channel import G1Revision, ReelError
+from reel.channel import G1Revision, ReelError, channel_path, independent_file
 from reel.pipeline import Config, StrictModel
 from reel.storage import write_atomically
 
@@ -89,26 +88,6 @@ def read_g1_draft(root: Path) -> G1Draft:
         raise ReelError(MISSING_DRAFT) from error
     Positioning.parse(contents, path)
     return G1Draft(contents, sha256(contents).hexdigest())
-
-
-def channel_path(root: Path, path: Path) -> Path:
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError) as error:
-        raise ReelError(f"Cannot resolve channel path {path}.") from error
-    if not resolved.is_relative_to(root.resolve()):
-        raise ReelError(f"Path points outside the channel: {path}.")
-    return resolved
-
-
-def independent_file(path: Path, description: str) -> Path:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return path
-    if not S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ReelError(f"{description} must be an independent file: {path}.")
-    return path
 
 
 def snapshot_path(root: Path, revision: str) -> Path:

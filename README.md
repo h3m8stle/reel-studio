@@ -36,8 +36,15 @@ in `g1/active`, and its editable copy of the demo pack in `packs/demo/`.
 
 For a real channel, `reel init <directory>` creates a channel and a blank
 `g1/positioning.yaml` draft before any packs are installed. Fill in the draft,
-review it with `reel g1 show`, and approve its revision as in the demo. An
-existing channel can start by creating the `g1/` directory and copying the
+review it with `reel g1 show`, and approve its revision as in the demo. Once
+positioning is approved, copy a bundled pack into the channel with
+`reel pack add <pack>`, which writes `packs/<pack>/` and records its install
+digest in `packs/.installed/<pack>`. Run `reel pack update <pack>` to bring in a
+newer kit version and inspect the unified diff. If the kit is still at the
+installed version, the command keeps local edits and exits successfully. When
+the kit has a newer version and the channel copy has local edits, the command
+warns and stops unless `--force` is passed. An existing channel can start by
+creating the `g1/` directory and copying the
 [blank draft](src/reel/templates/positioning.yaml) to `g1/positioning.yaml`.
 Keep detailed research notes in `g1/research.md`. Editing the draft leaves the
 current approval active. `reel g1 show` reports both revisions. `reel new` records
