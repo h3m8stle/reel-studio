@@ -643,7 +643,8 @@ def cross_review_summary(
     review = severities = None
     # A capped video repair can still show previously identified defects.
     escalated_video = isinstance(maker.review, list) and record is not None and record.escalation is not None
-    readable = bool(state.stages[reviewer.id].artifacts) and (reviewer_current or escalated_video)
+    reviewed = recorded_review(state, maker)
+    readable = reviewed is not None and reviewed.file is not None and (reviewer_current or escalated_video)
     try:
         if readable:
             accepted = record.accepted if record is not None else ()
@@ -1618,7 +1619,8 @@ def verify_review_unchanged(video: Path, pipeline: ResolvedPipeline, state: Vide
     The verdict and any accepted defects were computed from bytes that matched
     the hash recorded at promotion, so the file must still match that hash.
     """
-    if stage.reviewer is None or not state.stages[stage.reviewer].artifacts:
+    reviewed = recorded_review(state, stage)
+    if reviewed is None or reviewed.file is None:
         return
     try:
         promoted_review_bytes(video, state, review_stage_of(pipeline, stage))
@@ -1654,8 +1656,11 @@ def review_acceptance(
     defects: list[AcceptedDefectKey] = []
     reviewer = review_stage_of(pipeline, stage)
     video_review = isinstance(stage.review, list)
-    if status.stages[reviewer.id].status == "complete" or (
-        video_review and bool(state.stages[reviewer.id].artifacts)
+    reviewed = recorded_review(state, stage)
+    if (
+        reviewed is not None
+        and reviewed.file is not None
+        and (video_review or status.stages[reviewer.id].status == "complete")
     ):
         review, _ = official_review(
             video, pipeline.pack_dir, state, reviewer, record.accepted, frozen=video_review

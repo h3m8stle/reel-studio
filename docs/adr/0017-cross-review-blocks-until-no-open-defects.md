@@ -163,7 +163,9 @@ clone; the approval of G3 is void in that case already.
   If the run cap interrupts a repair before any promotion, the owner can explicitly
   accept the still-matching reviewed revision. A promoted repair without a successful
   review waits for rejection and a fresh cycle if the reviewer runs out of attempts.
-  The promoted review file stays bound to the media it judged.
+  The promoted review file stays bound to the media it judged. If the owner waives a
+  failed review of other media, the waiver records the reason without carrying over
+  defects from the earlier review.
 
 ## Considered Options
 

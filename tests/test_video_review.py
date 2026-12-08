@@ -643,3 +643,40 @@ def test_video_acceptance_applies_only_to_the_accepted_anchor_and_target(
         denied = runner.invoke(main, ["approve", "rain", "g3", new_revision])
         assert denied.exit_code == 1, denied.output
         assert "--accept-defects" in denied.output
+
+
+def test_waiving_a_failed_review_does_not_accept_defects_from_previous_media(tmp_path, channel, video_review):
+    _, adapter = video_review
+    set_max_retries(channel, 0)
+    adapter.defects = lambda number: [defect()]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    first = invoke(runner, "gate", "show", "rain", "g3")
+    assert "Blocking defect: [major] bad-frame" in first
+
+    subtitles = channel / "videos/rain/artifacts/extract/evidence/subtitles.srt"
+    with subtitles.open("a") as stream:
+        stream.write("\n")
+    adapter.exit_code = 7
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    second = invoke(runner, "gate", "show", "rain", "g3")
+    assert "reviewer_failed" in second
+    assert "Blocking defect:" not in second
+    revision = next(
+        line.removeprefix("Revision: ") for line in second.splitlines() if line.startswith("Revision: ")
+    )
+    invoke(runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Reviewer unavailable.")
+    waived = invoke(runner, "gate", "show", "rain", "g3")
+    assert "Accepted by owner: reviewer_failed (Reviewer unavailable.)" in waived
+    assert "bad-frame" not in waived
+
+    with subtitles.open("a") as stream:
+        stream.write("\n")
+    adapter.exit_code = 0
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    third = invoke(runner, "gate", "show", "rain", "g3")
+    assert "Blocking defect: [major] bad-frame" in third
