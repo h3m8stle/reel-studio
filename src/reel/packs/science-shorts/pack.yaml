@@ -25,7 +25,7 @@ pipelines:
       - id: review-script
         executor: agent
         agent: codex
-        model: gpt-6.2-mini
+        model: gpt-6.2-astra
         prompt: review.md
         uses: [rubric.md, severities.yaml, script-format.md]
         rubric: {criteria: rubric.md, severities: severities.yaml}

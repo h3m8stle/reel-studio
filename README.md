@@ -258,7 +258,7 @@ that stage as an `agent` stage with a `rubric`:
 - id: check-script
   executor: agent
   agent: codex
-  model: gpt-6.2-mini
+  model: gpt-6.2-astra
   prompt: prompts/review.md
   rubric: {criteria: rubric.md, severities: severities.yaml}
   uses: [rubric.md, severities.yaml]
