@@ -160,7 +160,7 @@ reel pack add science-shorts
 reel check
 reel new cold-glass --pipeline science-shorts.short --brief brief.md
 reel tick cold-glass
-reel gate show cold-glass g2 --content
+reel gate show cold-glass g2
 ```
 
 The pack researches the brief first and writes a Short script in the language
@@ -212,13 +212,16 @@ promotes its artifacts. Use `reel status VIDEO` to see stage progress and all
 gate states. `reel gate show VIDEO [GATE]` shows the active gate by default or
 the gate you name, with its artifact paths and review revision when available.
 
-Use `reel gate show VIDEO [GATE] --content` to preview gated Markdown and
-plain-text files alongside the revision and cross-review. The preview is
-bounded. Open the printed artifact path for the complete file.
+`reel gate show` previews gated Markdown and plain-text files up to 32 KiB
+alongside the revision and cross-review. Use `--full-content` to display
+complete text files after verifying their contents against the gate revision,
+or `--no-content` for just the paths and gate metadata.
 
 Inspect the artifacts and pass the revision shown by `gate show` to
 `reel approve VIDEO GATE REVISION`. If you edit an artifact, run `gate show` again
-for the new revision. Approval runs only applicable blocking checks with
+for the new revision. If the stage has a reviewer, run `reel tick VIDEO` after
+editing to review the changed artifact before you inspect the new revision.
+Approval runs only applicable blocking checks with
 missing or outdated results. A failed check leaves the gate waiting. A changed
 artifact revision needs approval again even if a later stage has already run.
 When a rerun produces the same approved revision, the existing approval still

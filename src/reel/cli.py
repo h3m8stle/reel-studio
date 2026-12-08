@@ -156,14 +156,17 @@ def gate() -> None:
 @gate.command("show")
 @click.argument("video")
 @click.argument("gate_id", metavar="[GATE]", required=False)
-@click.option("--content", is_flag=True, help="Print the gated Markdown and plain-text artifacts.")
-def show_pipeline_gate(video: str, gate_id: str | None, content: bool) -> None:
+@click.option("--content/--no-content", default=True, help="Preview gated Markdown and plain-text files.")
+@click.option("--full-content", is_flag=True, help="Show verified text without the 32 KiB preview limit.")
+def show_pipeline_gate(video: str, gate_id: str | None, content: bool, full_content: bool) -> None:
     """Show the active gate or a gate by ID."""
+    if full_content and not content:
+        raise click.UsageError("--full-content cannot be used with --no-content.")
     root = find_channel()
     review = show_gate(root, video, gate_id)
     show_review(review, detailed=True)
     if content:
-        for name, text in gate_text_artifacts(root, review).items():
+        for name, text in gate_text_artifacts(root, review, full_content=full_content).items():
             click.echo(f"\n--- {name} ---\n{text}")
 
 
