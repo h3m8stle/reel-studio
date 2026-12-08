@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from json import JSONDecodeError, dumps, loads
 from pathlib import Path
+from re import fullmatch
 from typing import Literal
 
 from jsonschema import Draft202012Validator
@@ -25,6 +26,7 @@ from pydantic import Field
 from reel.channel import ReelError, Sha256Hex
 from reel.integrity import ArtifactCopy, DirectoryCopy, read_copy, write_copy
 from reel.pipeline import BLOCKED_FILENAME, RubricSeverities, Severity, StrictModel, relative_path
+from reel.video_evidence import Evidence
 
 # Defaults to tune on real Shorts; making them channel settings needs the owner's approval.
 MAX_REVIEWS = 5
@@ -102,37 +104,6 @@ class Acceptance(StrictModel):
     defects: list[DefectKey] = Field(default_factory=list)
 
 
-class CrossReviewState(StrictModel):
-    """The cross-review loop of one gate cycle (ADR-0017). Only owner actions reset it."""
-
-    # Maker runs caused by a review; separate from `failures` and `review_round`.
-    rounds: int = Field(default=0, ge=0)
-    # Agent runs of the maker and its reviewer in this cycle, retries included.
-    runs: int = Field(default=0, ge=0)
-    # Verdict key of the review that caused the last maker rerun.
-    triggered_by: Sha256Hex | None = None
-    # Why the gate opened with blocking defects open, or without a review.
-    escalation: Escalation | None = None
-    # Set with each round and cleared when the maker's rerun completes, so only that
-    # rerun receives the defects; any other maker run starts a fresh review.
-    round_pending: bool = False
-    # Kept across cycles: an accepted defect raised again costs no round.
-    acceptances: list[Acceptance] = Field(default_factory=list)
-
-    @property
-    def accepted(self) -> tuple[DefectKey, ...]:
-        keys = {(key.code, key.excerpt): key for item in self.acceptances for key in item.defects}
-        return tuple(keys[name] for name in sorted(keys))
-
-    def reset_cycle(self) -> None:
-        """Start a new gate cycle after an owner action, keeping accepted defects."""
-        self.rounds = 0
-        self.runs = 0
-        self.triggered_by = None
-        self.escalation = None
-        self.round_pending = False
-
-
 class InvalidReviewError(ReelError):
     """The review file does not satisfy the cross-review contract."""
 
@@ -151,9 +122,16 @@ class Defect:
     target: str
     status: Literal["open", "resolved"] = "open"
 
+    def identity(self, *, video: bool) -> tuple[str, ...]:
+        identity = (self.code, normalize_whitespace(self.excerpt), self.target)
+        return (*identity, self.location) if video else identity
+
     @property
-    def identity(self) -> tuple[str, str, str]:
-        return self.code, normalize_whitespace(self.excerpt), self.target
+    def repair_target(self) -> tuple[str, str | None]:
+        match = fullmatch(r"([a-z0-9][a-z0-9_-]*)(?:\[([a-z0-9][a-z0-9_-]*)\])?", self.target)
+        if match is None:
+            raise InvalidReviewError(f"The review file has an invalid target {self.target!r}.")
+        return match[1], match[2]
 
     @property
     def key(self) -> DefectKey:
@@ -175,12 +153,63 @@ class Defect:
         }
 
 
+class ReviewCounts(StrictModel):
+    rounds: int = Field(ge=0)
+    reviews: int = Field(ge=0)
+    runs: int = Field(ge=0)
+
+
+class CrossReviewState(StrictModel):
+    """The cross-review loop of one gate cycle (ADR-0017). Only owner actions reset it."""
+
+    # Maker runs caused by a review; separate from `failures` and `review_round`.
+    rounds: int = Field(default=0, ge=0)
+    # Agent runs of the maker and its reviewer in this cycle, retries included.
+    runs: int = Field(default=0, ge=0)
+    # Video-only metadata; text reviews keep their existing state and revision.
+    media_revision: Sha256Hex | None = None
+    reviews: int | None = Field(default=None, ge=0)
+    approved_counts: ReviewCounts | None = None
+    pending_defects: tuple[Defect, ...] | None = None
+    repair_promoted: bool = False
+    # Verdict key of the review that caused the last maker rerun.
+    triggered_by: Sha256Hex | None = None
+    # Why the gate opened with blocking defects open, or without a review.
+    escalation: Escalation | None = None
+    # Set with each round and cleared when the maker's rerun completes, so only that
+    # rerun receives the defects; any other maker run starts a fresh review.
+    round_pending: bool = False
+    # Kept across cycles: an accepted defect raised again costs no round.
+    acceptances: list[Acceptance] = Field(default_factory=list)
+
+    @property
+    def accepted(self) -> tuple[DefectKey, ...]:
+        keys = {(key.code, key.excerpt): key for item in self.acceptances for key in item.defects}
+        return tuple(keys[name] for name in sorted(keys))
+
+    def reset_cycle(self) -> None:
+        """Start a new gate cycle after an owner action, keeping accepted defects."""
+        self.rounds = 0
+        self.runs = 0
+        if self.reviews is not None:
+            self.reviews = 0
+        self.triggered_by = None
+        self.escalation = None
+        self.finish_repair()
+
+    def finish_repair(self) -> None:
+        self.round_pending = False
+        self.pending_defects = None
+        self.repair_promoted = False
+
+
 @dataclass(frozen=True)
 class Review:
     defects: tuple[Defect, ...]
     cannot_judge: tuple[str, ...]
     # Defects the owner accepted on an earlier revision; they no longer block.
     accepted: tuple[DefectKey, ...] = ()
+    video: bool = False
 
     @property
     def open_defects(self) -> tuple[Defect, ...]:
@@ -197,7 +226,7 @@ class Review:
     @property
     def verdict_key(self) -> str:
         """Identify the open blocking defects, so the same verdict is recognised again."""
-        identities = sorted(defect.identity for defect in self.blocking)
+        identities = sorted(defect.identity(video=self.video) for defect in self.blocking)
         return sha256(dumps(identities, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -210,6 +239,35 @@ class ReviewerRun:
     # The open defects of the review that caused the last maker rerun, from the second review on.
     previous: tuple[Defect, ...] | None
     owner_note: str | None = None
+    video_targets: dict[str, tuple[str, ...] | None] | None = None
+    final_digest: str | None = None
+
+
+def validate_video_anchor(defect: Defect, evidence: Evidence) -> None:
+    kind, _, location = defect.location.partition(":")
+    excerpt = normalize_whitespace(defect.excerpt)
+    if kind in {"tile", "time"}:
+        frames = {
+            f"{frame.sheet}:{frame.tile}" if kind == "tile" else frame.timestamp: frame
+            for frame in evidence.frames
+        }
+        if (frame := frames.get(location)) is None:
+            raise InvalidReviewError(
+                f"Video defect {defect.code!r} has invalid location {defect.location!r}."
+            )
+        if excerpt != frame.timestamp:
+            raise InvalidReviewError(
+                f"The excerpt of video defect {defect.code!r} must quote {frame.timestamp}."
+            )
+        return
+    if kind not in {"narration", "subtitle"}:
+        raise InvalidReviewError(f"Video defect {defect.code!r} has invalid location {defect.location!r}.")
+    cues = evidence.narration if kind == "narration" else evidence.subtitles
+    anchored = [cue for cue in cues if location == f"{cue.start_ms}-{cue.end_ms}"]
+    if not anchored:
+        raise InvalidReviewError(f"Video defect {defect.code!r} has invalid location {defect.location!r}.")
+    if not any(excerpt in normalize_whitespace(cue.text) for cue in anchored):
+        raise InvalidReviewError(f"The excerpt of video defect {defect.code!r} is absent at its location.")
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -289,35 +347,56 @@ def with_effective_severities(contents: bytes, review: Review) -> bytes:
 
 
 def validate_review(
-    review: Review, *, target: str, artifact_texts: Iterable[str], previous: tuple[Defect, ...] | None
+    review: Review,
+    *,
+    target: str,
+    artifact_texts: Iterable[str],
+    previous: tuple[Defect, ...] | None,
+    evidence: Evidence | None = None,
+    video_targets: dict[str, tuple[str, ...] | None] | None = None,
 ) -> None:
     """Check what the schema cannot: targets, excerpts and the defects carried from the last round."""
     texts = [normalize_whitespace(text) for text in artifact_texts]
-    seen: set[tuple[str, str, str]] = set()
-    carried = {defect.identity for defect in previous or ()}
+    video = evidence is not None and video_targets is not None
+    seen: set[tuple[str, ...]] = set()
+    carried = {defect.identity(video=video) for defect in previous or ()}
     for defect in review.defects:
         label = f"defect {defect.code!r} at {defect.location!r}"
-        if defect.target != target:
+        identity = defect.identity(video=video)
+        if evidence is not None and video_targets is not None:
+            # A resolved defect can still refer to an item or evidence removed by the repair.
+            if defect.status == "open" or identity not in carried:
+                stage_id, item = defect.repair_target
+                items = video_targets.get(stage_id)
+                allowed_item = item is None if items is None else item in items
+                if stage_id not in video_targets or not allowed_item:
+                    raise InvalidReviewError(
+                        f"The review file has an invalid target {defect.target!r} for {label}."
+                    )
+                validate_video_anchor(defect, evidence)
+        elif defect.target != target:
             raise InvalidReviewError(
                 f"The review file targets stage {defect.target!r} with {label}; use {target!r}."
             )
-        if defect.identity in seen:
+        if identity in seen:
             raise InvalidReviewError(f"The review file repeats {label}.")
-        seen.add(defect.identity)
-        if defect.identity not in carried:
+        seen.add(identity)
+        if identity not in carried:
             if defect.status == "resolved":
                 raise InvalidReviewError(
                     f"The review file resolves {label}, which no previous review raised."
                 )
             if previous is not None and defect.severity != "blocker":
                 raise InvalidReviewError(f"After the first review, new {label} must be a blocker.")
-        if defect.status == "open" and not any(
-            normalize_whitespace(defect.excerpt) in text for text in texts
+        if (
+            evidence is None
+            and defect.status == "open"
+            and not any(normalize_whitespace(defect.excerpt) in text for text in texts)
         ):
             raise InvalidReviewError(f"The excerpt of {label} does not occur in the reviewed artifacts.")
     missing = carried - seen
     if missing:
-        codes = ", ".join(sorted(repr(code) for code, _, _ in missing))
+        codes = ", ".join(sorted(repr(identity[0]) for identity in missing))
         raise InvalidReviewError(f"The review file must mark each previous defect open or resolved: {codes}.")
 
 
@@ -371,7 +450,7 @@ def reject_logs_and_blockers(name: str, copy: ArtifactCopy, entry: str) -> None:
 
 
 def copy_reviewer_inputs(
-    scratch: Path, artifacts: dict[str, Path], used_files: dict[str, Path]
+    scratch: Path, artifacts: dict[str, Path], used_files: dict[str, Path], *, read_only: tuple[str, ...] = ()
 ) -> ReviewerInputs:
     """Copy inputs under `scratch/inputs/<artifact>/` and pack files under `scratch/pack/`."""
     copied_artifacts = {}
@@ -381,6 +460,9 @@ def copy_reviewer_inputs(
         target = scratch / "inputs" / name / source.name
         target.parent.mkdir(parents=True)
         write_copy(copy, target)
+        if name in read_only:
+            for path in (target, *target.rglob("*")):
+                path.chmod(path.stat().st_mode & ~0o222)
         copied_artifacts[name] = target
     copied_files = {}
     for name, source in used_files.items():
@@ -425,15 +507,18 @@ def summarize_cross_review(
         verdict = "frozen"
     else:
         verdict = "blocking" if review.blocking else "clear"
-    reviews = record.rounds + (1 if review is not None else 0)
+    counts = record.approved_counts if frozen else None
+    if counts is None:
+        reviews = record.reviews if record.reviews is not None else record.rounds + (review is not None)
+        counts = ReviewCounts(rounds=record.rounds, reviews=reviews, runs=record.runs)
     unjudged = review.cannot_judge if review is not None else ()
     required = severities.required if severities is not None else []
     return CrossReviewSummary(
         verdict,
         escalation,
-        record.rounds,
-        reviews,
-        record.runs,
+        counts.rounds,
+        counts.reviews,
+        counts.runs,
         review.blocking if review is not None else (),
         review.minor if review is not None else (),
         tuple(f"{item} (required)" if item in required else item for item in unjudged),
@@ -442,7 +527,10 @@ def summarize_cross_review(
 
 
 def describe_defect(defect: Defect) -> str:
-    return f"[{defect.severity}] {defect.code} at {defect.location}: {defect.excerpt!r} - {defect.suggestion}"
+    return (
+        f"[{defect.severity}] {defect.code} at {defect.location}: {defect.excerpt!r} - {defect.suggestion}"
+        f" (target: {defect.target})"
+    )
 
 
 def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> list[str]:

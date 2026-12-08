@@ -1,0 +1,567 @@
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from pipeline_helpers import set_max_retries, start_video
+from test_cross_review import reviewer_stage, write_pack
+from test_media import approve, git, invoke
+
+from reel.agents import AGENT_ADAPTERS, CodexAdapter
+from reel.cli import main
+
+
+class VideoReviewer:
+    reads_images = True
+
+    def __init__(self):
+        self.calls = []
+        self.defects = lambda number: []
+        self.exit_code = 0
+
+    def run(self, model, prompt, work, log, lock_fd, *, images=()):
+        context = json.loads(
+            prompt.split("Stage context (JSON):\n", 1)[1].split("\n\nChannel identity", 1)[0]
+        )
+        self.calls.append(context)
+        assert set(context["inputs"]) == {"brief", "evidence"}
+        evidence = Path(context["inputs"]["evidence"])
+        assert images == (evidence / "sheet-1.png",)
+        assert images[0].read_bytes().startswith(b"\x89PNG")
+        assert not images[0].stat().st_mode & 0o222
+        (work / "review.json").write_text(json.dumps({"defects": self.defects(len(self.calls))}))
+        return self.exit_code
+
+
+@pytest.fixture
+def video_review(channel, monkeypatch):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg is needed for the video review fixture")
+    pack = channel / "packs" / "demo"
+    (pack / "review.md").write_text("Review the evidence.\n")
+    (pack / "rubric.md").write_text("Flag distracting frames.\n")
+    (pack / "severities.yaml").write_text("severities:\n  bad-frame: major\n  missing: blocker\n")
+    (pack / "narration.json").write_text('[{"start_ms": 0, "end_ms": 1000, "text": "Rain falls."}]\n')
+    (pack / "subtitles.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nRain falls.\n")
+    (pack / "extract.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "from reel.video_evidence import extract_evidence\n"
+        "extract_evidence(Path(json.loads(os.environ['REEL_INPUTS'])['final']),"
+        " Path('narration.json'), Path('subtitles.srt'), Path(os.environ['REEL_STAGING']) / 'evidence')\n"
+    )
+    maker = {
+        "id": "final",
+        "executor": "command",
+        "gate": "g3",
+        "review": ["extract", "check-script"],
+        "command": [
+            sys.executable,
+            "-c",
+            "import os, subprocess; from pathlib import Path; "
+            "subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=32x32:r=1', "
+            "'-t', '3', '-c:v', 'mpeg4', str(Path(os.environ['REEL_STAGING']) / 'final.mp4')], check=True)",
+        ],
+        "produces": {"final": {"path": "final.mp4", "media": True}},
+    }
+    extract = {
+        "id": "extract",
+        "executor": "command",
+        "needs": ["final"],
+        "command": [sys.executable, "extract.py"],
+        "uses": ["extract.py", "narration.json", "subtitles.srt"],
+        "produces": {"evidence": {"path": "evidence", "media": True}},
+    }
+    review = reviewer_stage()
+    review["needs"] = ["evidence"]
+    review["rubric"]["targets"] = ["final"]
+    stages = [review, maker, extract]
+    write_pack(channel, stages)
+    adapter = VideoReviewer()
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
+    return stages, adapter
+
+
+def test_video_review_receives_extracted_evidence_before_g3(tmp_path, video_review):
+    _, adapter = video_review
+    runner = CliRunner()
+    checked = runner.invoke(main, ["check"])
+    assert checked.exit_code == 0, checked.output
+    start_video(tmp_path, runner)
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    assert "Waiting for gate 'g3'" in tick.output
+    assert len(adapter.calls) == 1
+    shown = runner.invoke(main, ["gate", "show", "rain", "g3"])
+    assert shown.exit_code == 0, shown.output
+    assert "Cross-review: clear" in shown.output
+    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 1/12" in shown.output
+
+
+def defect(*, target="final", location="tile:1:1", excerpt="00:00.000", status="open"):
+    return {
+        "code": "bad-frame",
+        "location": location,
+        "excerpt": excerpt,
+        "suggestion": "Use a blue image.",
+        "target": target,
+        "status": status,
+    }
+
+
+@pytest.mark.parametrize(
+    ("problem", "expected"),
+    [
+        ("normal-agent", "cannot use media artifact"),
+        ("unsupported", "cannot read images"),
+        ("target", "invalid repair target"),
+        ("final-input", "must need only extracted evidence"),
+    ],
+)
+def test_check_rejects_invalid_video_review(channel, video_review, problem, expected):
+    stages, adapter = video_review
+    reviewer, maker, _ = stages
+    if problem == "normal-agent":
+        maker.pop("review")
+        reviewer.pop("rubric")
+    elif problem == "unsupported":
+        adapter.reads_images = False
+    elif problem == "target":
+        reviewer["rubric"]["targets"] = ["extract"]
+    else:
+        reviewer["needs"] = ["final"]
+    write_pack(channel, stages)
+    result = CliRunner().invoke(main, ["check"])
+    assert result.exit_code != 0
+    assert expected in result.output
+
+
+@pytest.mark.parametrize(
+    ("bad_defect", "expected"),
+    [
+        (defect(location="tile:1:9"), "location"),
+        (defect(location="time:00:01.000"), "location"),
+        (defect(location="narration:0-1000", excerpt="The sun shines."), "excerpt"),
+        (defect(target="final[x]"), "target"),
+    ],
+)
+def test_invalid_video_defect_is_not_promoted(tmp_path, channel, video_review, bad_defect, expected):
+    _, adapter = video_review
+    adapter.defects = lambda number: [bad_defect]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code != 0
+    assert expected in tick.output
+    assert not (channel / "videos/rain/artifacts/check-script/review.json").exists()
+
+
+def test_video_review_repairs_only_targeted_scene(tmp_path, channel, video_review):
+    stages, adapter = video_review
+    reviewer, maker, _ = stages
+    reviewer["rubric"]["targets"] = ["scene", "final"]
+    count = tmp_path / "scene-runs"
+    scenes = {
+        "id": "scenes",
+        "executor": "command",
+        "command": [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from os import environ; "
+            "Path(environ['REEL_STAGING'], 'scenes.json').write_text("
+            """'[{"id":"one","data":{}},{"id":"two","data":{}}]')""",
+        ],
+        "produces": {"scenes": {"path": "scenes.json"}},
+    }
+    scene = {
+        "id": "scene",
+        "executor": "command",
+        "foreach": {"artifact": "scenes", "format": "json"},
+        "command": [
+            sys.executable,
+            "-c",
+            (
+                "import json, sys; from os import environ; from pathlib import Path; "
+                "item = json.loads(Path(environ['REEL_ITEM']).read_text())['id']; "
+                "Path(sys.argv[1]).open('a').write(item + '\\n'); "
+                "fix = environ.get('REEL_REVIEW_DEFECTS'); "
+                "assert not fix or json.loads(Path(fix).read_text())[0]['target'] == 'scene[two]'; "
+                "Path(environ['REEL_STAGING'], 'color').write_text('blue' if fix else 'red')"
+            ),
+            str(count),
+        ],
+        "produces": {"color": {"path": "color"}},
+    }
+    maker["needs_collections"] = ["color"]
+    final_command = maker["command"][2].partition("subprocess.run")[2]
+    maker["command"][2] = (
+        "import json, os, subprocess; from pathlib import Path; "
+        "paths = json.loads(os.environ['REEL_COLLECTIONS']); "
+        "item = json.loads(Path(paths['color']).read_text())['items'][1]; "
+        "color = Path(item['path']).read_text(); "
+        "subprocess.run"
+        + final_command.replace("'color=c=red:s=32x32:r=1'", "f'color=c={color}:s=32x32:r=1'")
+    )
+    write_pack(channel, [*stages, scene, scenes])
+    adapter.defects = lambda number: [
+        defect(target="scene[two]", status="open" if number == 1 else "resolved")
+    ]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    assert "Waiting for gate 'g3'" in tick.output
+    assert count.read_text().splitlines() == ["one", "two", "two"]
+    assert len(adapter.calls) == 2
+    shown = runner.invoke(main, ["gate", "show", "rain", "g3"])
+    assert "Review rounds: 1/4, reviews: 2/5, agent runs: 2/12" in shown.output
+    assert "Cross-review: clear" in shown.output
+
+
+def test_g3_requires_a_new_approval_when_final_or_its_evidence_changes(tmp_path, channel, video_review):
+    _, adapter = video_review
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    invoke(runner, "tick", "rain")
+    approve(runner, "g3")
+    original = invoke(runner, "gate", "show", "rain", "g3")
+    revision = next(
+        line.removeprefix("Revision: ") for line in original.splitlines() if line.startswith("Revision: ")
+    )
+
+    final = channel / "videos/rain/artifacts/final/final.mp4"
+    original_sheet = channel / "videos/rain/artifacts/extract/evidence/sheet-1.png"
+    sheet = original_sheet.read_bytes()
+    # An MP4 free box changes the final without changing the frames or review verdict.
+    with final.open("ab") as media:
+        media.write(b"\0\0\0\x08free")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert original_sheet.read_bytes() == sheet
+    assert len(adapter.calls) == 2
+    assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    stale = runner.invoke(main, ["approve", "rain", "g3", revision])
+    assert stale.exit_code != 0, stale.output
+    approve(runner, "g3")
+
+    evidence = channel / "videos/rain/artifacts/extract/evidence"
+    (evidence / "subtitles.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nRain falls.\n\n")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert len(adapter.calls) == 3
+
+
+def test_clone_rebuilds_evidence_without_launching_the_reviewer(tmp_path, channel, monkeypatch, video_review):
+    _, adapter = video_review
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    invoke(runner, "tick", "rain")
+    approve(runner, "g3")
+    expected = "videos/rain/artifacts/extract/evidence/sheet-1.png"
+    git(channel, "add", "--all")
+    assert expected not in git(channel, "ls-files").splitlines()
+    git(
+        channel, "-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit", "-m", "Save channel"
+    )
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "--", str(channel), str(clone))
+    assert not (clone / expected).exists()
+    monkeypatch.chdir(clone)
+
+    assert "Waiting for gate" not in invoke(runner, "tick", "rain")
+    assert (clone / expected).read_bytes() == (channel / expected).read_bytes()
+    assert "g3 (final): approved" in invoke(runner, "status", "rain")
+    assert len(adapter.calls) == 1
+
+
+def test_g3_escalates_open_defects_and_requires_explicit_acceptance(tmp_path, video_review):
+    _, adapter = video_review
+    adapter.defects = lambda number: [defect()]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "no_progress" in shown
+    assert "Blocking defect: [major] bad-frame at tile:1:1" in shown
+    assert "Review rounds: 1/4, reviews: 1/5, agent runs: 1/12" in shown
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    rejected = runner.invoke(main, ["approve", "rain", "g3", revision])
+    assert rejected.exit_code != 0
+    assert "--accept-defects" in rejected.output
+    invoke(
+        runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Frame checked manually."
+    )
+    assert "Accepted by owner:" in invoke(runner, "gate", "show", "rain", "g3")
+
+
+def test_g3_stops_after_five_reviews_and_four_repairs(tmp_path, channel, video_review):
+    stages, adapter = video_review
+    final = stages[1]
+    sequence = tmp_path / "final-sequence"
+    sequence.write_bytes(bytes(range(5)))
+    final["command"].append(str(sequence))
+    final["command"][2] += (
+        "; output = Path(os.environ['REEL_STAGING']) / 'final.mp4'; "
+        "import sys; sequence = Path(sys.argv[1]); numbers = sequence.read_bytes(); "
+        "output.open('ab').write(b'\\0\\0\\0\\x09free' + numbers[:1]); "
+        "sequence.write_bytes(numbers[1:])"
+    )
+    write_pack(channel, stages)
+    excerpts = ("Rain", "Rain falls", "falls.", "Rain falls.", "falls")
+
+    def verdict(number):
+        current = defect(location="narration:0-1000", excerpt=excerpts[number - 1])
+        current["severity"] = "blocker"
+        if number == 1:
+            return [current]
+        old = defect(location="narration:0-1000", excerpt=excerpts[number - 2], status="resolved")
+        old["severity"] = "blocker"
+        return [old, current]
+
+    adapter.defects = verdict
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "round_cap" in shown
+    assert "Review rounds: 4/4, reviews: 5/5, agent runs: 5/12" in shown
+    assert len(adapter.calls) == 5
+
+
+def test_codex_receives_a_local_image_and_keeps_the_gate_guard(tmp_path, monkeypatch, video_review):
+    fake_codex = tmp_path / "codex"
+    fake_codex.write_text(
+        f"""#!{sys.executable}
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+assert os.environ["REEL_IN_STAGE"] == "1"
+if sys.argv[-2:] == ["login", "status"]:
+    print("Logged in using ChatGPT")
+    sys.exit(0)
+assert sys.argv[-2:] == ["--", "-"]
+assert 'shell_environment_policy.set.REEL_IN_STAGE="1"' in sys.argv
+image, = [value.removeprefix("--image=") for value in sys.argv if value.startswith("--image=")]
+assert Path(image).read_bytes().startswith(b"\\x89PNG")
+for action in ("approve", "reject"):
+    arguments = [sys.executable, "-c", "from reel.cli import main; main()", action, "rain", "g3", "x"]
+    if action == "reject":
+        arguments.extend(("--note", "No"))
+    result = subprocess.run(arguments, capture_output=True, text=True, check=False)
+    assert result.returncode and "from inside a Reel stage" in result.stderr, result.stderr
+sys.stdin.read()
+Path("review.json").write_text('{{"defects":[]}}')
+"""
+    )
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", CodexAdapter())
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+
+
+def test_g3_counts_failed_judge_attempts_toward_twelve_agent_runs(tmp_path, channel, video_review):
+    _, adapter = video_review
+    adapter.exit_code = 7
+    set_max_retries(channel, 20)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    for _ in range(12):
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1
+        assert "exited with status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "run_cap" in shown
+    assert "Review rounds: 0/4, reviews: 0/5, agent runs: 12/12" in shown
+    assert len(adapter.calls) == 12
+
+
+def test_run_cap_stays_visible_if_foreach_repair_cannot_finish(tmp_path, channel, video_review):
+    stages, adapter = video_review
+    reviewer, maker, _ = stages
+    reviewer["rubric"]["targets"] = ["scenes"]
+    scenes = {
+        "id": "scenes",
+        "executor": "command",
+        "command": [
+            sys.executable,
+            "-c",
+            (
+                "import json; from pathlib import Path; from os import environ; "
+                "changed = 'REEL_REVIEW_DEFECTS' in environ; "
+                "items = [{'id': str(i), 'data': {'fix': changed}} for i in range(12)]; "
+                "Path(environ['REEL_STAGING'], 'scenes.json').write_text(json.dumps(items))"
+            ),
+        ],
+        "produces": {"scenes": {"path": "scenes.json"}},
+    }
+    scene = {
+        "id": "scene",
+        "executor": "agent",
+        "agent": "codex",
+        "model": "scene-maker",
+        "prompt": "review.md",
+        "foreach": {"artifact": "scenes", "format": "json"},
+        "produces": {"scene": {"path": "scene.md"}},
+    }
+    calls = []
+    judge = adapter.run
+
+    def make_or_judge(model, prompt, work, log, lock_fd, *, images=()):
+        if model == "scene-maker":
+            calls.append(model)
+            (work / "scene.md").write_text("A scene.\n")
+            return 0
+        return judge(model, prompt, work, log, lock_fd, images=images)
+
+    adapter.run = make_or_judge
+    adapter.defects = lambda number: [defect(target="scenes")]
+    maker["needs_collections"] = ["scene"]
+    write_pack(channel, [*stages, scene, scenes])
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert len(calls) == 12 + 11
+    assert len(adapter.calls) == 1
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "run_cap" in shown
+    assert "nothing to approve" in shown
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    invoke(runner, "reject", "rain", "g3", revision, "--note", "Finish scene repairs.")
+    adapter.defects = lambda number: []
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    assert len(calls) == 24
+    assert len(adapter.calls) == 2
+
+
+def test_reviewer_does_not_receive_extra_files_in_evidence(tmp_path, channel, video_review):
+    _, adapter = video_review
+    extractor = channel / "packs/demo/extract.py"
+    with extractor.open("a") as script:
+        script.write(
+            "from shutil import copyfile\n"
+            "copyfile(json.loads(os.environ['REEL_INPUTS'])['final'], "
+            "Path(os.environ['REEL_STAGING']) / 'evidence' / 'final.mp4')\n"
+        )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Expected only the indexed contact sheets and timed text" in failed.output
+    assert not adapter.calls
+
+
+def test_accept_defects_records_the_open_defect_shown_after_failed_re_review(tmp_path, channel, video_review):
+    stages, adapter = video_review
+    final = stages[1]
+    final["command"][2] += (
+        "; output = Path(os.environ['REEL_STAGING']) / 'final.mp4'; "
+        "output.open('ab').write(b'\\0\\0\\0\\x08free' if 'REEL_REVIEW_DEFECTS' in os.environ else b'')"
+    )
+    set_max_retries(channel, 0)
+    write_pack(channel, stages)
+    adapter.defects = lambda number: [defect()]
+    original_run = adapter.run
+
+    def fail_after_first_review(*args, **kwargs):
+        status = original_run(*args, **kwargs)
+        return 7 if len(adapter.calls) > 1 else status
+
+    adapter.run = fail_after_first_review
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "reviewer_failed" in shown
+    assert "Blocking defect: [major] bad-frame" in shown
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    invoke(
+        runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Frame checked manually."
+    )
+    approved = invoke(runner, "gate", "show", "rain", "g3")
+    assert "Accepted by owner: bad-frame '00:00.000'" in approved
+    assert "Blocking defect:" not in approved
+
+
+def test_identical_excerpts_at_different_cues_are_independent_defects(tmp_path, channel, video_review):
+    _, adapter = video_review
+    narration = channel / "packs/demo/narration.json"
+    narration.write_text(
+        '[{"start_ms":0,"end_ms":1000,"text":"Rain."},{"start_ms":1000,"end_ms":2000,"text":"Rain."}]\n'
+    )
+    adapter.defects = lambda number: [
+        defect(location="narration:0-1000", excerpt="Rain."),
+        defect(location="narration:1000-2000", excerpt="Rain."),
+    ]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "Blocking defect: [major] bad-frame at narration:0-1000" in shown
+    assert "Blocking defect: [major] bad-frame at narration:1000-2000" in shown
+
+
+def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
+    tmp_path, channel, video_review
+):
+    stages, adapter = video_review
+    reviewer, maker, _ = stages
+    reviewer["rubric"]["targets"] = ["scene"]
+    maker["needs"] = ["scene"]
+    scene = {
+        "id": "scene",
+        "executor": "agent",
+        "agent": "codex",
+        "model": "scene",
+        "prompt": "review.md",
+        "produces": {"scene": {"path": "scene.md"}},
+    }
+    set_max_retries(channel, 20)
+    write_pack(channel, [*stages, scene])
+    judge = adapter.run
+    scene_runs = []
+
+    def make_or_judge(model, prompt, work, log, lock_fd, *, images=()):
+        if model == "scene":
+            scene_runs.append(model)
+            if len(scene_runs) > 1:
+                return 7
+            (work / "scene.md").write_text("The original scene.\n")
+            return 0
+        return judge(model, prompt, work, log, lock_fd, images=images)
+
+    adapter.run = make_or_judge
+    adapter.defects = lambda number: [defect(target="scene")]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    for _ in range(11):
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1
+        assert "exited with status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    gate = invoke(runner, "gate", "show", "rain", "g3")
+    assert "run_cap" in gate
+    assert "nothing to approve" not in gate
+    revision = next(
+        line.removeprefix("Revision: ") for line in gate.splitlines() if line.startswith("Revision: ")
+    )
+    invoke(
+        runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Scene checked manually."
+    )
+    assert "Video 'rain' is complete" in invoke(runner, "tick", "rain")
+    assert len(scene_runs) == 12
+    assert len(adapter.calls) == 1

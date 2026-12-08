@@ -66,6 +66,7 @@ class ReviewRecord:
     # Hash of the last promoted review file, or None if no review was promoted.
     file: str | None
     accepted: tuple[DefectKey, ...] = ()
+    media: str | None = None
 
 
 def review_revision(
@@ -82,6 +83,8 @@ def review_revision(
         file = reviewed.file if reviewed is not None else None
         accepted = sorted(key.as_list() for key in reviewed.accepted) if reviewed is not None else []
         fields.append([file, accepted])
+        if isinstance(stage.review, list):
+            fields.append(reviewed.media if reviewed else None)
     return sha256(dumps(fields).encode()).hexdigest()
 
 
