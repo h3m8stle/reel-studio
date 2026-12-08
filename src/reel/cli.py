@@ -6,7 +6,7 @@ from click.core import Context
 from reel import __version__
 from reel.channel import ReelError, find_channel, init_channel
 from reel.cross_review import describe_cross_review
-from reel.gates import GateReview
+from reel.gates import GateReview, gate_text_artifacts
 from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
 from reel.positioning import approve_g1, read_active_g1_revision, read_g1_draft
@@ -156,9 +156,15 @@ def gate() -> None:
 @gate.command("show")
 @click.argument("video")
 @click.argument("gate_id", metavar="[GATE]", required=False)
-def show_pipeline_gate(video: str, gate_id: str | None) -> None:
+@click.option("--content", is_flag=True, help="Print the gated Markdown and plain-text artifacts.")
+def show_pipeline_gate(video: str, gate_id: str | None, content: bool) -> None:
     """Show the active gate or a gate by ID."""
-    show_review(show_gate(find_channel(), video, gate_id), detailed=True)
+    root = find_channel()
+    review = show_gate(root, video, gate_id)
+    show_review(review, detailed=True)
+    if content:
+        for name, text in gate_text_artifacts(root, review).items():
+            click.echo(f"\n--- {name} ---\n{text}")
 
 
 @main.command()

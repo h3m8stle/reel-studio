@@ -151,6 +151,24 @@ or rejection when the check definition and the snapshot's contents, declared pat
 and permission bits still match. Execution errors are tried again on eligible ticks.
 Run `reel check` to validate declarations without executing commands.
 
+## Run a science Short to G2
+
+In a channel with an approved G1 that supports sourced science explainers:
+
+```sh
+reel pack add science-shorts
+reel check
+reel new cold-glass --pipeline science-shorts.short --brief brief.md
+reel tick cold-glass
+reel gate show cold-glass g2 --content
+```
+
+The pack researches the brief first and writes a Short script in the language
+set by G1. The script has claim markers in its narration and a source entry for
+each marker. A blocking check validates those links. The reviewer checks whether
+each source actually supports its claim and whether the script fits G1.
+At G2, read the narration and follow the links before deciding on the script.
+
 ## Media artifacts
 
 Set `media: true` on every artifact produced by a media stage. Keep scripts and
@@ -193,6 +211,10 @@ within that pipeline. The gate covers all artifacts declared in that stage's
 promotes its artifacts. Use `reel status VIDEO` to see stage progress and all
 gate states. `reel gate show VIDEO [GATE]` shows the active gate by default or
 the gate you name, with its artifact paths and review revision when available.
+
+Use `reel gate show VIDEO [GATE] --content` to preview gated Markdown and
+plain-text files alongside the revision and cross-review. The preview is
+bounded. Open the printed artifact path for the complete file.
 
 Inspect the artifacts and pass the revision shown by `gate show` to
 `reel approve VIDEO GATE REVISION`. If you edit an artifact, run `gate show` again

@@ -2,7 +2,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps
+from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, fdopen, fstat
+from os import open as open_fd
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from typing import Literal
 
@@ -14,6 +17,7 @@ from reel.artifacts import (
     inspect_artifacts,
     missing_artifacts,
     official_paths,
+    require_no_symlink,
     snapshot_artifacts,
 )
 from reel.channel import Name, ReelError, StagePrerequisiteError
@@ -57,6 +61,31 @@ class GateReview:
     @property
     def is_active(self) -> bool:
         return self.status in {"waiting", "missing", "blocked"}
+
+
+def gate_text_artifacts(root: Path, review: GateReview) -> dict[str, str]:
+    """Read bounded Markdown and plain text from a gate's official artifacts."""
+    previews = {}
+    limit = 32 * 1024
+    for name, path in review.paths.items():
+        if path.suffix.lower() not in {".md", ".txt"}:
+            continue
+        require_no_symlink(root, path.relative_to(root))
+        try:
+            descriptor = open_fd(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        with fdopen(descriptor, "rb") as stream:
+            info = fstat(stream.fileno())
+            if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            data = stream.read(limit + 1)
+        content = data[:limit].decode("utf-8", errors="replace")
+        safe = "".join(char for char in content if char.isprintable() or char in "\n\t")
+        previews[name] = safe + (
+            "\n[Preview truncated. Open the artifact for the rest.]" if len(data) > limit else ""
+        )
+    return previews
 
 
 @dataclass(frozen=True)

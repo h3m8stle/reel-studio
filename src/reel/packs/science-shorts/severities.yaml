@@ -1,0 +1,7 @@
+severities:
+  unsupported-claim: blocker
+  factual-error: blocker
+  positioning-mismatch: major
+  unclear-script: major
+  typo: minor
+required: [sources]
