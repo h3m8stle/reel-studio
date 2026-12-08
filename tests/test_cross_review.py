@@ -330,6 +330,9 @@ def add_command_stage(stages, stage_id, artifact, path):
         ("unattached", "Review stage 'check-script' is not named by any stage's review"),
         ("not_reviewing", "Review stage 'check-script' must read an artifact of stage 'write'"),
         ("command_reviewer", "Review stage 'check-script' has no rubric"),
+        ("foreach_maker", "Reviewed stage 'write' cannot use foreach or needs_collections"),
+        ("collection_maker", "Reviewed stage 'write' cannot use foreach or needs_collections"),
+        ("collection_reviewer", "Review stage 'check-script' cannot use foreach or needs_collections"),
     ],
 )
 def test_check_rejects_invalid_reviews(channel, review_pack, change, message):
@@ -359,6 +362,23 @@ def test_check_rejects_invalid_reviews(channel, review_pack, change, message):
         del maker["review"]
     elif change == "not_reviewing":
         reviewer["needs"] = ["brief"]
+    elif change == "foreach_maker":
+        add_command_stage(stages, "plan", "scenes", "scenes.yaml")
+        maker["needs"].remove("scenes")
+        maker["foreach"] = {"artifact": "scenes", "format": "yaml"}
+    elif change in {"collection_maker", "collection_reviewer"}:
+        add_command_stage(stages, "plan", "scenes", "scenes.yaml")
+        stages.insert(
+            1,
+            {
+                "id": "render",
+                "executor": "command",
+                "command": ["true"],
+                "foreach": {"artifact": "scenes", "format": "yaml"},
+                "produces": {"clip": {"path": "clip.txt"}},
+            },
+        )
+        (maker if change == "collection_maker" else reviewer)["needs_collections"] = ["clip"]
     else:
         stages[1] = {
             "id": "check-script",
@@ -1297,3 +1317,64 @@ def test_reject_reviews_identical_output_again_with_the_owner_note(channel, tmp_
     assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer"]
     assert f"Owner's rejection note:\n{note}" in adapter.reviews[-1].prompt
     assert "Cross-review: clear" in gate_output(runner)
+
+
+def test_retry_item_survives_a_review_round_in_the_same_tick(channel, tmp_path, review_pack, adapter):
+    # A reviewed stage cannot use foreach or collections, but it can build on a
+    # stage that does. A round walks the pipeline again; the retry runs once.
+    (review_pack / "scenes.yaml").write_text("- {id: intro, data: {}}\n- {id: end, data: {}}\n")
+    (review_pack / "render.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "item = json.loads(Path(os.environ['REEL_ITEM']).read_text())['id']\n"
+        "with Path('render-log').open('a') as log: log.write(item + '\\n')\n"
+        "if Path('fail-' + item).exists(): raise SystemExit('render unavailable')\n"
+        "(Path(os.environ['REEL_STAGING']) / 'clip.txt').write_text(item)\n"
+    )
+    scenes = [
+        {
+            "id": "plan",
+            "executor": "command",
+            "command": ["sh", "-c", 'cp scenes.yaml "$REEL_STAGING/scenes.yaml"'],
+            "uses": ["scenes.yaml"],
+            "produces": {"scene-list": {"path": "scenes.yaml"}},
+        },
+        {
+            "id": "render",
+            "executor": "command",
+            "command": ["python3", "render.py"],
+            "uses": ["render.py"],
+            "foreach": {"artifact": "scene-list", "format": "yaml"},
+            "produces": {"clip": {"path": "clip.txt"}},
+        },
+        {
+            "id": "cut",
+            "executor": "command",
+            "command": ["sh", "-c", 'echo "$REEL_COLLECTIONS" > "$REEL_STAGING/cut.txt"'],
+            "needs_collections": ["clip"],
+            "produces": {"cut": {"path": "cut.txt"}},
+        },
+    ]
+    maker = maker_stage()
+    maker["needs"].append("cut")
+    write_pack(channel, [*scenes, maker, reviewer_stage(), finish_stage()])
+    set_max_retries(channel, 0)
+    adapter.drafts = ["A script about rain.\n", "A script about storms.\n"]
+    adapter.review_for = lambda number, copies: {
+        "defects": [defect(status="open" if number == 1 else "resolved")]
+    }
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    fault = review_pack / "fail-end"
+    fault.touch()
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "render[end]: failed (1/1; retries exhausted)" in failed.output
+    fault.unlink()
+
+    result = runner.invoke(main, ["tick", "rain", "--retry-item", "render[end]"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'script-review'" in result.output
+    assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"]
+    assert (review_pack / "render-log").read_text().splitlines() == ["intro", "end", "end"]
+    assert cross_review(channel).rounds == 1

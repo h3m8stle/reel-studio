@@ -16,8 +16,8 @@ from tempfile import mkdtemp
 from pydantic import ValidationError
 
 from reel.artifacts import artifact_hashes, discard_artifacts, official_paths, require_no_symlink
-from reel.channel import ReelError
-from reel.pipeline import ResolvedPipeline, StrictModel, relative_path
+from reel.channel import NAME_ADAPTER, ReelError
+from reel.pipeline import ResolvedPipeline, Stage, StrictModel, relative_path
 from reel.storage import write_atomically
 
 
@@ -26,6 +26,8 @@ class GuardedArtifact(StrictModel):
     # None for the brief, which no stage produces.
     stage: str | None
     media: bool
+    # The item of a foreach stage this artifact belongs to; None for a single artifact.
+    item: str | None = None
 
 
 class GuardManifest(StrictModel):
@@ -81,13 +83,48 @@ class OfficialArtifactsChangedError(ReelError):
         super().__init__(" ".join(sentences))
 
 
-def guarded_artifacts(pipeline: ResolvedPipeline) -> tuple[GuardedArtifact, ...]:
+def item_ids(video: Path, stage: Stage, known: Iterable[str]) -> list[str]:
+    """Every item whose official artifacts a foreach stage may hold.
+
+    The items on disk include the ones a changed foreach source retired, whose
+    old results the harness keeps (ADR-0009). The recorded items add the ones
+    whose directory is gone. An item no one has run yet has nothing to guard:
+    its first run replaces whatever an agent put there.
+    """
+    found = set(known)
+    items = video / "artifacts" / stage.id / "items"
+    if items.is_dir() and not items.is_symlink():
+        for entry in items.iterdir():
+            try:
+                found.add(NAME_ADAPTER.validate_python(entry.name))
+            except ValidationError:
+                continue
+    return sorted(found)
+
+
+def guarded_artifacts(
+    pipeline: ResolvedPipeline, video: Path, known_items: Mapping[str, Iterable[str]]
+) -> tuple[GuardedArtifact, ...]:
+    """List what an agent stage may read but not change, as of this moment.
+
+    A foreach stage keeps one set of artifacts per item under `items/<id>/`
+    (ADR-0009), so its list depends on the items it has now.
+    """
     guarded = [GuardedArtifact(path="brief.md", stage=None, media=False)]
     for stage in pipeline.stages:
-        guarded.extend(
-            GuardedArtifact(path=path.as_posix(), stage=stage.id, media=stage.produces[name].media)
-            for name, path in official_paths(stage).items()
-        )
+        if stage.foreach is None:
+            guarded.extend(
+                GuardedArtifact(path=path.as_posix(), stage=stage.id, media=stage.produces[name].media)
+                for name, path in official_paths(stage).items()
+            )
+            continue
+        for item in item_ids(video, stage, known_items.get(stage.id, ())):
+            guarded.extend(
+                GuardedArtifact(
+                    path=path.as_posix(), stage=stage.id, media=stage.produces[name].media, item=item
+                )
+                for name, path in official_paths(stage, item).items()
+            )
     return tuple(guarded)
 
 
@@ -194,7 +231,10 @@ class ArtifactGuard:
         manifest = GuardManifest(
             artifacts=artifacts, hashes={path.as_posix(): value for path, value in hashes.items()}
         )
-        snapshot = GuardSnapshot(artifacts, hashes, copies, manifest.model_dump_json().encode())
+        # A single artifact has no item; leaving the field out keeps the journal format of #53.
+        single = {index: {"item"} for index, artifact in enumerate(artifacts) if artifact.item is None}
+        contents = manifest.model_dump_json(exclude={"artifacts": single})
+        snapshot = GuardSnapshot(artifacts, hashes, copies, contents.encode())
         self.write_journal(snapshot)
         return snapshot
 

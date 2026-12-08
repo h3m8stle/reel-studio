@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -48,6 +48,20 @@ class UniqueKeysLoader(yaml.SafeLoader):
         super().flatten_mapping(node)
 
 
+class ItemsLoader(UniqueKeysLoader):
+    """Safe YAML without anchors or aliases, so a small file cannot expand into a huge one."""
+
+    def fetch_anchor(self) -> None:
+        raise yaml.YAMLError("YAML anchors and aliases are not allowed.")
+
+    def fetch_alias(self) -> None:
+        raise yaml.YAMLError("YAML anchors and aliases are not allowed.")
+
+
+def load_items_yaml(contents: str) -> object:
+    return yaml.load(contents, Loader=ItemsLoader)
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -61,7 +75,7 @@ class Config(StrictModel):
     def parse(cls, contents: bytes, path: Path) -> Self:
         try:
             # Use the same safe constructors as safe_load while rejecting duplicate keys.
-            data: object = yaml.load(contents.decode("utf-8"), Loader=UniqueKeysLoader)
+            data = yaml.load(contents.decode("utf-8"), Loader=UniqueKeysLoader)
             return cls.model_validate(data)
         except (ValueError, yaml.YAMLError) as error:
             raise ReelError(f"Invalid configuration in {path}: {error}") from error
@@ -129,6 +143,11 @@ class Artifact(StrictModel):
     media: bool = False
 
 
+class Foreach(StrictModel):
+    artifact: Name
+    format: Literal["yaml", "json"]
+
+
 class StageDefinition(StrictModel):
     id: Name
     gate: Name | None = None
@@ -136,6 +155,8 @@ class StageDefinition(StrictModel):
     review: Name | None = None
     uses: list[str] = Field(default_factory=list)
     needs: list[Name] = Field(default_factory=list)
+    needs_collections: list[Name] = Field(default_factory=list)
+    foreach: Foreach | None = None
     params: list[Name] = Field(default_factory=list)
     produces: dict[Name, Artifact] = Field(min_length=1)
 
@@ -211,6 +232,16 @@ def validate_rubric(pack_dir: Path, stage: AgentStage, rubric: ReviewRubric) -> 
         raise ReelError(
             f"Review stage {stage.id!r} has no severities table in {rubric.severities!r}: {error}"
         ) from error
+
+
+def reject_foreach_reviews(stages: Iterable[Stage]) -> None:
+    """Refuse cross-review around foreach: a review judges single artifacts, not items or collections."""
+    for stage in stages:
+        if (stage.review is not None or is_review_stage(stage)) and (
+            stage.foreach or stage.needs_collections
+        ):
+            role = "Review stage" if is_review_stage(stage) else "Reviewed stage"
+            raise ReelError(f"{role} {stage.id!r} cannot use foreach or needs_collections.")
 
 
 def validate_reviews(stages: dict[str, Stage], producers: dict[str, str]) -> dict[str, str]:
@@ -315,17 +346,31 @@ class Pipeline(StrictModel):
                     raise ReelError(f"Stage {stage.id!r} has overlapping artifact paths: {path}")
                 output_paths.append(normalized)
 
+        reject_foreach_reviews(self.stages)
         sorter: TopologicalSorter[str] = TopologicalSorter()
         for stage in self.stages:
             dependencies = []
-            for name in stage.needs:
-                if name == "brief":
+            source = stage.foreach.artifact if stage.foreach else None
+            if source and (source in stage.needs or source == "brief" or stage.needs_collections):
+                raise ReelError(
+                    f"Stage {stage.id!r} requires a separate foreach source and cannot consume collections."
+                )
+            inputs = [(name, False) for name in stage.needs]
+            inputs.extend((name, True) for name in stage.needs_collections)
+            if source:
+                inputs.append((source, False))
+            for name, collection in inputs:
+                if name == "brief" and not collection:
                     continue
                 if name not in producers:
                     raise ReelError(f"Stage {stage.id!r} needs unknown artifact {name!r}.")
                 producer = stages[producers[name]]
-                if isinstance(stage, AgentStage) and producer.produces[name].media:
-                    raise ReelError(f"Agent stage {stage.id!r} cannot use media artifact {name!r}.")
+                if collection != (producer.foreach is not None):
+                    expected = "a collection" if collection else "a single artifact"
+                    raise ReelError(f"Stage {stage.id!r} needs {name!r} to be {expected}.")
+                if producer.produces[name].media and (name == source or isinstance(stage, AgentStage)):
+                    owner = "Agent stage" if isinstance(stage, AgentStage) else "Foreach stage"
+                    raise ReelError(f"{owner} {stage.id!r} cannot use media artifact {name!r}.")
                 if is_review_stage(producer):
                     # An approved gate freezes its review, so nothing may build on it (ADR-0017).
                     raise ReelError(

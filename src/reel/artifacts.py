@@ -39,8 +39,11 @@ def artifact_hashes(path: Path) -> ArtifactHashes:
     )
 
 
-def official_paths(stage: Stage) -> dict[str, Path]:
-    return {name: Path("artifacts", stage.id, artifact.path) for name, artifact in stage.produces.items()}
+def official_paths(stage: Stage, item: str | None = None) -> dict[str, Path]:
+    directory = Path("artifacts", stage.id)
+    if item is not None:
+        directory = directory / "items" / item
+    return {name: directory / artifact.path for name, artifact in stage.produces.items()}
 
 
 def require_no_symlink(video: Path, relative: Path) -> None:
@@ -133,21 +136,36 @@ def entry_identity(path: Path) -> tuple[str, int, int]:
 class Promotion:
     video: Path
     stage_id: str
+    item: str | None = None
 
     @property
     def destination(self) -> Path:
-        return self.video / "artifacts" / self.stage_id
+        directory = self.video / "artifacts" / self.stage_id
+        return directory if self.item is None else directory / "items" / self.item
 
     @property
     def journal(self) -> Path:
-        return self.video / ".staging" / f"promotion-{self.stage_id}"
+        directory = self.video / ".staging"
+        if self.item is not None:
+            return directory / "item-promotions" / self.stage_id / self.item
+        return directory / f"promotion-{self.stage_id}"
+
+    @property
+    def label(self) -> str:
+        return f"stage {self.stage_id!r}" + ("" if self.item is None else f" item {self.item!r}")
+
+    def validate_paths(self) -> None:
+        for path in (self.destination, self.journal):
+            missing_artifacts(self.video, (path.relative_to(self.video),))
 
     def install(self, directory: Path) -> None:
         destination = self.destination
-        if destination.parent.is_symlink() or destination.is_symlink():
-            raise ReelError(f"Official directory for stage {self.stage_id!r} must not use a symbolic link.")
-        destination.parent.mkdir(exist_ok=True)
-        self.journal.mkdir()
+        try:
+            self.validate_paths()
+        except ReelError as error:
+            raise ReelError(f"Official directory for {self.label} must not use a symbolic link.") from error
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        self.journal.mkdir(parents=True)
         candidate = self.journal / "candidate"
         directory.rename(candidate)
         # Until this marker exists, no official files have been moved.
@@ -157,11 +175,17 @@ class Promotion:
         candidate.rename(destination)
 
     def recover(self, *, committed: bool) -> None:
+        paths = (self.journal, self.destination)
+        if not any(path.exists() or path.is_symlink() for path in paths):
+            # Most items have nothing to recover; skip checking every path of each.
+            return
+        try:
+            self.validate_paths()
+        except ReelError as error:
+            raise ReelError(f"Cannot recover {self.label} through a symbolic link.") from error
         if not self.journal.exists():
             return
         destination = self.destination
-        if self.journal.is_symlink() or destination.parent.is_symlink() or destination.is_symlink():
-            raise ReelError(f"Cannot recover stage {self.stage_id!r} through a symbolic link.")
         ready = self.journal / "ready"
         if ready.exists() and not committed:
             candidate = self.journal / "candidate"

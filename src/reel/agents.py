@@ -155,14 +155,20 @@ def agent_prompt(
     previous: RejectedOutput | None,
     reviewed: ReviewedOutput | None = None,
     review_task: ReviewTask | None = None,
+    item: Path | None = None,
+    collections: dict[str, str] | None = None,
 ) -> str:
-    context = {
+    context: dict[str, object] = {
         "stage": stage.id,
         "inputs": {name: str(path) for name, path in inputs.items()},
         "uses": {name: str(path) for name, path in used_files.items()},
         "params": params,
         "outputs": {name: artifact.path for name, artifact in stage.produces.items()},
     }
+    if item is not None:
+        context["item"] = str(item)
+    if collections:
+        context["collections"] = collections
     review = ""
     if stage.rubric is not None and review_task is not None:
         context["rubric"] = {
