@@ -86,7 +86,7 @@ ESCALATION_TEXT: dict[Escalation, str] = {
 
 
 class DefectKey(StrictModel):
-    """A defect as the owner accepts it: by code and whitespace-normalised excerpt."""
+    """A text defect, identified by code and whitespace-normalised excerpt."""
 
     code: str
     excerpt: str
@@ -95,13 +95,26 @@ class DefectKey(StrictModel):
         return [self.code, self.excerpt]
 
 
+class VideoDefectKey(DefectKey):
+    """A video defect adds the location of its evidence and the repair target."""
+
+    location: str
+    target: str
+
+    def as_list(self) -> list[str]:
+        return [*super().as_list(), self.location, self.target]
+
+
+type AcceptedDefectKey = DefectKey | VideoDefectKey
+
+
 class Acceptance(StrictModel):
     """An owner's `reel approve --accept-defects`, kept with the revision it approved."""
 
     revision: str
     reason: str
     escalation: Escalation | None
-    defects: list[DefectKey] = Field(default_factory=list)
+    defects: list[AcceptedDefectKey] = Field(default_factory=list)
 
 
 class InvalidReviewError(ReelError):
@@ -133,9 +146,11 @@ class Defect:
             raise InvalidReviewError(f"The review file has an invalid target {self.target!r}.")
         return match[1], match[2]
 
-    @property
-    def key(self) -> DefectKey:
-        return DefectKey(code=self.code, excerpt=normalize_whitespace(self.excerpt))
+    def key(self, *, video: bool) -> AcceptedDefectKey:
+        excerpt = normalize_whitespace(self.excerpt)
+        if video:
+            return VideoDefectKey(code=self.code, excerpt=excerpt, location=self.location, target=self.target)
+        return DefectKey(code=self.code, excerpt=excerpt)
 
     @property
     def blocking(self) -> bool:
@@ -168,6 +183,8 @@ class CrossReviewState(StrictModel):
     runs: int = Field(default=0, ge=0)
     # Video-only metadata; text reviews keep their existing state and revision.
     media_revision: Sha256Hex | None = None
+    # Explicit owner escalation can offer unreviewed media without reusing an old review file.
+    waived_media_revision: Sha256Hex | None = None
     reviews: int | None = Field(default=None, ge=0)
     approved_counts: ReviewCounts | None = None
     pending_defects: tuple[Defect, ...] | None = None
@@ -183,8 +200,8 @@ class CrossReviewState(StrictModel):
     acceptances: list[Acceptance] = Field(default_factory=list)
 
     @property
-    def accepted(self) -> tuple[DefectKey, ...]:
-        keys = {(key.code, key.excerpt): key for item in self.acceptances for key in item.defects}
+    def accepted(self) -> tuple[AcceptedDefectKey, ...]:
+        keys = {tuple(key.as_list()): key for item in self.acceptances for key in item.defects}
         return tuple(keys[name] for name in sorted(keys))
 
     def reset_cycle(self) -> None:
@@ -208,7 +225,7 @@ class Review:
     defects: tuple[Defect, ...]
     cannot_judge: tuple[str, ...]
     # Defects the owner accepted on an earlier revision; they no longer block.
-    accepted: tuple[DefectKey, ...] = ()
+    accepted: tuple[AcceptedDefectKey, ...] = ()
     video: bool = False
 
     @property
@@ -217,7 +234,11 @@ class Review:
 
     @property
     def blocking(self) -> tuple[Defect, ...]:
-        return tuple(defect for defect in self.defects if defect.blocking and defect.key not in self.accepted)
+        return tuple(
+            defect
+            for defect in self.defects
+            if defect.blocking and defect.key(video=self.video) not in self.accepted
+        )
 
     @property
     def minor(self) -> tuple[Defect, ...]:
@@ -558,7 +579,8 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
     lines.extend(f"Cannot judge: {item}" for item in summary.cannot_judge)
     for acceptance in summary.accepted:
         for key in acceptance.defects:
-            lines.append(f"Accepted by owner: {key.code} {key.excerpt!r} ({acceptance.reason})")
+            scope = f" at {key.location} (target: {key.target})" if isinstance(key, VideoDefectKey) else ""
+            lines.append(f"Accepted by owner: {key.code} {key.excerpt!r}{scope} ({acceptance.reason})")
         if not acceptance.defects:
             lines.append(f"Accepted by owner: {acceptance.escalation} ({acceptance.reason})")
     return lines

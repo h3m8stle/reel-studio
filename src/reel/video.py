@@ -55,10 +55,10 @@ from reel.cross_review import (
     MAX_REVIEWS,
     MAX_RUNS,
     Acceptance,
+    AcceptedDefectKey,
     CrossReviewState,
     CrossReviewSummary,
     Defect,
-    DefectKey,
     Escalation,
     Review,
     ReviewCounts,
@@ -191,7 +191,13 @@ class VideoState(StrictModel):
             if gate.cross_review is not None:
                 unset_review = {
                     field
-                    for field in ("media_revision", "reviews", "approved_counts", "pending_defects")
+                    for field in (
+                        "media_revision",
+                        "waived_media_revision",
+                        "reviews",
+                        "approved_counts",
+                        "pending_defects",
+                    )
                     if getattr(gate.cross_review, field) is None
                 }
                 if not gate.cross_review.repair_promoted:
@@ -414,8 +420,16 @@ def stage_gate_review(
         review_clear = review_clear and media_current
         if not media_current:
             current = False
+    record = gate_record(state, stage)
     capped = run_capped(state, stage, current=current)
     retained = capped and video_cap_retains_review(state, stage) and media_current
+    approval_block = None
+    if video_repair_needs_rejection(stage, record):
+        approval_block = "The promoted video repair has no successful review"
+    elif capped and not retained:
+        approval_block = (
+            f"The cap of agent runs was reached before stage {stage.id!r} made anything to review"
+        )
     return review_gate(
         video,
         stage,
@@ -425,7 +439,7 @@ def stage_gate_review(
         downstream_started=downstream_started,
         current=current or retained,
         reviewed=reviewed,
-        run_capped=capped and not retained,
+        approval_block=approval_block,
     )
 
 
@@ -442,6 +456,15 @@ def run_capped(state: VideoState, stage: Stage, *, current: bool) -> bool:
         state.stages[stage.id].status != "complete"
         or not current
         or (isinstance(stage.review, list) and record.round_pending)
+    )
+
+
+def video_repair_needs_rejection(stage: Stage, record: CrossReviewState | None) -> bool:
+    return (
+        isinstance(stage.review, list)
+        and record is not None
+        and record.repair_promoted
+        and record.escalation is not None
     )
 
 
@@ -473,9 +496,11 @@ def recorded_review(state: VideoState, stage: Stage) -> ReviewRecord | None:
     gate = state.gates.get(stage.gate) if stage.gate is not None else None
     record = gate.cross_review if gate is not None else None
     file = next(iter(state.stages[stage.reviewer].artifacts.values()), None)
-    return ReviewRecord(
-        file, record.accepted if record is not None else (), record.media_revision if record else None
-    )
+    if record is None:
+        return ReviewRecord(file)
+    if record.waived_media_revision is not None:
+        return ReviewRecord(None, record.accepted, record.waived_media_revision)
+    return ReviewRecord(file, record.accepted, record.media_revision)
 
 
 def video_review_media(video: Path, pipeline: ResolvedPipeline, maker: Stage) -> str | None:
@@ -545,7 +570,7 @@ def official_review(
     pack_dir: Path,
     state: VideoState,
     reviewer: Stage,
-    accepted: tuple[DefectKey, ...] = (),
+    accepted: tuple[AcceptedDefectKey, ...] = (),
     *,
     frozen: bool = False,
 ) -> tuple[Review, RubricSeverities]:
@@ -1205,7 +1230,7 @@ def inspect_pipeline(
             isinstance(gated.review, list)
             and record is not None
             and record.round_pending
-            and record.escalation == "run_cap"
+            and (record.escalation == "run_cap" or video_repair_needs_rejection(gated, record))
             and not any(earlier.is_active for earlier in gates)
         )
         review = stage_gate_review(
@@ -1626,7 +1651,7 @@ def review_acceptance(
         return None
     if stage.reviewer is None or record is None or escalation is None:
         raise ReelError(f"Gate {gate!r} has no review issues to accept. Approve without --accept-defects.")
-    defects: list[DefectKey] = []
+    defects: list[AcceptedDefectKey] = []
     reviewer = review_stage_of(pipeline, stage)
     video_review = isinstance(stage.review, list)
     if status.stages[reviewer.id].status == "complete" or (
@@ -1635,8 +1660,9 @@ def review_acceptance(
         review, _ = official_review(
             video, pipeline.pack_dir, state, reviewer, record.accepted, frozen=video_review
         )
-        keys = {(defect.key.code, defect.key.excerpt): defect.key for defect in review.blocking}
-        defects = [keys[name] for name in sorted(keys)]
+        keys = [defect.key(video=video_review) for defect in review.blocking]
+        unique = {tuple(key.as_list()): key for key in keys}
+        defects = [unique[name] for name in sorted(unique)]
     return Acceptance(revision="", reason=accept_reason, escalation=escalation, defects=defects)
 
 
@@ -1932,7 +1958,7 @@ def run_pipeline_pass(
             if maker is None:
                 raise ReelError(f"Stage {stage.id!r} retries exhausted: {progress.error}")
             # A reviewer that keeps failing never passes; the owner decides at the gate.
-            escalate(video, state, maker, "reviewer_failed")
+            escalate_reviewer(video, pipeline, state, maker, "reviewer_failed")
         record = cross_review_record(state, cycle_stage) if cycle_stage is not None else None
         if (
             action == "run"
@@ -1941,11 +1967,8 @@ def run_pipeline_pass(
             and (record.runs >= MAX_RUNS or (record.reviews or 0) >= MAX_REVIEWS)
         ):
             if maker is not None:
-                if isinstance(maker.review, list):
-                    record.media_revision = video_review_media(video, pipeline, maker)
-                    record.finish_repair()
                 reason: Escalation = "run_cap" if record.runs >= MAX_RUNS else "round_cap"
-                escalate(video, state, maker, reason)
+                escalate_reviewer(video, pipeline, state, maker, reason)
                 action = "capped"
             elif record.round_pending and current and not missing and progress.artifacts:
                 # Failed maker runs promote nothing, so the official outputs are still
@@ -1968,6 +1991,7 @@ def run_pipeline_pass(
         if action == "run":
             defects: tuple[Defect, ...] = ()
             review_task = None
+            review_media = None
             if video_repair is not None:
                 defects = video_repair.defects.get(stage.id, ())
                 video_repair.count_agent(stage, video, state)
@@ -1982,7 +2006,7 @@ def run_pipeline_pass(
                     record.runs += 1
                 record.escalation = None
                 if maker is not None and isinstance(maker.review, list):
-                    record.media_revision = video_review_media(video, pipeline, maker)
+                    review_media = video_review_media(video, pipeline, maker)
                     if record.reviews is None:
                         record.reviews = 0
             if progress.status == "complete":
@@ -2041,6 +2065,8 @@ def run_pipeline_pass(
                 # The rerun a text review asked for is done.
                 record.finish_repair()
             elif record is not None and maker is not None and isinstance(maker.review, list):
+                record.media_revision = review_media
+                record.waived_media_revision = None
                 record.finish_repair()
                 record.reviews = (record.reviews or 0) + 1
             state.save(video)
@@ -2117,7 +2143,8 @@ def cross_review_inputs(
                 f"so the stage is reviewed afresh: {error}"
             )
             record.triggered_by = None
-            record.finish_repair()
+            if maker is None or not isinstance(maker.review, list):
+                record.finish_repair()
     if maker is None:
         return (previous_review.blocking if previous_review is not None else ()), None
     if not isinstance(stage, AgentStage):
@@ -2147,6 +2174,21 @@ def owner_note(gate: GateState | None) -> str | None:
 def escalate(video: Path, state: VideoState, maker: Stage, reason: Escalation | None) -> None:
     record = cross_review_record(state, maker)
     if record.escalation != reason:
+        record.escalation = reason
+        state.save(video)
+
+
+def escalate_reviewer(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage, reason: Escalation
+) -> None:
+    record = cross_review_record(state, maker)
+    waived = None
+    if isinstance(maker.review, list) and not record.repair_promoted:
+        media = video_review_media(video, pipeline, maker)
+        if media != record.media_revision:
+            waived = media
+    if record.escalation != reason or record.waived_media_revision != waived:
+        record.waived_media_revision = waived
         record.escalation = reason
         state.save(video)
 

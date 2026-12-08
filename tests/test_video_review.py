@@ -380,6 +380,14 @@ def test_g3_counts_failed_judge_attempts_toward_twelve_agent_runs(tmp_path, chan
     assert "run_cap" in shown
     assert "Review rounds: 0/4, reviews: 0/5, agent runs: 12/12" in shown
     assert len(adapter.calls) == 12
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    invoke(
+        runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Video checked manually."
+    )
+    assert "Video 'rain' is complete" in invoke(runner, "tick", "rain")
+    assert len(adapter.calls) == 12
 
 
 def test_run_cap_stays_visible_if_foreach_repair_cannot_finish(tmp_path, channel, video_review):
@@ -460,14 +468,23 @@ def test_reviewer_does_not_receive_extra_files_in_evidence(tmp_path, channel, vi
     assert not adapter.calls
 
 
-def test_accept_defects_records_the_open_defect_shown_after_failed_re_review(tmp_path, channel, video_review):
+@pytest.mark.parametrize(
+    ("retries", "failures", "escalation"),
+    [
+        (0, 1, "reviewer_failed"),
+        (20, 11, "run_cap"),
+    ],
+)
+def test_g3_cannot_approve_promoted_repair_until_reviewed(
+    tmp_path, channel, video_review, retries, failures, escalation
+):
     stages, adapter = video_review
     final = stages[1]
     final["command"][2] += (
         "; output = Path(os.environ['REEL_STAGING']) / 'final.mp4'; "
         "output.open('ab').write(b'\\0\\0\\0\\x08free' if 'REEL_REVIEW_DEFECTS' in os.environ else b'')"
     )
-    set_max_retries(channel, 0)
+    set_max_retries(channel, retries)
     write_pack(channel, stages)
     adapter.defects = lambda number: [defect()]
     original_run = adapter.run
@@ -479,22 +496,29 @@ def test_accept_defects_records_the_open_defect_shown_after_failed_re_review(tmp
     adapter.run = fail_after_first_review
     runner = CliRunner()
     start_video(tmp_path, runner)
-    failed = runner.invoke(main, ["tick", "rain"])
-    assert failed.exit_code == 1
-    assert "status 7" in failed.output
+    for _ in range(failures):
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1
+        assert "status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
     shown = invoke(runner, "gate", "show", "rain", "g3")
-    assert "reviewer_failed" in shown
+    assert escalation in shown
     assert "Blocking defect: [major] bad-frame" in shown
     revision = next(
         line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
     )
-    invoke(
-        runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Frame checked manually."
+    denied = runner.invoke(
+        main, ["approve", "rain", "g3", revision, "--accept-defects", "--reason", "Checked."]
     )
-    approved = invoke(runner, "gate", "show", "rain", "g3")
-    assert "Accepted by owner: bad-frame '00:00.000'" in approved
-    assert "Blocking defect:" not in approved
+    assert denied.exit_code == 1, denied.output
+    assert "nothing to approve" in denied.output
+    assert "promoted video repair has no successful review" in denied.output
+    invoke(runner, "reject", "rain", "g3", revision, "--note", "Review the repaired final.")
+    adapter.run = original_run
+    adapter.defects = lambda number: []
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
 
 
 def test_identical_excerpts_at_different_cues_are_independent_defects(tmp_path, channel, video_review):
@@ -565,3 +589,57 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
     assert "Video 'rain' is complete" in invoke(runner, "tick", "rain")
     assert len(scene_runs) == 12
     assert len(adapter.calls) == 1
+
+
+@pytest.mark.parametrize("changed", ["location", "target", "same"])
+def test_video_acceptance_applies_only_to_the_accepted_anchor_and_target(
+    tmp_path, channel, video_review, changed
+):
+    stages, adapter = video_review
+    reviewer, maker, _ = stages
+    reviewer["rubric"]["targets"] = ["final", "prep"]
+    maker["needs"] = ["prep"]
+    prep = {
+        "id": "prep",
+        "executor": "command",
+        "command": ["sh", "-c", 'echo prep > "$REEL_STAGING/prep.md"'],
+        "produces": {"prep": {"path": "prep.md"}},
+    }
+    write_pack(channel, [*stages, prep])
+    narration = channel / "packs/demo/narration.json"
+    narration.write_text(
+        '[{"start_ms":0,"end_ms":1000,"text":"Rain."},{"start_ms":1000,"end_ms":2000,"text":"Rain."}]\n'
+    )
+    adapter.defects = lambda number: [defect(location="narration:0-1000", excerpt="Rain.")]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    invoke(runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "First cue checked.")
+
+    candidate = defect(
+        location="narration:1000-2000" if changed == "location" else "narration:0-1000",
+        excerpt="Rain.",
+        target="prep" if changed == "target" else "final",
+    )
+    adapter.defects = lambda number: [candidate]
+    evidence = channel / "videos/rain/artifacts/extract/evidence/subtitles.srt"
+    with evidence.open("a") as stream:
+        stream.write("\n")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    if changed == "same":
+        assert "Cross-review: clear" in shown
+        approve(runner, "g3")
+    else:
+        assert f"Blocking defect: [major] bad-frame at {candidate['location']}" in shown
+        assert f"(target: {candidate['target']})" in shown
+        new_revision = next(
+            line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+        )
+        denied = runner.invoke(main, ["approve", "rain", "g3", new_revision])
+        assert denied.exit_code == 1, denied.output
+        assert "--accept-defects" in denied.output

@@ -81,7 +81,8 @@ When a limit trips, the gate opens as `waiting` with the open defects and the re
 (`round_cap`, `run_cap`, `no_progress`, `cannot_judge`, `reviewer_failed`). No new video
 status is added. The owner either rejects with a note, which resets the loop, or runs
 `reel approve --accept-defects --reason "..."`, which records the accepted defects, each
-keyed by code and excerpt, against the revision approved. On a later revision the same
+keyed by code and excerpt (plus location and target for video), against the revision
+approved. On a later revision the same
 defect is shown as accepted by the owner and costs no round. Blockers can be accepted: the
 owner is the last gate and the reason is kept in `state.json`. A running stage cannot call
 `reel approve` or `reel reject` (ADR-0007) and the same guard covers `--accept-defects`.
@@ -160,8 +161,9 @@ clone; the approval of G3 is void in that case already.
   through their command stages and keeps the approval if the hashes match. If either
   changes, G3 requires a new review and approval, even if the new verdict is identical.
   If the run cap interrupts a repair before any promotion, the owner can explicitly
-  accept the still-matching reviewed revision. A partially promoted repair waits
-  for rejection and a fresh cycle.
+  accept the still-matching reviewed revision. A promoted repair without a successful
+  review waits for rejection and a fresh cycle if the reviewer runs out of attempts.
+  The promoted review file stays bound to the media it judged.
 
 ## Considered Options
 
