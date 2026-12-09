@@ -66,6 +66,7 @@ class ReviewRecord:
     # Hash of the last promoted review file, or None if no review was promoted.
     file: str | None
     accepted: tuple[DefectKey, ...] = ()
+    media: str | None = None
 
 
 def review_revision(
@@ -82,6 +83,8 @@ def review_revision(
         file = reviewed.file if reviewed is not None else None
         accepted = sorted(key.as_list() for key in reviewed.accepted) if reviewed is not None else []
         fields.append([file, accepted])
+        if isinstance(stage.review, list):
+            fields.append(reviewed.media if reviewed else None)
     return sha256(dumps(fields).encode()).hexdigest()
 
 
@@ -143,18 +146,16 @@ def review_gate(
     downstream_started: bool,
     current: bool = True,
     reviewed: ReviewRecord | None = None,
-    run_capped: bool = False,
+    approval_block: str | None = None,
 ) -> GateReview:
-    """Review a stage's gate; `run_capped` means the run cap stopped the stage itself."""
+    """Review a stage's gate, including escalations that only permit rejection."""
     gate = stage.gate
     if gate is None:
         raise ReelError(f"Stage {stage.id!r} has no gate.")
     paths = {name: video / relative for name, relative in official_paths(stage).items()}
     note = record.last_rejection.note if record.last_rejection else None
     upcoming = GateReview(gate, stage.id, "upcoming", paths, note=note)
-    if run_capped and reachable:
-        # ADR-0017 caps every agent run of a gate cycle; the owner decides even
-        # when the stage never produced output, by rejecting with a note.
+    if approval_block is not None and reachable:
         return GateReview(
             gate,
             stage.id,
@@ -162,8 +163,8 @@ def review_gate(
             paths,
             empty_revision(video, stage, record.review_round, reviewed),
             note,
-            f"The cap of agent runs was reached before stage {stage.id!r} made anything to review, "
-            "so there is nothing to approve. Reject the gate with a note to start a new cycle.",
+            f"{approval_block}, so there is nothing to approve. "
+            "Reject the gate with a note to start a new cycle.",
             nothing_to_approve=True,
         )
     if record.approved_revision is None and (not complete or not reachable):

@@ -49,8 +49,11 @@ def stage_fingerprint(
     # Naming a reviewer does not change what a stage makes (ADR-0017), and stages
     # without a rubric keep the fingerprints they had before review stages existed.
     declaration.pop("review", None)
-    if declaration.get("rubric", "") is None:
-        del declaration["rubric"]
+    if isinstance(stage, AgentStage):
+        if stage.rubric is None:
+            del declaration["rubric"]
+        elif not stage.rubric.targets:
+            del declaration["rubric"]["targets"]
     if stage.foreach is None:
         del declaration["foreach"]
     if not stage.needs_collections:

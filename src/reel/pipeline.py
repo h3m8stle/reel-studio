@@ -152,13 +152,23 @@ class StageDefinition(StrictModel):
     id: Name
     gate: Name | None = None
     # The review stage that must clear this stage's output before its gate opens (ADR-0017).
-    review: Name | None = None
+    review: Name | Annotated[list[Name], Field(min_length=2)] | None = None
     uses: list[str] = Field(default_factory=list)
     needs: list[Name] = Field(default_factory=list)
     needs_collections: list[Name] = Field(default_factory=list)
     foreach: Foreach | None = None
     params: list[Name] = Field(default_factory=list)
     produces: dict[Name, Artifact] = Field(min_length=1)
+
+    @property
+    def review_chain(self) -> tuple[str, ...]:
+        if isinstance(self.review, list):
+            return tuple(self.review)
+        return (self.review,) if self.review is not None else ()
+
+    @property
+    def reviewer(self) -> str | None:
+        return self.review_chain[-1] if self.review_chain else None
 
     @property
     def produces_media(self) -> bool:
@@ -175,6 +185,7 @@ class ReviewRubric(StrictModel):
 
     criteria: str
     severities: str
+    targets: list[Name] = Field(default_factory=list)
 
 
 type Severity = Literal["blocker", "major", "minor"]
@@ -238,26 +249,53 @@ def reject_foreach_reviews(stages: Iterable[Stage]) -> None:
     """Refuse cross-review around foreach: a review judges single artifacts, not items or collections."""
     for stage in stages:
         if (stage.review is not None or is_review_stage(stage)) and (
-            stage.foreach or stage.needs_collections
+            stage.foreach or (stage.needs_collections and not isinstance(stage.review, list))
         ):
             role = "Review stage" if is_review_stage(stage) else "Reviewed stage"
             raise ReelError(f"{role} {stage.id!r} cannot use foreach or needs_collections.")
 
 
-def validate_reviews(stages: dict[str, Stage], producers: dict[str, str]) -> dict[str, str]:
-    """Check each `review:` pairing and return each maker's review stage."""
-    reviews: dict[str, str] = {}
+def stage_dependencies(stage: Stage, producers: dict[str, str]) -> set[str]:
+    names = [*stage.needs, *stage.needs_collections]
+    if stage.foreach:
+        names.append(stage.foreach.artifact)
+    return {producers[name] for name in names if name in producers}
+
+
+def ancestors(stage: str, dependencies: dict[str, set[str]]) -> set[str]:
+    seen = {stage}
+    pending = [stage]
+    while pending:
+        for parent in dependencies[pending.pop()] - seen:
+            seen.add(parent)
+            pending.append(parent)
+    return seen
+
+
+def validate_reviews(
+    stages: dict[str, Stage], producers: dict[str, str], order: list[str]
+) -> dict[str, tuple[str, ...]]:
+    """Validate review participants and the inputs available before each gate."""
+    reviews: dict[str, tuple[str, ...]] = {}
+    participants: set[str] = set()
+    dependencies = {stage.id: stage_dependencies(stage, producers) for stage in stages.values()}
     for stage in stages.values():
-        if stage.review is None:
+        if not stage.review_chain:
             continue
+        chain = stage.review_chain
         if stage.gate is None:
             raise ReelError(f"Stage {stage.id!r} declares review {stage.review!r} but has no gate.")
-        reviewer = stages.get(stage.review)
-        if reviewer is None:
-            raise ReelError(f"Stage {stage.id!r} declares unknown review stage {stage.review!r}.")
+        if unknown := set(chain) - stages.keys():
+            raise ReelError(f"Stage {stage.id!r} declares unknown review stage {sorted(unknown)[0]!r}.")
+        reviewer = stages[chain[-1]]
         if not isinstance(reviewer, AgentStage) or reviewer.rubric is None:
             raise ReelError(f"Review stage {reviewer.id!r} has no rubric.")
-        if reviewer.id == stage.id or reviewer.id in reviews.values() or is_review_stage(stage):
+        if (
+            stage.id in chain
+            or is_review_stage(stage)
+            or participants.intersection(chain)
+            or len(set(chain)) != len(chain)
+        ):
             raise ReelError(f"Review stage {reviewer.id!r} must review exactly one other stage.")
         if reviewer.gate is not None or reviewer.review is not None:
             raise ReelError(f"Review stage {reviewer.id!r} cannot have its own gate or review.")
@@ -269,31 +307,80 @@ def validate_reviews(stages: dict[str, Stage], producers: dict[str, str]) -> dic
             raise ReelError(
                 f"Review stage {reviewer.id!r} must use a different agent or model than stage {stage.id!r}."
             )
-        reviews[stage.id] = reviewer.id
-    for stage in stages.values():
-        if is_review_stage(stage) and stage.id not in reviews.values():
-            raise ReelError(f"Review stage {stage.id!r} is not named by any stage's review.")
+        available = ancestors(stage.id, dependencies)
+        sources = dependencies[reviewer.id]
+        if len(chain) == 1:
+            if any(
+                stages[producers[name]].produces[name].media for name in reviewer.needs if name != "brief"
+            ):
+                raise ReelError(f"Text review stage {reviewer.id!r} cannot use media artifacts.")
+            if stage.id not in sources:
+                raise ReelError(f"Review stage {reviewer.id!r} must read an artifact of stage {stage.id!r}.")
+            if not sources <= available:
+                raise ReelError(
+                    f"Review stage {reviewer.id!r} can read only artifacts of stage {stage.id!r} "
+                    "and of the stages it depends on."
+                )
+            if reviewer.rubric.targets:
+                raise ReelError(f"Text review {reviewer.id!r} cannot declare video repair targets.")
+        else:
+            validate_video_review(stage, reviewer, chain, stages, producers, dependencies, order)
+        reviews[stage.id] = chain
+        participants.update(chain)
 
-    for maker_id, reviewer_id in reviews.items():
-        # The reviewer runs right after its maker, so it reads only what was ready then.
-        ancestors = {maker_id}
-        pending = [maker_id]
-        while pending:
-            for name in stages[pending.pop()].needs:
-                producer = producers.get(name)
-                if producer is not None and producer not in ancestors:
-                    ancestors.add(producer)
-                    pending.append(producer)
-        reviewer = stages[reviewer_id]
-        sources = {producers[name] for name in reviewer.needs if name != "brief"}
-        if maker_id not in sources:
-            raise ReelError(f"Review stage {reviewer_id!r} must read an artifact of stage {maker_id!r}.")
-        if not sources <= ancestors:
-            raise ReelError(
-                f"Review stage {reviewer_id!r} can read only artifacts of stage {maker_id!r} "
-                "and of the stages it depends on."
-            )
+    for stage in stages.values():
+        if is_review_stage(stage) and stage.id not in participants:
+            raise ReelError(f"Review stage {stage.id!r} is not named by any stage's review.")
     return reviews
+
+
+def validate_video_review(
+    maker: Stage,
+    reviewer: AgentStage,
+    chain: tuple[str, ...],
+    stages: dict[str, Stage],
+    producers: dict[str, str],
+    dependencies: dict[str, set[str]],
+    order: list[str],
+) -> None:
+    from reel.agents import AGENT_ADAPTERS
+
+    if not maker.produces_media or len(maker.produces) != 1:
+        raise ReelError(f"Video review maker {maker.id!r} must produce one final media artifact.")
+    eligible = ancestors(maker.id, dependencies)
+    available = eligible.copy()
+    extractors = set(chain[:-1])
+    for name in chain[:-1]:
+        step = stages[name]
+        if not isinstance(step, CommandStage) or step.gate or step.review or step.foreach:
+            raise ReelError(f"Review extraction stage {name!r} must be a command without a gate or foreach.")
+        if not dependencies[name] <= available:
+            raise ReelError(f"Review extraction stage {name!r} has inputs unavailable before {maker.id!r}.")
+        available = available | {name}
+    sources = dependencies[reviewer.id]
+    if len(reviewer.needs) != 1 or not sources or not sources <= extractors or "brief" in reviewer.needs:
+        raise ReelError(f"Video reviewer {reviewer.id!r} must need only extracted evidence.")
+    evidence_name = reviewer.needs[0]
+    evidence_producer = producers[evidence_name]
+    if maker.id not in ancestors(evidence_producer, dependencies):
+        raise ReelError(f"Video review extraction must read the final made by {maker.id!r}.")
+    if not stages[evidence_producer].produces[evidence_name].media:
+        raise ReelError(f"Video reviewer {reviewer.id!r} must need media evidence.")
+    if not getattr(AGENT_ADAPTERS.get(reviewer.agent), "reads_images", False):
+        raise ReelError(f"Review stage {reviewer.id!r} adapter {reviewer.agent!r} cannot read images.")
+    for name, inputs in dependencies.items():
+        if name not in chain and extractors.intersection(inputs):
+            raise ReelError(f"Stage {name!r} cannot consume review extraction artifacts.")
+    targets = reviewer.rubric.targets if reviewer.rubric else []
+    if not targets or len(targets) != len(set(targets)):
+        raise ReelError(f"Video reviewer {reviewer.id!r} must declare distinct repair targets.")
+    # A stage feeding an earlier gate cannot be repaired after its approval.
+    for name in order[: order.index(maker.id)]:
+        if stages[name].gate:
+            eligible -= ancestors(name, dependencies)
+    for target in targets:
+        if target not in eligible:
+            raise ReelError(f"Video reviewer {reviewer.id!r} has invalid repair target {target!r}.")
 
 
 class Pipeline(StrictModel):
@@ -368,7 +455,9 @@ class Pipeline(StrictModel):
                 if collection != (producer.foreach is not None):
                     expected = "a collection" if collection else "a single artifact"
                     raise ReelError(f"Stage {stage.id!r} needs {name!r} to be {expected}.")
-                if producer.produces[name].media and (name == source or isinstance(stage, AgentStage)):
+                if producer.produces[name].media and (
+                    name == source or (isinstance(stage, AgentStage) and not is_review_stage(stage))
+                ):
                     owner = "Agent stage" if isinstance(stage, AgentStage) else "Foreach stage"
                     raise ReelError(f"{owner} {stage.id!r} cannot use media artifact {name!r}.")
                 if is_review_stage(producer):
@@ -381,16 +470,17 @@ class Pipeline(StrictModel):
                 dependencies.append(producer.id)
             sorter.add(stage.id, *dependencies)
         try:
-            order = [name for name in sorter.static_order() if not is_review_stage(stages[name])]
+            order = list(sorter.static_order())
         except CycleError as error:
             raise ReelError(f"Stage graph contains a cycle: {' -> '.join(error.args[1])}") from error
-        reviews = validate_reviews(stages, producers)
+        reviews = validate_reviews(stages, producers, order)
         # Each review stage runs right after the stage it reviews, before that stage's gate.
         ordered: list[Stage] = []
+        participants = {step for chain in reviews.values() for step in chain}
         for name in order:
-            ordered.append(stages[name])
-            if name in reviews:
-                ordered.append(stages[reviews[name]])
+            if name not in participants:
+                ordered.append(stages[name])
+                ordered.extend(stages[step] for step in reviews.get(name, ()))
         return ResolvedPipeline(pack_dir, tuple(ordered), agent_prompts)
 
 

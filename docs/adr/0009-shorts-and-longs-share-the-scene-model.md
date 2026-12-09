@@ -39,9 +39,9 @@ Rules that follow from the scene model:
   `items/<id>/` of every foreach stage, not only single artifacts. Text items an agent
   changed are restored from the guard's copy; media items are made again, one item at
   a time.
-- Cross-review does not cover foreach. A review judges single artifacts, so `reel check`
-  rejects a reviewed stage (one with `review:`) or a review stage that uses `foreach` or
-  `needs_collections`.
+- The gated stage and reviewer judge a single artifact and cannot use `foreach`. A
+  final assembly stage with a video review can consume scene collections. The reviewer
+  reads extracted evidence and can target one scene for repair (ADR-0017).
 
 The PR timing runs used a deterministic `sh` executor and timed `reel tick` in-process
 on a pack with a gated foreach stage and a collection consumer. Results are medians

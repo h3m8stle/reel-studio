@@ -81,7 +81,8 @@ When a limit trips, the gate opens as `waiting` with the open defects and the re
 (`round_cap`, `run_cap`, `no_progress`, `cannot_judge`, `reviewer_failed`). No new video
 status is added. The owner either rejects with a note, which resets the loop, or runs
 `reel approve --accept-defects --reason "..."`, which records the accepted defects, each
-keyed by code and excerpt, against the revision approved. On a later revision the same
+keyed by code and excerpt (plus location and target for video), against the revision
+approved. On a later revision the same
 defect is shown as accepted by the owner and costs no round. Blockers can be accepted: the
 owner is the last gate and the reason is kept in `state.json`. A running stage cannot call
 `reel approve` or `reel reject` (ADR-0007) and the same guard covers `--accept-defects`.
@@ -132,6 +133,41 @@ is not used for video review until it passes a capability probe on the installed
 A defect routes to the stage or scene named by its `target`, never to an agent making
 media. A media artifact that changes hash makes the review run again, including after a
 clone; the approval of G3 is void in that case already.
+
+### Video review declarations and evidence
+
+- Attach `review: [extract, judge]` to the command that produces the final and owns
+  G3. `extract` depends on the final and emits a `media: true` directory. `judge`
+  declares that directory as its sole `needs` entry. It also receives the same brief,
+  channel identity and rubric as a text reviewer. Scalar `review: judge` continues
+  to select a text review.
+- The pack's extraction command can call
+  `reel.video_evidence.extract_evidence(final, narration, subtitles, destination)`.
+  Pass the final from `REEL_INPUTS` and a new destination under `REEL_STAGING`.
+  Narration is a UTF-8 JSON array of `{start_ms, end_ms, text}` cues and subtitles are
+  UTF-8 SRT. The command writes `index.json`, `narration.json`, `subtitles.srt` and
+  numbered PNG contact sheets. Each sheet has three rows and columns, with roughly
+  one sample every two seconds and a timestamp printed below each populated tile.
+- A video reviewer's `rubric.targets` lists the stage IDs allowed to receive repairs.
+  A defect's `target` is one of these IDs, with `[item-id]` required for a foreach
+  stage. Targets can include the final maker and stages it depends on. Stages whose
+  outputs also determine a preceding gate's approval are ineligible. Each target
+  receives only its own blocking defects.
+- Visual locations are `tile:SHEET:TILE` (one-based, row-major) or `time:MM:SS.mmm`.
+  The excerpt quotes the corresponding timestamp from the index. Both visual forms
+  identify the same defect when they refer to the same frame. Text locations are
+  `narration:START-END` or `subtitle:START-END` in milliseconds. The excerpt quotes
+  text from that cue. Resolved defects retain their previous anchor if it no longer
+  exists in the evidence.
+- G3 records the hashes of the final and extracted evidence. A clone rebuilds both
+  through their command stages and keeps the approval if the hashes match. If either
+  changes, G3 requires a new review and approval, even if the new verdict is identical.
+  If the run cap interrupts a repair before any promotion, the owner can explicitly
+  accept the still-matching reviewed revision. A promoted repair without a successful
+  review waits for rejection and a fresh cycle if the reviewer runs out of attempts.
+  The promoted review file stays bound to the media it judged. If the owner waives a
+  failed review of other media, the waiver records the reason without carrying over
+  defects from the earlier review.
 
 ## Considered Options
 

@@ -62,11 +62,31 @@ def run_agent_process(
 
 
 class AgentAdapter(Protocol):
-    def run(self, model: str, prompt: str, work: Path, log: TextIO, lock_fd: int) -> int: ...
+    def run(
+        self,
+        model: str,
+        prompt: str,
+        work: Path,
+        log: TextIO,
+        lock_fd: int,
+        *,
+        images: tuple[Path, ...] = (),
+    ) -> int: ...
 
 
 class CodexAdapter:
-    def run(self, model: str, prompt: str, work: Path, log: TextIO, lock_fd: int) -> int:
+    reads_images = True
+
+    def run(
+        self,
+        model: str,
+        prompt: str,
+        work: Path,
+        log: TextIO,
+        lock_fd: int,
+        *,
+        images: tuple[Path, ...] = (),
+    ) -> int:
         env = {**environ, IN_STAGE_ENV: "1"}
         env.pop("CODEX_API_KEY", None)
         env.pop("OPENAI_API_KEY", None)
@@ -109,6 +129,7 @@ class CodexAdapter:
             "danger-full-access",
             "--skip-git-repo-check",
             f"--model={model}",
+            *(f"--image={image}" for image in images),
             "--",
             "-",
         ]
@@ -142,6 +163,7 @@ class ReviewTask:
     previous_defects: Path | None
     # The owner's rejection note of this gate cycle, which outranks the rubric.
     owner_note: str | None = None
+    video_targets: dict[str, tuple[str, ...] | None] | None = None
 
 
 def agent_prompt(
@@ -186,6 +208,17 @@ def agent_prompt(
             "(`open` or `resolved`). List each rubric item you cannot judge as "
             '{"item": ..., "reason": ...} instead of guessing. The file has no verdict.\n\n'
         )
+        if review_task.video_targets is not None:
+            context.pop("review_target")
+            context["review_targets"] = review_task.video_targets
+            review = review.replace("(the review_target)", "(a stage or stage[item] from review_targets)")
+            review += (
+                "Read index.json in the evidence directory. For a visual defect use "
+                "tile:SHEET:TILE or time:MM:SS.mmm and quote the frame timestamp as the excerpt. "
+                "For timed text use narration:START-END or subtitle:START-END in milliseconds "
+                "and quote text from the corresponding cue. "
+                "Preserve the old location for resolved defects.\n\n"
+            )
         if review_task.owner_note is not None:
             review += (
                 "The owner rejected an earlier version with the note below. Where it and the "
