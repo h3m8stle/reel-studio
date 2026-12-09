@@ -73,25 +73,43 @@ uv run pre-commit install
 ## Agent skills
 
 The agent workflow in `AGENTS.md` uses [Matt Pocock's skills](https://github.com/mattpocock/skills).
-They are turned on for this project only, never globally: each agent below loads them inside this
-repo and nowhere else. Set them up once per machine for each agent you use.
+Use the Skills CLI to manage project skills for OMP, Codex, Antigravity CLI, and
+Claude Code. From the repository root, restore the versions pinned in
+`skills-lock.json`, including Vercel's `find-skills`:
 
-| Agent | Set up | Turned on here by | Update |
-|---|---|---|---|
-| Claude Code | Accept the prompt to install `mattpocock-skills` when you first open the repo | `.claude/settings.json` | Automatic |
-| Codex | `codex plugin marketplace add mattpocock/skills` and `codex plugin add mattpocock-skills@mattpocock`, then set `enabled = false` under `[plugins."mattpocock-skills@mattpocock"]` in `~/.codex/config.toml`; trust the repo when Codex asks | `.codex/config.toml` | Automatic, at startup |
-| Antigravity CLI (`agy`) | `git clone --depth 1 https://github.com/mattpocock/skills.git .agents/vendor/mattpocock-skills` (ignored by git) | `.agents/skills.json` | `git -C .agents/vendor/mattpocock-skills pull` |
+```bash
+npx skills@latest install -a pi claude-code --frozen-lockfile
+```
 
-Do not also install the skills globally (`agy plugin install`, a copy in `~/.agents/skills`, ...):
-every skill would then appear twice in this repo and leak into other projects.
+`pi` selects the shared `.agents/skills/` directory read by OMP, Codex, and
+Antigravity CLI. `claude-code` also creates project-local links in
+`.claude/skills/`; omit it if you do not use Claude Code. Reopen OMP from the
+repository root and run `omp skill list` to check discovery. Invoke workflow
+skills explicitly, for example `/skill:to-spec`.
 
-### Shared skill discovery
+To change the pinned skill set, add the desired skills explicitly:
 
-The Vercel `find-skills` skill ships with the repository. Codex and Antigravity
-read [the shared skill](.agents/skills/find-skills/SKILL.md) directly. Claude Code
-uses the relative symlink at `.claude/skills/find-skills`, which requires
-a checkout that preserves Git symlinks. The [skill lock](skills-lock.json) records
-the upstream commit and content hash. See the [license](docs/agents/licenses/find-skills.txt).
+```bash
+npx skills@latest add mattpocock/skills -a pi \
+  --skill code-review grill-with-docs implement pr tdd to-spec to-tickets triage
+```
+
+To update the existing Matt Pocock pins, run
+`npx skills@latest update --project --source mattpocock/skills`. Commit changes to
+`skills-lock.json`, not the files or links created by the installer.
+
+If you previously enabled the Matt Pocock marketplace plugin yourself, disable it
+for this repository to avoid loading a second copy. The project no longer enables
+the Claude Code or Codex plugin or registers a separate Antigravity vendor clone.
+Do not pass `-g` when installing project skills.
+
+### Sharing a repository-authored skill
+
+Use the reserved `reel-` prefix for skills authored in this repository. For example,
+commit `.agents/skills/reel-review/` and, if needed, its Claude Code symlink at
+`.claude/skills/reel-review`. Both are already allowed by `.gitignore`; do not use
+this prefix for skills installed from external sources. Keep the rules in the
+repository root: Pi also applies ignore files inside its skill discovery directories.
 
 ## Dependencies
 

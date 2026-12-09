@@ -8,3 +8,9 @@ build/
 .DS_Store
 .coverage
 .agents/vendor/
+
+# Ignore installed skills and links; reserve reel-* for repository-authored skills.
+/.agents/skills/*
+/.claude/skills/*
+!/.agents/skills/reel-*/
+!/.claude/skills/reel-*
