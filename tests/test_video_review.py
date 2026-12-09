@@ -566,9 +566,24 @@ def test_video_review_recognizes_a_carried_frame_after_its_anchor_changes(tmp_pa
     assert "Review rounds: 1/4, reviews: 2/5, agent runs: 2/12" in shown
 
 
-@pytest.mark.parametrize(("retries", "foreach"), [(20, False), (10, False), (10, True)])
-def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
-    tmp_path, channel, video_review, retries, foreach
+@pytest.mark.parametrize(
+    ("retries", "foreach", "partial", "media_changed", "reject"),
+    [
+        (20, False, False, False, False),
+        (10, False, False, False, False),
+        (10, False, False, False, True),
+        (10, True, False, False, False),
+        (10, True, False, False, True),
+        (2, False, False, False, False),
+        (2, False, False, False, True),
+        (2, True, False, False, False),
+        (2, True, False, False, True),
+        (2, True, True, False, True),
+        (2, True, False, True, True),
+    ],
+)
+def test_g3_recovers_when_repair_runs_out(
+    tmp_path, channel, video_review, retries, foreach, partial, media_changed, reject
 ):
     stages, adapter = video_review
     reviewer, maker, _ = stages
@@ -587,6 +602,9 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
         scene["foreach"] = {"artifact": "scenes", "format": "json"}
         maker.pop("needs")
         maker["needs_collections"] = ["scene"]
+        items = [{"id": "one", "data": {}}]
+        if partial:
+            items.append({"id": "two", "data": {}})
         stages_to_write.append(
             {
                 "id": "scenes",
@@ -594,7 +612,9 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
                 "command": [
                     "sh",
                     "-c",
-                    """printf '%s' > "$REEL_STAGING/scenes.json" '[{"id":"one","data":{}}]'""",
+                    'printf \'%s\' "$1" > "$REEL_STAGING/scenes.json"',
+                    "sh",
+                    json.dumps(items),
                 ],
                 "produces": {"scenes": {"path": "scenes.json"}},
             }
@@ -603,38 +623,71 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
     write_pack(channel, stages_to_write)
     judge = adapter.run
     scene_runs = []
+    fail_repairs = True
+    # In the partial case, both initial items and the first item repair succeed.
+    success_before_failure = 3 if partial else 1
 
     def make_or_judge(model, prompt, work, log, lock_fd, *, images=()):
         if model == "scene":
             scene_runs.append(model)
-            if len(scene_runs) > 1:
+            if fail_repairs and len(scene_runs) > success_before_failure:
                 return 7
-            (work / "scene.md").write_text("The original scene.\n")
+            (work / "scene.md").write_text(f"Scene attempt {len(scene_runs)}.\n")
             return 0
         return judge(model, prompt, work, log, lock_fd, images=images)
 
     adapter.run = make_or_judge
-    adapter.defects = lambda number: [defect(target="scene[one]" if foreach else "scene")]
+    adapter.defects = lambda number: (
+        [defect(target="scene[one]"), defect(target="scene[two]")]
+        if partial
+        else [defect(target="scene[one]" if foreach else "scene")]
+    )
     runner = CliRunner()
     start_video(tmp_path, runner)
-    for _ in range(11):
+    failures = min(retries + 1, 11)
+    for _ in range(failures):
         failed = runner.invoke(main, ["tick", "rain"])
         assert failed.exit_code == 1
         assert "exited with status 7" in failed.output
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    if media_changed:
+        subtitles = channel / "videos/rain/artifacts/extract/evidence/subtitles.srt"
+        with subtitles.open("a") as stream:
+            stream.write("\n")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
     gate = invoke(runner, "gate", "show", "rain", "g3")
-    assert "run_cap" in gate
-    assert "agent runs: 12/12" in gate
-    assert "nothing to approve" not in gate
+    assert ("run_cap" if failures == 11 else "repair_failed") in gate
+    assert f"agent runs: {failures + 1 + partial}/12" in gate
+    assert ("nothing to approve" in gate) == (partial or media_changed)
     revision = next(
         line.removeprefix("Revision: ") for line in gate.splitlines() if line.startswith("Revision: ")
     )
-    invoke(
-        runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Scene checked manually."
-    )
-    assert "Video 'rain' is complete" in invoke(runner, "tick", "rain")
-    assert len(scene_runs) == 12
+    calls_before_decision = failures + success_before_failure
+    assert len(scene_runs) == calls_before_decision
     assert len(adapter.calls) == 1
+    acceptance = ["approve", "rain", "g3", revision, "--accept-defects", "--reason", "Checked manually."]
+    if partial or media_changed:
+        denied = runner.invoke(main, acceptance)
+        assert denied.exit_code == 1, denied.output
+        assert (
+            "promoted video repair has no successful review" if partial else "no longer matches"
+        ) in denied.output
+    if reject:
+        invoke(runner, "reject", "rain", "g3", revision, "--note", "Try the scene again.")
+        fail_repairs = False
+        adapter.defects = lambda number: []
+        assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+        assert len(scene_runs) == calls_before_decision + 1
+        assert len(adapter.calls) == 2
+        assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    else:
+        denied = runner.invoke(main, acceptance[:4])
+        assert denied.exit_code == 1, denied.output
+        assert "--accept-defects" in denied.output
+        invoke(runner, *acceptance)
+        assert "Video 'rain' is complete" in invoke(runner, "tick", "rain")
+        assert len(scene_runs) == calls_before_decision
+        assert len(adapter.calls) == 1
 
 
 @pytest.mark.parametrize("changed", ["location", "target", "same", "frame-alias"])

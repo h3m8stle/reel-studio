@@ -422,10 +422,13 @@ def stage_gate_review(
             current = False
     record = gate_record(state, stage)
     capped = run_capped(state, stage, current=current)
-    retained = capped and video_cap_retains_review(state, stage) and media_current
+    retained_review = isinstance(stage.review, list) and video_repair_retains_review(record)
+    retained = retained_review and media_current
     approval_block = None
     if video_repair_needs_rejection(stage, record):
         approval_block = "The promoted video repair has no successful review"
+    elif retained_review and not media_current:
+        approval_block = "The current media no longer matches the reviewed revision"
     elif capped and not retained:
         approval_block = (
             f"The cap of agent runs was reached before stage {stage.id!r} made anything to review"
@@ -468,15 +471,8 @@ def video_repair_needs_rejection(stage: Stage, record: CrossReviewState | None) 
     )
 
 
-def video_cap_retains_review(state: VideoState, stage: Stage) -> bool:
-    record = gate_record(state, stage)
-    return (
-        isinstance(stage.review, list)
-        and record is not None
-        and record.escalation == "run_cap"
-        and bool(record.pending_defects)
-        and not record.repair_promoted
-    )
+def video_repair_retains_review(record: CrossReviewState | None) -> bool:
+    return record is not None and record.repair_stopped and not record.repair_promoted
 
 
 def repair_attempt(state: VideoState, target: tuple[str, str | None]) -> AttemptState:
@@ -1009,7 +1005,7 @@ def run_foreach(
         if decision is None:
             continue
         if video_repair is not None:
-            video_repair.reserve_agent_run(stage, video, state, exhausted=decision == "exhausted")
+            video_repair.prepare_attempt(stage, video, state, exhausted=decision == "exhausted")
         if decision == "exhausted":
             if attempt.status == "running":
                 attempt.status = progress.status = "failed"
@@ -1225,13 +1221,13 @@ def inspect_pipeline(
                     reports[stage.id] = StageReport("blocked", str(error))
         gated = pipeline.stages[gate_index]
         # An unfinished foreach repair normally makes later stages unreachable.
-        # A capped G3 must still let the owner reject and reset the exhausted cycle.
+        # An escalated G3 must still let the owner reject and reset the exhausted cycle.
         record = gate_record(state, gated)
-        capped_repair = (
+        escalated_repair = (
             isinstance(gated.review, list)
             and record is not None
             and record.round_pending
-            and (record.escalation == "run_cap" or video_repair_needs_rejection(gated, record))
+            and (record.repair_stopped or video_repair_needs_rejection(gated, record))
             and not any(earlier.is_active for earlier in gates)
         )
         review = stage_gate_review(
@@ -1239,7 +1235,7 @@ def inspect_pipeline(
             pipeline,
             state,
             gate_index,
-            reachable=reachable or capped_repair,
+            reachable=reachable or escalated_repair,
             current=gate_current,
             review_clear=review_clear,
         )
@@ -1529,6 +1525,7 @@ def decide_gate(
             record.error_revision = None
             # An owner action starts a new cross-review cycle (ADR-0017).
             if record.cross_review is not None:
+                reset_video_repair_attempts(pipeline, state, stage)
                 record.cross_review.reset_cycle()
             reset_review_attempts(state, stage, rerun=True)
             progress.status = "pending"
@@ -1573,7 +1570,7 @@ def decide_gate(
             reset_review_attempts(state, stage, rerun=False)
             if record.cross_review is not None:
                 cross_review = record.cross_review
-                if acceptance is not None and video_cap_retains_review(state, stage):
+                if acceptance is not None and video_repair_retains_review(cross_review):
                     for defect in cross_review.pending_defects or ():
                         attempt = repair_attempt(state, defect.repair_target)
                         attempt.status = "complete"
@@ -1813,7 +1810,7 @@ def run_pipeline(
             outcome = run_pipeline_pass(
                 root, video, pipeline, state, video_params, max_retries, lock_fd, checks, warn, retry=retry
             )
-        except VideoRepairRunCapError as error:
+        except VideoRepairStoppedError as error:
             return error.gate
         if not isinstance(outcome, RoundStarted):
             return outcome
@@ -1826,7 +1823,7 @@ def reviewed_stage(pipeline: ResolvedPipeline, index: int) -> Stage | None:
     )
 
 
-class VideoRepairRunCapError(Exception):
+class VideoRepairStoppedError(Exception):
     def __init__(self, gate: str) -> None:
         self.gate = gate
 
@@ -1837,13 +1834,17 @@ class VideoRepair:
     record: CrossReviewState
     defects: dict[str, tuple[Defect, ...]]
 
-    def reserve_agent_run(self, stage: Stage, video: Path, state: VideoState, *, exhausted: bool) -> None:
-        if not isinstance(stage, AgentStage):
-            return
-        if self.record.runs >= MAX_RUNS and self.maker.gate is not None:
-            escalate(video, state, self.maker, "run_cap")
-            raise VideoRepairRunCapError(self.maker.gate)
-        if not exhausted:
+    def prepare_attempt(self, stage: Stage, video: Path, state: VideoState, *, exhausted: bool) -> None:
+        agent = isinstance(stage, AgentStage)
+        reason: Escalation | None = None
+        if (agent or exhausted) and self.record.runs >= MAX_RUNS:
+            reason = "run_cap"
+        elif exhausted:
+            reason = "repair_failed"
+        if reason is not None and self.maker.gate is not None:
+            escalate(video, state, self.maker, reason)
+            raise VideoRepairStoppedError(self.maker.gate)
+        if agent and not exhausted:
             self.record.runs += 1
 
 
@@ -1870,6 +1871,25 @@ def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict
     return repairs
 
 
+def reset_video_repair_attempts(pipeline: ResolvedPipeline, state: VideoState, maker: Stage) -> None:
+    """Restore retries on the repair path before discarding the pending batch."""
+    record = gate_record(state, maker)
+    if record is None or not record.pending_defects:
+        return
+    for stage_id, repair in pending_video_repairs(pipeline, state).items():
+        if repair.maker.id != maker.id:
+            continue
+        progress = state.stages[stage_id]
+        active = set(progress.active_items or ())
+        attempts = (attempt for item, attempt in progress.items.items() if item in active)
+        for attempt in (progress, *attempts):
+            if attempt.status in {"failed", "running"}:
+                attempt.status = "pending"
+                attempt.failures = 0
+                attempt.error = None
+                attempt.attempt_fingerprint = None
+
+
 def run_pipeline_pass(
     root: Path,
     video: Path,
@@ -1890,6 +1910,8 @@ def run_pipeline_pass(
     for index, stage in enumerate(pipeline.stages):
         progress = state.stages[stage.id]
         video_repair = repairs.get(stage.id)
+        if video_repair is not None and video_repair.record.repair_stopped:
+            return video_repair.maker.gate
         if stage.foreach:
             retry_item = retry.pop() if retry and retry[0][0] == stage.id else None
             review, made = run_foreach(
@@ -1956,7 +1978,7 @@ def run_pipeline_pass(
             # again after the owner accepted it (ADR-0017).
             action = "skip"
         if video_repair is not None and action in {"run", "exhausted"}:
-            video_repair.reserve_agent_run(stage, video, state, exhausted=action == "exhausted")
+            video_repair.prepare_attempt(stage, video, state, exhausted=action == "exhausted")
         if action == "exhausted":
             if progress.status == "running":
                 progress.status = "failed"

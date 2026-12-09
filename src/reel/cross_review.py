@@ -74,7 +74,9 @@ REVIEW_SCHEMA: dict[str, object] = {
 REVIEW_VALIDATOR = Draft202012Validator(REVIEW_SCHEMA)
 
 
-type Escalation = Literal["round_cap", "run_cap", "no_progress", "cannot_judge", "reviewer_failed"]
+type Escalation = Literal[
+    "round_cap", "run_cap", "no_progress", "cannot_judge", "reviewer_failed", "repair_failed"
+]
 
 ESCALATION_TEXT: dict[Escalation, str] = {
     "round_cap": f"the cap of {MAX_REVIEWS} reviews was reached",
@@ -82,6 +84,7 @@ ESCALATION_TEXT: dict[Escalation, str] = {
     "no_progress": "the same defects came back after a rerun",
     "cannot_judge": "the reviewer could not judge a required rubric item",
     "reviewer_failed": "the reviewer failed past its retries",
+    "repair_failed": "the video repair failed past its retries",
 }
 
 
@@ -216,6 +219,10 @@ class CrossReviewState(StrictModel):
     def accepted(self) -> tuple[AcceptedDefectKey, ...]:
         keys = {tuple(key.as_list()): key for item in self.acceptances for key in item.defects}
         return tuple(keys[name] for name in sorted(keys))
+
+    @property
+    def repair_stopped(self) -> bool:
+        return bool(self.pending_defects) and self.escalation in {"run_cap", "repair_failed"}
 
     def reset_cycle(self) -> None:
         """Start a new gate cycle after an owner action, keeping accepted defects."""

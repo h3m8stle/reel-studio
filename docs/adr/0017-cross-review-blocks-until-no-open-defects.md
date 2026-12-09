@@ -78,8 +78,8 @@ tuned on real Shorts. Making them settings in `channel.yaml` changes a channel f
 format and needs the owner's approval in the implementation ticket.
 
 When a limit trips, the gate opens as `waiting` with the open defects and the reason
-(`round_cap`, `run_cap`, `no_progress`, `cannot_judge`, `reviewer_failed`). No new video
-status is added. The owner either rejects with a note, which resets the loop, or runs
+(`round_cap`, `run_cap`, `no_progress`, `cannot_judge`, `reviewer_failed`, `repair_failed`).
+No new video status is added. The owner either rejects with a note, which resets the loop, or runs
 `reel approve --accept-defects --reason "..."`, which records the accepted defects, each
 keyed by code and excerpt (plus location and target for video), against the revision
 approved. On a later revision the same
@@ -162,9 +162,11 @@ clone; the approval of G3 is void in that case already.
 - G3 records the hashes of the final and extracted evidence. A clone rebuilds both
   through their command stages and keeps the approval if the hashes match. If either
   changes, G3 requires a new review and approval, even if the new verdict is identical.
-  If the run cap interrupts a repair before any promotion, the owner can explicitly
-  accept the still-matching reviewed revision. A promoted repair without a successful
-  review waits for rejection and a fresh cycle if the reviewer runs out of attempts.
+  If a repair hits the run cap or exhausts its own retries before any promotion, the
+  owner can explicitly accept the still-matching reviewed revision. If the repair
+  promoted anything without a successful review, or the media no longer matches, the
+  gate only allows rejection. Rejecting starts a fresh cycle and restores retries on
+  the pending repair path.
   The promoted review file stays bound to the media it judged. If the owner waives a
   failed review of other media, the waiver records the reason without carrying over
   defects from the earlier review.
