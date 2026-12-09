@@ -1,10 +1,13 @@
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from json import dumps
+from os import fdopen, fstat
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from typing import Literal
+from unicodedata import category
 
 from pydantic import Field
 
@@ -14,6 +17,7 @@ from reel.artifacts import (
     inspect_artifacts,
     missing_artifacts,
     official_paths,
+    open_artifact_nofollow,
     snapshot_artifacts,
 )
 from reel.channel import Name, ReelError, StagePrerequisiteError
@@ -53,10 +57,49 @@ class GateReview:
     cross_review: CrossReviewSummary | None = None
     # The run cap stopped the stage before it made anything: the owner can only reject.
     nothing_to_approve: bool = False
+    artifact_hashes: dict[str, ArtifactHashes] = field(default_factory=dict)
 
     @property
     def is_active(self) -> bool:
         return self.status in {"waiting", "missing", "blocked"}
+
+
+def gate_text_artifacts(root: Path, review: GateReview, *, full_content: bool = False) -> dict[str, str]:
+    """Read verified Markdown and plain text or report why an artifact cannot be shown."""
+    previews = {}
+    limit = 32 * 1024
+    for name, digest in review.artifact_hashes.items():
+        path = review.paths[name]
+        if digest.kind != "file" or path.suffix.lower() not in {".md", ".txt"}:
+            continue
+        try:
+            descriptor = open_artifact_nofollow(root, path.relative_to(root))
+            with fdopen(descriptor, "rb") as stream:
+                info = fstat(stream.fileno())
+                if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    previews[name] = "[Cannot show artifact. Gated text must be an independent file.]"
+                    continue
+                data = stream.read() if full_content else stream.read(limit + 1)
+        except FileNotFoundError:
+            previews[name] = "[Artifact disappeared while reading the gate. Run reel gate show again.]"
+            continue
+        except OSError as error:
+            previews[name] = f"[Cannot show artifact: {error.strerror or type(error).__name__}.]"
+            continue
+        if not full_content and len(data) > limit:
+            previews[name] = "[Artifact exceeds 32 KiB. Run reel gate show with --full-content.]"
+            continue
+        if sha256(data).hexdigest() != digest.official:
+            previews[name] = "[Artifact changed while reading the gate. Run reel gate show again.]"
+            continue
+        content = data.decode("utf-8", errors="backslashreplace")
+        previews[name] = "".join(
+            char
+            if char.isprintable() or char in "\n\t" or category(char) == "Zs"
+            else char.encode("unicode_escape").decode("ascii")
+            for char in content
+        )
+    return previews
 
 
 @dataclass(frozen=True)
@@ -105,12 +148,12 @@ def rejected_without_artifacts(
 
 def inspect_gate(
     video: Path, stage: Stage, record: GateState, reviewed: ReviewRecord | None = None
-) -> tuple[str | None, tuple[Path, ...]]:
+) -> tuple[str | None, tuple[Path, ...], dict[str, ArtifactHashes]]:
     missing = missing_artifacts(video, official_paths(stage).values())
     if missing:
-        return None, missing
+        return None, missing, {}
     hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
-    return review_revision(video, stage, record.review_round, hashes, reviewed), ()
+    return review_revision(video, stage, record.review_round, hashes, reviewed), (), hashes
 
 
 def snapshot_rejected_artifacts(
@@ -175,7 +218,7 @@ def review_gate(
             "A later stage has already run. Restore the approved artifacts or start a new video."
         )
     try:
-        revision, missing = inspect_gate(video, stage, record, reviewed)
+        revision, missing, hashes = inspect_gate(video, stage, record, reviewed)
     except (ReelError, OSError) as error:
         if not reachable:
             return upcoming
@@ -184,7 +227,7 @@ def review_gate(
     if not current:
         return upcoming
     if revision is not None and record.approved_revision == revision:
-        return GateReview(gate, stage.id, "approved", paths, revision, note)
+        return GateReview(gate, stage.id, "approved", paths, revision, note, artifact_hashes=hashes)
     if not reachable:
         return upcoming
     missing_detail = f"Missing artifacts: {', '.join(map(str, missing))}" if missing else None
@@ -197,7 +240,7 @@ def review_gate(
     if missing_detail:
         return GateReview(gate, stage.id, "missing", paths, note=note, error=missing_detail)
     error_message = record.error if record.error_revision == revision else None
-    return GateReview(gate, stage.id, "waiting", paths, revision, note, error_message)
+    return GateReview(gate, stage.id, "waiting", paths, revision, note, error_message, artifact_hashes=hashes)
 
 
 def check_reviewed_artifacts(
@@ -218,7 +261,7 @@ def check_reviewed_artifacts(
         if revision != review_revision(video, stage, record.review_round, hashes, reviewed):
             raise ReelError("Artifacts changed before approval checks. Run reel gate show again.")
         checks.run(stage, candidate, hashes, lock_fd, warn)
-        current_revision, _ = inspect_gate(video, stage, record, reviewed)
+        current_revision, _, _ = inspect_gate(video, stage, record, reviewed)
         if revision != current_revision:
             raise ReelError("Artifacts changed during approval checks. Run reel gate show again.")
         checks.verify_current_passes(stage, hashes)
@@ -264,10 +307,17 @@ def foreach_gate(
         gate,
         {item: item_review_digest(reviewed_item_hashes(stage, hashes)) for item, hashes in items.items()},
     )
+    artifact_hashes = {
+        f"{item}.{name}": digest for item, hashes in items.items() for name, digest in hashes.items()
+    }
     if gate and gate.approved_revision == revision:
-        return GateReview(stage.gate, stage.id, "approved", paths, revision, note)
+        return GateReview(
+            stage.gate, stage.id, "approved", paths, revision, note, artifact_hashes=artifact_hashes
+        )
     error = gate.error if gate and gate.error_revision == revision else None
-    return GateReview(stage.gate, stage.id, "waiting", paths, revision, note, error)
+    return GateReview(
+        stage.gate, stage.id, "waiting", paths, revision, note, error, artifact_hashes=artifact_hashes
+    )
 
 
 def snapshot_rejected_item(stage: Stage, promotion: Promotion, gate: GateState, previous_dir: Path) -> str:

@@ -1588,7 +1588,7 @@ def decide_gate(
                 if acceptance is not None:
                     # The accepted defects are part of the revision this approval holds.
                     record.cross_review.acceptances.append(acceptance)
-                    approved, _ = inspect_gate(video, stage, record, recorded_review(state, stage))
+                    approved, _, _ = inspect_gate(video, stage, record, recorded_review(state, stage))
                     acceptance.revision = record.approved_revision = approved or revision
         state.save(video)
 

@@ -1,0 +1,41 @@
+pipelines:
+  short:
+    stages:
+      - id: sources
+        executor: agent
+        agent: codex
+        model: gpt-6.2-sol
+        prompt: research.md
+        needs: [brief]
+        produces:
+          research:
+            path: research.md
+      - id: script
+        executor: agent
+        agent: codex
+        model: gpt-6.2-sol
+        prompt: script.md
+        uses: [script-format.md]
+        needs: [brief, research]
+        gate: g2
+        review: review-script
+        produces:
+          script:
+            path: script.md
+      - id: review-script
+        executor: agent
+        agent: codex
+        model: gpt-6.2-astra
+        prompt: review.md
+        uses: [rubric.md, severities.yaml, script-format.md]
+        rubric: {criteria: rubric.md, severities: severities.yaml}
+        needs: [script, research]
+        produces:
+          review:
+            path: review.json
+
+checks:
+  script-citations:
+    artifact: script
+    command: [python3, check_citations.py]
+    uses: [check_citations.py]

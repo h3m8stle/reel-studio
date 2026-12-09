@@ -151,6 +151,24 @@ or rejection when the check definition and the snapshot's contents, declared pat
 and permission bits still match. Execution errors are tried again on eligible ticks.
 Run `reel check` to validate declarations without executing commands.
 
+## Run a science Short to G2
+
+In a channel with an approved G1 that supports sourced science explainers:
+
+```sh
+reel pack add science-shorts
+reel check
+reel new cold-glass --pipeline science-shorts.short --brief brief.md
+reel tick cold-glass
+reel gate show cold-glass g2
+```
+
+The pack researches the brief first and writes a Short script in the language
+set by G1. The script has claim markers in its narration and a source entry for
+each marker. A blocking check validates those links. The reviewer checks whether
+each source actually supports its claim and whether the script fits G1.
+At G2, read the narration and follow the links before deciding on the script.
+
 ## Media artifacts
 
 Set `media: true` on every artifact produced by a media stage. Keep scripts and
@@ -194,9 +212,16 @@ promotes its artifacts. Use `reel status VIDEO` to see stage progress and all
 gate states. `reel gate show VIDEO [GATE]` shows the active gate by default or
 the gate you name, with its artifact paths and review revision when available.
 
+`reel gate show` previews gated Markdown and plain-text files up to 32 KiB
+alongside the revision and cross-review. Use `--full-content` to display
+complete text files after verifying their contents against the gate revision,
+or `--no-content` for just the paths and gate metadata.
+
 Inspect the artifacts and pass the revision shown by `gate show` to
 `reel approve VIDEO GATE REVISION`. If you edit an artifact, run `gate show` again
-for the new revision. Approval runs only applicable blocking checks with
+for the new revision. If the stage has a reviewer, run `reel tick VIDEO` after
+editing to review the changed artifact before you inspect the new revision.
+Approval runs only applicable blocking checks with
 missing or outdated results. A failed check leaves the gate waiting. A changed
 artifact revision needs approval again even if a later stage has already run.
 When a rerun produces the same approved revision, the existing approval still
@@ -233,7 +258,7 @@ that stage as an `agent` stage with a `rubric`:
 - id: check-script
   executor: agent
   agent: codex
-  model: gpt-6.2-mini
+  model: gpt-6.2-astra
   prompt: prompts/review.md
   rubric: {criteria: rubric.md, severities: severities.yaml}
   uses: [rubric.md, severities.yaml]

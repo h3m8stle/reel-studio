@@ -1,7 +1,10 @@
 from collections.abc import Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from json import dumps
+from os import O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close
+from os import open as open_fd
 from pathlib import Path
 from shutil import copy2, copytree, rmtree
 from stat import S_IMODE, S_IRWXU
@@ -50,6 +53,19 @@ def require_no_symlink(video: Path, relative: Path) -> None:
     inside_video = (video / part for part in (relative, *relative.parents) if part.parts)
     if any(path.is_symlink() for path in inside_video):
         raise ReelError(f"Official artifact must not use a symbolic link: {relative}")
+
+
+def open_artifact_nofollow(root: Path, relative: Path) -> int:
+    """Open a validated artifact path without following links in any component."""
+    if relative.is_absolute() or ".." in relative.parts or not relative.name:
+        raise ReelError(f"Invalid relative artifact path: {relative}")
+    with ExitStack() as parents:
+        directory = open_fd(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        parents.callback(close, directory)
+        for part in relative.parts[:-1]:
+            directory = open_fd(part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=directory)
+            parents.callback(close, directory)
+        return open_fd(relative.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=directory)
 
 
 def missing_artifacts(video: Path, relatives: Iterable[Path]) -> tuple[Path, ...]:
