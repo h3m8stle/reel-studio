@@ -149,6 +149,18 @@ def test_gate_show_withholds_full_content_when_the_script_changes_during_read(sh
         (SCRIPT.replace("[C1]\n\n", "[C1]\nA second claim. [C1]\n\n"), "Repeated narration claim IDs: C1."),
         (SCRIPT.replace("example.org", "example.org:abc"), "Source for C1 has an invalid HTTP(S) URL."),
         (SCRIPT.replace("example.org", "example.org:65536"), "Source for C1 has an invalid HTTP(S) URL."),
+        (
+            SCRIPT.replace("[C1]\n\n", "[C1]\nIt condenses 100 grams of water per second.\n\n"),
+            "Numeric claim without a claim ID on narration line 2.",
+        ),
+        (
+            SCRIPT.replace("[C1]\n\n", "[C1] It condenses 100 grams of water per second.\n\n"),
+            "Numeric claim without a claim ID on narration line 1.",
+        ),
+        (
+            SCRIPT.replace("[C1]\n\n", "It forms 100 droplets. The glass feels cold. [C1]\n\n"),
+            "Numeric claim without a claim ID on narration line 1.",
+        ),
     ],
 )
 def test_science_short_rejects_invalid_citations_before_promoting(channel, short_video, script, error):
@@ -159,6 +171,17 @@ def test_science_short_rejects_invalid_citations_before_promoting(channel, short
     assert tick.exit_code == 1, tick.output
     assert error in tick.output
     assert not (channel / "videos/cold-glass/artifacts/script/script.md").exists()
+
+
+def test_science_short_accepts_a_marked_decimal_claim(short_video):
+    runner, adapter = short_video
+    adapter.script = SCRIPT.replace(
+        "A cold glass can collect water from the air.", "The glass collected 0.5 mL."
+    )
+
+    tick = runner.invoke(main, ["tick", "cold-glass"])
+    assert tick.exit_code == 0, tick.output
+    assert "Waiting for gate 'g2'" in tick.output
 
 
 def test_science_short_allows_more_than_one_source_for_a_claim(short_video):
@@ -188,12 +211,24 @@ def test_science_short_requires_a_source_for_each_claim_before_promoting_the_scr
     assert [stage for stage, _ in adapter.calls] == ["sources", "script", "script", "review-script"]
 
 
-def test_science_short_rechecks_citations_when_the_owner_edits_the_script(channel, short_video):
+@pytest.mark.parametrize(
+    ("edited_script", "error"),
+    [
+        (SCRIPT.replace("[C1]\n\n## Sources", "[C1] [C2]\n\n## Sources"), "Missing sources for C2."),
+        (
+            SCRIPT.replace("[C1]\n\n", "[C1]\nIt condenses 100 grams of water per second.\n\n"),
+            "Numeric claim without a claim ID on narration line 2.",
+        ),
+    ],
+)
+def test_science_short_rechecks_citations_when_the_owner_edits_the_script(
+    channel, short_video, edited_script, error
+):
     runner, adapter = short_video
     first_tick = runner.invoke(main, ["tick", "cold-glass"])
     assert first_tick.exit_code == 0, first_tick.output
 
-    adapter.script = SCRIPT.replace("[C1]\n\n## Sources", "[C1] [C2]\n\n## Sources")
+    adapter.script = edited_script
     (channel / "videos/cold-glass/artifacts/script/script.md").write_text(adapter.script)
     reviewed = runner.invoke(main, ["tick", "cold-glass"])
     assert reviewed.exit_code == 0, reviewed.output
@@ -205,5 +240,5 @@ def test_science_short_rechecks_citations_when_the_owner_edits_the_script(channe
     )
     approve = runner.invoke(main, ["approve", "cold-glass", "g2", revision])
     assert approve.exit_code == 1, approve.output
-    assert "Missing sources for C2." in approve.output
+    assert error in approve.output
     assert "g2 (script): waiting" in runner.invoke(main, ["gate", "show", "cold-glass"]).output

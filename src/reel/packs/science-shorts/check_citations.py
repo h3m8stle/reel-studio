@@ -8,7 +8,25 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 CLAIM = re.compile(r"\[(C[1-9][0-9]*)\]")
+CLAIM_BOUNDARY = re.compile(
+    rf"(?P<marker>{CLAIM.pattern})|(?<=[.!?])['\"’”)]*[ \t]+(?![ \t]|{CLAIM.pattern})"
+)
+DIGIT = re.compile(r"\d")
 SOURCE = re.compile(r"- \[(C[1-9][0-9]*)\] \[([^\]\n]+)\]\((https?://[^\s()]+)\) — (.+)")
+
+
+def check_numeric_claims(narration: str) -> None:
+    # A marker closes the preceding claim, even when placed after sentence punctuation.
+    for number, line in enumerate(narration.splitlines(), start=1):
+        start = 0
+        for boundary in CLAIM_BOUNDARY.finditer(line):
+            if boundary.group("marker") is None and DIGIT.search(line, start, boundary.start()):
+                break
+            start = boundary.end()
+        else:
+            if not DIGIT.search(line, start):
+                continue
+        raise ValueError(f"Numeric claim without a claim ID on narration line {number}.")
 
 
 def check_script(script: str) -> None:
@@ -23,6 +41,7 @@ def check_script(script: str) -> None:
     if repeated:
         raise ValueError(f"Repeated narration claim IDs: {', '.join(repeated)}.")
     claims = set(claim_counts)
+    check_numeric_claims(narration.removeprefix("## Narration\n"))
 
     cited = set()
     for line in sources.strip().splitlines():

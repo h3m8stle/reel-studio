@@ -306,10 +306,17 @@ def foreach_gate(
         gate,
         {item: item_review_digest(reviewed_item_hashes(stage, hashes)) for item, hashes in items.items()},
     )
+    artifact_hashes = {
+        f"{item}.{name}": digest for item, hashes in items.items() for name, digest in hashes.items()
+    }
     if gate and gate.approved_revision == revision:
-        return GateReview(stage.gate, stage.id, "approved", paths, revision, note)
+        return GateReview(
+            stage.gate, stage.id, "approved", paths, revision, note, artifact_hashes=artifact_hashes
+        )
     error = gate.error if gate and gate.error_revision == revision else None
-    return GateReview(stage.gate, stage.id, "waiting", paths, revision, note, error)
+    return GateReview(
+        stage.gate, stage.id, "waiting", paths, revision, note, error, artifact_hashes=artifact_hashes
+    )
 
 
 def snapshot_rejected_item(stage: Stage, promotion: Promotion, gate: GateState, previous_dir: Path) -> str:

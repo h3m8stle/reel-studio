@@ -202,6 +202,31 @@ def test_tick_retries_only_the_exhausted_scene(channel, scene_pack):
     assert (pack / "render-log").read_text().splitlines() == ["intro", "end", "end"]
 
 
+def test_collection_gate_shows_verified_text_for_each_item(scene_pack):
+    pack, plan, brief = scene_pack
+    plan.write_text(
+        "- {id: intro, data: {text: 'First scene text'}}\n- {id: end, data: {text: 'Last scene text'}}\n"
+    )
+    add_gate(pack)
+    start(brief)
+    assert "Waiting for gate 'scenes'" in invoke("tick", "rain")
+    inspected = revision()
+
+    for status in ("waiting", "approved"):
+        if status == "approved":
+            invoke("approve", "rain", "scenes", inspected)
+        gate = invoke("gate", "show", "rain", "scenes", "--full-content")
+        assert f"scenes (render): {status}" in gate
+        assert f"Revision: {inspected}" in gate
+        assert "First scene text" in gate
+        assert "Last scene text" in gate
+        paths_only = invoke("gate", "show", "rain", "scenes", "--no-content")
+        assert "intro.clip:" in paths_only
+        assert "end.clip:" in paths_only
+        assert "First scene text" not in paths_only
+        assert "Last scene text" not in paths_only
+
+
 def test_collection_gate_reject_resumes_each_item_and_reviews_manual_edit(channel, scene_pack):
     pack, _, brief = scene_pack
     add_gate(pack)
