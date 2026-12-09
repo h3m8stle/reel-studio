@@ -103,11 +103,11 @@ alongside the CLI installation.
 
 ### Sharing a repository-authored skill
 
-Store the skill and its accompanying files under `.agents/skills/<name>/`.
-Add `!/.agents/skills/<name>/` below the skill rules in the root `.gitignore`
-before committing it. If sharing a Claude Code symlink, also add
-`!/.claude/skills/<name>`. Keep these rules in the repository root: Pi also
-applies ignore files placed inside its skill discovery directories.
+Use the reserved `reel-` prefix for skills authored in this repository. For example,
+commit `.agents/skills/reel-review/` and, if needed, its Claude Code symlink at
+`.claude/skills/reel-review`. Both are already allowed by `.gitignore`; do not use
+this prefix for skills installed from external sources. Keep the rules in the
+repository root: Pi also applies ignore files inside its skill discovery directories.
 
 ## Dependencies
 

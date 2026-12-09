@@ -9,6 +9,8 @@ build/
 .coverage
 .agents/vendor/
 
-# Installed skills and agent links; allowlist repository-authored skills below.
+# Ignore installed skills and links; reserve reel-* for repository-authored skills.
 /.agents/skills/*
 /.claude/skills/*
+!/.agents/skills/reel-*/
+!/.claude/skills/reel-*
