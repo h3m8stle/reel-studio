@@ -165,8 +165,11 @@ clone; the approval of G3 is void in that case already.
   If a repair hits the run cap or exhausts its own retries before any promotion, the
   owner can explicitly accept the still-matching reviewed revision. If the repair
   promoted anything without a successful review, or the media no longer matches, the
-  gate only allows rejection. Rejecting starts a fresh cycle and restores retries on
-  the pending repair path.
+  gate only allows rejection. This includes evidence extraction exhausting its
+  retries after a repair was promoted. Rejecting starts a fresh cycle and restores
+  retries on the pending repair path, including extraction. `tick --retry-item`
+  blocked by a stopped repair reports that it did not retry the item and asks the
+  owner to reject before ticking again.
   The promoted review file stays bound to the media it judged. If the owner waives a
   failed review of other media, the waiver records the reason without carrying over
   defects from the earlier review.

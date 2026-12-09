@@ -521,6 +521,58 @@ def test_g3_cannot_approve_promoted_repair_until_reviewed(
     assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
 
 
+def test_g3_reject_restores_extractor_retries_after_a_promoted_repair(
+    tmp_path, channel, monkeypatch, video_review
+):
+    stages, adapter = video_review
+    _, final, extract = stages
+    final["command"][2] += (
+        "; output = Path(os.environ['REEL_STAGING']) / 'final.mp4'; "
+        "output.open('ab').write(b'\\0\\0\\0\\x08free' if os.getenv('REEL_TEST_REPAIR') else b'')"
+    )
+    extract["command"] = [
+        sys.executable,
+        "-c",
+        "import os, runpy, sys; "
+        "sys.exit(7) if os.getenv('REEL_TEST_REPAIR') == 'fail' else runpy.run_path('extract.py')",
+    ]
+    set_max_retries(channel, 0)
+    write_pack(channel, stages)
+
+    def judge(number):
+        if number == 1:
+            monkeypatch.setenv("REEL_TEST_REPAIR", "fail")
+            return [defect()]
+        return []
+
+    adapter.defects = judge
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "Stage 'extract' failed" in failed.output
+    assert "exited with status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "repair_failed" in shown
+    assert "agent runs: 1/12" in shown
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    denied = runner.invoke(
+        main, ["approve", "rain", "g3", revision, "--accept-defects", "--reason", "Checked manually."]
+    )
+    assert denied.exit_code == 1, denied.output
+    assert "promoted video repair has no successful review" in denied.output
+
+    invoke(runner, "reject", "rain", "g3", revision, "--note", "Regenerate the evidence.")
+    # Keep the repaired final byte-identical so a new fingerprint cannot restore retries.
+    monkeypatch.setenv("REEL_TEST_REPAIR", "retry")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    assert len(adapter.calls) == 2
+
+
 def test_identical_excerpts_at_different_cues_are_independent_defects(tmp_path, channel, video_review):
     _, adapter = video_review
     narration = channel / "packs/demo/narration.json"
@@ -665,6 +717,13 @@ def test_g3_recovers_when_repair_runs_out(
     calls_before_decision = failures + success_before_failure
     assert len(scene_runs) == calls_before_decision
     assert len(adapter.calls) == 1
+    if foreach:
+        item = "scene[two]" if partial else "scene[one]"
+        blocked = runner.invoke(main, ["tick", "rain", "--retry-item", item])
+        assert blocked.exit_code == 1, blocked.output
+        assert f"Cannot retry {item}" in blocked.output
+        assert "Reject the gate, then run reel tick again." in blocked.output
+        assert len(scene_runs) == calls_before_decision
     acceptance = ["approve", "rain", "g3", revision, "--accept-defects", "--reason", "Checked manually."]
     if partial or media_changed:
         denied = runner.invoke(main, acceptance)

@@ -1849,7 +1849,7 @@ class VideoRepair:
 
 
 def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict[str, VideoRepair]:
-    """Locate resumed repair batches and stages that can be rerun to produce the final."""
+    """Locate pending repair batches and their stages up to the reviewer."""
     producers = {name: stage.id for stage in pipeline.stages for name in stage.produces}
     deps = {stage.id: stage_dependencies(stage, producers) for stage in pipeline.stages}
     repairs = {}
@@ -1868,6 +1868,8 @@ def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict
         for name in ancestors(maker.id, deps):
             if target_stages.intersection(ancestors(name, deps)):
                 repairs[name] = repair
+        for name in maker.review_chain[:-1]:
+            repairs[name] = repair
     return repairs
 
 
@@ -1911,6 +1913,12 @@ def run_pipeline_pass(
         progress = state.stages[stage.id]
         video_repair = repairs.get(stage.id)
         if video_repair is not None and video_repair.record.repair_stopped:
+            if retry:
+                stage_id, item = retry[0]
+                raise ReelError(
+                    f"Cannot retry {stage_id}[{item}]: gate {video_repair.maker.gate!r} is waiting after "
+                    "a stopped video repair. Reject the gate, then run reel tick again."
+                )
             return video_repair.maker.gate
         if stage.foreach:
             retry_item = retry.pop() if retry and retry[0][0] == stage.id else None
