@@ -521,6 +521,58 @@ def test_g3_cannot_approve_promoted_repair_until_reviewed(
     assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
 
 
+def test_g3_reject_restores_extractor_retries_after_a_promoted_repair(
+    tmp_path, channel, monkeypatch, video_review
+):
+    stages, adapter = video_review
+    _, final, extract = stages
+    final["command"][2] += (
+        "; output = Path(os.environ['REEL_STAGING']) / 'final.mp4'; "
+        "output.open('ab').write(b'\\0\\0\\0\\x08free' if os.getenv('REEL_TEST_REPAIR') else b'')"
+    )
+    extract["command"] = [
+        sys.executable,
+        "-c",
+        "import os, runpy, sys; "
+        "sys.exit(7) if os.getenv('REEL_TEST_REPAIR') == 'fail' else runpy.run_path('extract.py')",
+    ]
+    set_max_retries(channel, 0)
+    write_pack(channel, stages)
+
+    def judge(number):
+        if number == 1:
+            monkeypatch.setenv("REEL_TEST_REPAIR", "fail")
+            return [defect()]
+        return []
+
+    adapter.defects = judge
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "Stage 'extract' failed" in failed.output
+    assert "exited with status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "repair_failed" in shown
+    assert "agent runs: 1/12" in shown
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    denied = runner.invoke(
+        main, ["approve", "rain", "g3", revision, "--accept-defects", "--reason", "Checked manually."]
+    )
+    assert denied.exit_code == 1, denied.output
+    assert "promoted video repair has no successful review" in denied.output
+
+    invoke(runner, "reject", "rain", "g3", revision, "--note", "Regenerate the evidence.")
+    # Keep the repaired final byte-identical so a new fingerprint cannot restore retries.
+    monkeypatch.setenv("REEL_TEST_REPAIR", "retry")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    assert len(adapter.calls) == 2
+
+
 def test_identical_excerpts_at_different_cues_are_independent_defects(tmp_path, channel, video_review):
     _, adapter = video_review
     narration = channel / "packs/demo/narration.json"
@@ -566,9 +618,24 @@ def test_video_review_recognizes_a_carried_frame_after_its_anchor_changes(tmp_pa
     assert "Review rounds: 1/4, reviews: 2/5, agent runs: 2/12" in shown
 
 
-@pytest.mark.parametrize(("retries", "foreach"), [(20, False), (10, False), (10, True)])
-def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
-    tmp_path, channel, video_review, retries, foreach
+@pytest.mark.parametrize(
+    ("retries", "foreach", "partial", "media_changed", "reject"),
+    [
+        (20, False, False, False, False),
+        (10, False, False, False, False),
+        (10, False, False, False, True),
+        (10, True, False, False, False),
+        (10, True, False, False, True),
+        (2, False, False, False, False),
+        (2, False, False, False, True),
+        (2, True, False, False, False),
+        (2, True, False, False, True),
+        (2, True, True, False, True),
+        (2, True, False, True, True),
+    ],
+)
+def test_g3_recovers_when_repair_runs_out(
+    tmp_path, channel, video_review, retries, foreach, partial, media_changed, reject
 ):
     stages, adapter = video_review
     reviewer, maker, _ = stages
@@ -587,6 +654,9 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
         scene["foreach"] = {"artifact": "scenes", "format": "json"}
         maker.pop("needs")
         maker["needs_collections"] = ["scene"]
+        items = [{"id": "one", "data": {}}]
+        if partial:
+            items.append({"id": "two", "data": {}})
         stages_to_write.append(
             {
                 "id": "scenes",
@@ -594,7 +664,9 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
                 "command": [
                     "sh",
                     "-c",
-                    """printf '%s' > "$REEL_STAGING/scenes.json" '[{"id":"one","data":{}}]'""",
+                    'printf \'%s\' "$1" > "$REEL_STAGING/scenes.json"',
+                    "sh",
+                    json.dumps(items),
                 ],
                 "produces": {"scenes": {"path": "scenes.json"}},
             }
@@ -603,38 +675,78 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
     write_pack(channel, stages_to_write)
     judge = adapter.run
     scene_runs = []
+    fail_repairs = True
+    # In the partial case, both initial items and the first item repair succeed.
+    success_before_failure = 3 if partial else 1
 
     def make_or_judge(model, prompt, work, log, lock_fd, *, images=()):
         if model == "scene":
             scene_runs.append(model)
-            if len(scene_runs) > 1:
+            if fail_repairs and len(scene_runs) > success_before_failure:
                 return 7
-            (work / "scene.md").write_text("The original scene.\n")
+            (work / "scene.md").write_text(f"Scene attempt {len(scene_runs)}.\n")
             return 0
         return judge(model, prompt, work, log, lock_fd, images=images)
 
     adapter.run = make_or_judge
-    adapter.defects = lambda number: [defect(target="scene[one]" if foreach else "scene")]
+    adapter.defects = lambda number: (
+        [defect(target="scene[one]"), defect(target="scene[two]")]
+        if partial
+        else [defect(target="scene[one]" if foreach else "scene")]
+    )
     runner = CliRunner()
     start_video(tmp_path, runner)
-    for _ in range(11):
+    failures = min(retries + 1, 11)
+    for _ in range(failures):
         failed = runner.invoke(main, ["tick", "rain"])
         assert failed.exit_code == 1
         assert "exited with status 7" in failed.output
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    if media_changed:
+        subtitles = channel / "videos/rain/artifacts/extract/evidence/subtitles.srt"
+        with subtitles.open("a") as stream:
+            stream.write("\n")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
     gate = invoke(runner, "gate", "show", "rain", "g3")
-    assert "run_cap" in gate
-    assert "agent runs: 12/12" in gate
-    assert "nothing to approve" not in gate
+    assert ("run_cap" if failures == 11 else "repair_failed") in gate
+    assert f"agent runs: {failures + 1 + partial}/12" in gate
+    assert ("nothing to approve" in gate) == (partial or media_changed)
     revision = next(
         line.removeprefix("Revision: ") for line in gate.splitlines() if line.startswith("Revision: ")
     )
-    invoke(
-        runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Scene checked manually."
-    )
-    assert "Video 'rain' is complete" in invoke(runner, "tick", "rain")
-    assert len(scene_runs) == 12
+    calls_before_decision = failures + success_before_failure
+    assert len(scene_runs) == calls_before_decision
     assert len(adapter.calls) == 1
+    if foreach:
+        item = "scene[two]" if partial else "scene[one]"
+        blocked = runner.invoke(main, ["tick", "rain", "--retry-item", item])
+        assert blocked.exit_code == 1, blocked.output
+        assert f"Cannot retry {item}" in blocked.output
+        assert "Reject the gate, then run reel tick again." in blocked.output
+        assert len(scene_runs) == calls_before_decision
+    acceptance = ["approve", "rain", "g3", revision, "--accept-defects", "--reason", "Checked manually."]
+    if partial or media_changed:
+        denied = runner.invoke(main, acceptance)
+        assert denied.exit_code == 1, denied.output
+        assert (
+            "promoted video repair has no successful review" if partial else "no longer matches"
+        ) in denied.output
+    if reject:
+        invoke(runner, "reject", "rain", "g3", revision, "--note", "Try the scene again.")
+        fail_repairs = False
+        adapter.defects = lambda number: []
+        assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+        assert len(scene_runs) == calls_before_decision + 1
+        assert len(adapter.calls) == 2
+        assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    else:
+        denied = runner.invoke(main, acceptance[:4])
+        assert denied.exit_code == 1, denied.output
+        assert "--accept-defects" in denied.output
+        invoke(runner, *acceptance)
+        assert "Video 'rain' is complete" in invoke(runner, "tick", "rain")
+        assert len(scene_runs) == calls_before_decision
+        assert len(adapter.calls) == 1
 
 
 @pytest.mark.parametrize("changed", ["location", "target", "same", "frame-alias"])
