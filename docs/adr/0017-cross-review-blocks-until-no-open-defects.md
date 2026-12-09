@@ -154,9 +154,11 @@ clone; the approval of G3 is void in that case already.
   outputs also determine a preceding gate's approval are ineligible. Each target
   receives only its own blocking defects.
 - Visual locations are `tile:SHEET:TILE` (one-based, row-major) or `time:MM:SS.mmm`.
-  The excerpt quotes the corresponding timestamp from the index. Text locations are
+  The excerpt quotes the corresponding timestamp from the index. Both visual forms
+  identify the same defect when they refer to the same frame. Text locations are
   `narration:START-END` or `subtitle:START-END` in milliseconds. The excerpt quotes
-  text from that cue. Resolved defects retain their previous anchor.
+  text from that cue. Resolved defects retain their previous anchor if it no longer
+  exists in the evidence.
 - G3 records the hashes of the final and extracted evidence. A clone rebuilds both
   through their command stages and keeps the approval if the hashes match. If either
   changes, G3 requires a new review and approval, even if the new verdict is identical.

@@ -1008,6 +1008,8 @@ def run_foreach(
         )
         if decision is None:
             continue
+        if video_repair is not None:
+            video_repair.reserve_agent_run(stage, video, state, exhausted=decision == "exhausted")
         if decision == "exhausted":
             if attempt.status == "running":
                 attempt.status = progress.status = "failed"
@@ -1019,8 +1021,6 @@ def run_foreach(
             )
         if item in progress.unverified_items:
             progress.unverified_items.remove(item)
-        if video_repair is not None:
-            video_repair.count_agent(stage, video, state)
         attempt.failures = decision
         attempt.status = "running"
         attempt.attempt_fingerprint = work.inputs.fingerprint
@@ -1837,13 +1837,14 @@ class VideoRepair:
     record: CrossReviewState
     defects: dict[str, tuple[Defect, ...]]
 
-    def count_agent(self, stage: Stage, video: Path, state: VideoState) -> None:
+    def reserve_agent_run(self, stage: Stage, video: Path, state: VideoState, *, exhausted: bool) -> None:
         if not isinstance(stage, AgentStage):
             return
         if self.record.runs >= MAX_RUNS and self.maker.gate is not None:
             escalate(video, state, self.maker, "run_cap")
             raise VideoRepairRunCapError(self.maker.gate)
-        self.record.runs += 1
+        if not exhausted:
+            self.record.runs += 1
 
 
 def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict[str, VideoRepair]:
@@ -1954,6 +1955,8 @@ def run_pipeline_pass(
             # does not run the review stage again, and a failed one is not escalated
             # again after the owner accepted it (ADR-0017).
             action = "skip"
+        if video_repair is not None and action in {"run", "exhausted"}:
+            video_repair.reserve_agent_run(stage, video, state, exhausted=action == "exhausted")
         if action == "exhausted":
             if progress.status == "running":
                 progress.status = "failed"
@@ -1967,6 +1970,7 @@ def run_pipeline_pass(
         record = cross_review_record(state, cycle_stage) if cycle_stage is not None else None
         if (
             action == "run"
+            and video_repair is None
             and record is not None
             and isinstance(stage, AgentStage)
             and (record.runs >= MAX_RUNS or (record.reviews or 0) >= MAX_REVIEWS)
@@ -1999,7 +2003,6 @@ def run_pipeline_pass(
             review_media = None
             if video_repair is not None:
                 defects = video_repair.defects.get(stage.id, ())
-                video_repair.count_agent(stage, video, state)
             if (
                 record is not None
                 and video_repair is None

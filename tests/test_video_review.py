@@ -539,8 +539,36 @@ def test_identical_excerpts_at_different_cues_are_independent_defects(tmp_path, 
     assert "Blocking defect: [major] bad-frame at narration:1000-2000" in shown
 
 
+def test_video_review_rejects_duplicate_anchors_for_the_same_frame(tmp_path, channel, video_review):
+    _, adapter = video_review
+    adapter.defects = lambda number: [defect(), defect(location="time:00:00.000")]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "The review file repeats" in failed.output
+    assert not (channel / "videos/rain/artifacts/check-script/review.json").exists()
+
+
+def test_video_review_recognizes_a_carried_frame_after_its_anchor_changes(tmp_path, channel, video_review):
+    stages, adapter = video_review
+    stages[1]["command"][2] += (
+        "; output = Path(os.environ['REEL_STAGING']) / 'final.mp4'; "
+        "output.open('ab').write(b'\\0\\0\\0\\x08free' if 'REEL_REVIEW_DEFECTS' in os.environ else b'')"
+    )
+    write_pack(channel, stages)
+    adapter.defects = lambda number: [defect(location="tile:1:1" if number == 1 else "time:00:00.000")]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "no_progress" in shown
+    assert "Review rounds: 1/4, reviews: 2/5, agent runs: 2/12" in shown
+
+
+@pytest.mark.parametrize(("retries", "foreach"), [(20, False), (10, False), (10, True)])
 def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
-    tmp_path, channel, video_review
+    tmp_path, channel, video_review, retries, foreach
 ):
     stages, adapter = video_review
     reviewer, maker, _ = stages
@@ -554,8 +582,25 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
         "prompt": "review.md",
         "produces": {"scene": {"path": "scene.md"}},
     }
-    set_max_retries(channel, 20)
-    write_pack(channel, [*stages, scene])
+    stages_to_write = [*stages, scene]
+    if foreach:
+        scene["foreach"] = {"artifact": "scenes", "format": "json"}
+        maker.pop("needs")
+        maker["needs_collections"] = ["scene"]
+        stages_to_write.append(
+            {
+                "id": "scenes",
+                "executor": "command",
+                "command": [
+                    "sh",
+                    "-c",
+                    """printf '%s' > "$REEL_STAGING/scenes.json" '[{"id":"one","data":{}}]'""",
+                ],
+                "produces": {"scenes": {"path": "scenes.json"}},
+            }
+        )
+    set_max_retries(channel, retries)
+    write_pack(channel, stages_to_write)
     judge = adapter.run
     scene_runs = []
 
@@ -569,7 +614,7 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
         return judge(model, prompt, work, log, lock_fd, images=images)
 
     adapter.run = make_or_judge
-    adapter.defects = lambda number: [defect(target="scene")]
+    adapter.defects = lambda number: [defect(target="scene[one]" if foreach else "scene")]
     runner = CliRunner()
     start_video(tmp_path, runner)
     for _ in range(11):
@@ -579,6 +624,7 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
     gate = invoke(runner, "gate", "show", "rain", "g3")
     assert "run_cap" in gate
+    assert "agent runs: 12/12" in gate
     assert "nothing to approve" not in gate
     revision = next(
         line.removeprefix("Revision: ") for line in gate.splitlines() if line.startswith("Revision: ")
@@ -591,7 +637,7 @@ def test_owner_can_accept_retained_final_if_cap_stopped_repair_before_promotion(
     assert len(adapter.calls) == 1
 
 
-@pytest.mark.parametrize("changed", ["location", "target", "same"])
+@pytest.mark.parametrize("changed", ["location", "target", "same", "frame-alias"])
 def test_video_acceptance_applies_only_to_the_accepted_anchor_and_target(
     tmp_path, channel, video_review, changed
 ):
@@ -610,7 +656,8 @@ def test_video_acceptance_applies_only_to_the_accepted_anchor_and_target(
     narration.write_text(
         '[{"start_ms":0,"end_ms":1000,"text":"Rain."},{"start_ms":1000,"end_ms":2000,"text":"Rain."}]\n'
     )
-    adapter.defects = lambda number: [defect(location="narration:0-1000", excerpt="Rain.")]
+    accepted = defect() if changed == "frame-alias" else defect(location="narration:0-1000", excerpt="Rain.")
+    adapter.defects = lambda number: [accepted]
     runner = CliRunner()
     start_video(tmp_path, runner)
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
@@ -618,12 +665,16 @@ def test_video_acceptance_applies_only_to_the_accepted_anchor_and_target(
     revision = next(
         line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
     )
-    invoke(runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "First cue checked.")
+    invoke(runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Anchor checked.")
 
-    candidate = defect(
-        location="narration:1000-2000" if changed == "location" else "narration:0-1000",
-        excerpt="Rain.",
-        target="prep" if changed == "target" else "final",
+    candidate = (
+        defect(location="time:00:00.000")
+        if changed == "frame-alias"
+        else defect(
+            location="narration:1000-2000" if changed == "location" else "narration:0-1000",
+            excerpt="Rain.",
+            target="prep" if changed == "target" else "final",
+        )
     )
     adapter.defects = lambda number: [candidate]
     evidence = channel / "videos/rain/artifacts/extract/evidence/subtitles.srt"
@@ -631,7 +682,7 @@ def test_video_acceptance_applies_only_to_the_accepted_anchor_and_target(
         stream.write("\n")
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
     shown = invoke(runner, "gate", "show", "rain", "g3")
-    if changed == "same":
+    if changed in {"same", "frame-alias"}:
         assert "Cross-review: clear" in shown
         approve(runner, "g3")
     else:

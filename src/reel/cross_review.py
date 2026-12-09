@@ -85,6 +85,13 @@ ESCALATION_TEXT: dict[Escalation, str] = {
 }
 
 
+def video_defect_identity(code: str, excerpt: str, target: str, location: str) -> tuple[str, ...]:
+    # Visual anchors have already been validated to quote the exact frame timestamp.
+    if location.startswith(("tile:", "time:")):
+        location = f"time:{excerpt}"
+    return code, excerpt, target, location
+
+
 class DefectKey(StrictModel):
     """A text defect, identified by code and whitespace-normalised excerpt."""
 
@@ -100,6 +107,10 @@ class VideoDefectKey(DefectKey):
 
     location: str
     target: str
+
+    @property
+    def identity(self) -> tuple[str, ...]:
+        return video_defect_identity(self.code, self.excerpt, self.target, self.location)
 
     def as_list(self) -> list[str]:
         return [*super().as_list(), self.location, self.target]
@@ -136,8 +147,10 @@ class Defect:
     status: Literal["open", "resolved"] = "open"
 
     def identity(self, *, video: bool) -> tuple[str, ...]:
-        identity = (self.code, normalize_whitespace(self.excerpt), self.target)
-        return (*identity, self.location) if video else identity
+        excerpt = normalize_whitespace(self.excerpt)
+        if video:
+            return video_defect_identity(self.code, excerpt, self.target, self.location)
+        return self.code, excerpt, self.target
 
     @property
     def repair_target(self) -> tuple[str, str | None]:
@@ -234,6 +247,15 @@ class Review:
 
     @property
     def blocking(self) -> tuple[Defect, ...]:
+        if not self.accepted:
+            return tuple(defect for defect in self.defects if defect.blocking)
+        if self.video:
+            accepted = {key.identity for key in self.accepted if isinstance(key, VideoDefectKey)}
+            return tuple(
+                defect
+                for defect in self.defects
+                if defect.blocking and defect.identity(video=True) not in accepted
+            )
         return tuple(
             defect
             for defect in self.defects
@@ -381,12 +403,18 @@ def validate_review(
     video = evidence is not None and video_targets is not None
     seen: set[tuple[str, ...]] = set()
     carried = {defect.identity(video=video) for defect in previous or ()}
+    carried_anchors = (
+        {(*defect.identity(video=False), defect.location) for defect in previous or ()} if video else set()
+    )
     for defect in review.defects:
         label = f"defect {defect.code!r} at {defect.location!r}"
         identity = defect.identity(video=video)
         if evidence is not None and video_targets is not None:
-            # A resolved defect can still refer to an item or evidence removed by the repair.
-            if defect.status == "open" or identity not in carried:
+            # Only an unchanged resolved anchor can refer to evidence removed by the repair.
+            if (
+                defect.status == "open"
+                or (*defect.identity(video=False), defect.location) not in carried_anchors
+            ):
                 stage_id, item = defect.repair_target
                 items = video_targets.get(stage_id)
                 allowed_item = item is None if items is None else item in items
