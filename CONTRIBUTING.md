@@ -73,19 +73,19 @@ uv run pre-commit install
 ## Agent skills
 
 The agent workflow in `AGENTS.md` uses [Matt Pocock's skills](https://github.com/mattpocock/skills).
-The lockfile also includes Vercel's `find-skills`, restored like any other external
-skill. From the repository root, restore the pinned project skills:
+Use the Skills CLI to manage project skills for OMP, Codex, Antigravity CLI, and
+Claude Code. From the repository root, restore the versions pinned in
+`skills-lock.json`, including Vercel's `find-skills`:
 
 ```bash
-npx skills@latest install -a pi --frozen-lockfile
+npx skills@latest install -a pi claude-code --frozen-lockfile
 ```
 
-Use `-a pi` for OMP: the Skills CLI installs the shared files in `.agents/skills/`,
-which OMP scans directly. Reopen OMP from the repository root and use `omp skill list`
-to check discovery. Invoke workflow skills explicitly, for example `/skill:to-spec`.
-For Claude Code, use `-a claude-code` to create its project-local links; Codex and
-Antigravity can read the shared directory. You can also omit `-a` to use the
-Skills CLI's agent selection.
+`pi` selects the shared `.agents/skills/` directory read by OMP, Codex, and
+Antigravity CLI. `claude-code` also creates project-local links in
+`.claude/skills/`; omit it if you do not use Claude Code. Reopen OMP from the
+repository root and run `omp skill list` to check discovery. Invoke workflow
+skills explicitly, for example `/skill:to-spec`.
 
 To change the pinned skill set, add the desired skills explicitly:
 
@@ -98,8 +98,10 @@ To update the existing Matt Pocock pins, run
 `npx skills@latest update --project --source mattpocock/skills`. Commit changes to
 `skills-lock.json`, not the files or links created by the installer.
 
-Do not pass `-g` or enable the old Matt Pocock marketplace plugin in this repo
-alongside the CLI installation.
+If you previously enabled the Matt Pocock marketplace plugin yourself, disable it
+for this repository to avoid loading a second copy. The project no longer enables
+the Claude Code or Codex plugin or registers a separate Antigravity vendor clone.
+Do not pass `-g` when installing project skills.
 
 ### Sharing a repository-authored skill
 
