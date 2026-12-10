@@ -166,6 +166,8 @@ def approve_g1(root: Path, revision: str, owner: str) -> None:
     owner = owner.strip()
     if not owner:
         raise ReelError("The approving owner name must not be blank.")
+    if owner.startswith("<") and owner.endswith(">"):
+        raise ReelError("Enter the approving owner name without surrounding angle brackets (< and >).")
 
     positioning = channel_path(root, root / "g1")
     # Lock the directory so concurrent approvals cannot replace each other's records.

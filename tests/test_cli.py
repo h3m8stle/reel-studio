@@ -61,6 +61,99 @@ def test_owner_can_review_and_approve_positioning_before_adding_a_pack(tmp_path,
     assert snapshot.read_text() == "modified\n"
 
 
+@pytest.fixture
+def g1_draft(tmp_path, monkeypatch):
+    runner = CliRunner()
+    root = tmp_path / "channel"
+    initialized = runner.invoke(main, ["init", str(root)])
+    assert initialized.exit_code == 0, initialized.output
+    monkeypatch.chdir(root)
+    draft = root / "g1" / "positioning.yaml"
+    contents = DEMO_POSITIONING.read_bytes()
+    draft.write_bytes(contents)
+    return runner, draft, hashlib.sha256(contents).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("owner", "error"),
+    [
+        ("<tên bạn>", "without surrounding angle brackets"),
+        ("  <tên bạn>  ", "without surrounding angle brackets"),
+        ("<>", "without surrounding angle brackets"),
+        ("<   >", "without surrounding angle brackets"),
+        ("<<An>>", "without surrounding angle brackets"),
+        ("<An> <Bình>", "without surrounding angle brackets"),
+        ("", "The approving owner name must not be blank."),
+        (" \t ", "The approving owner name must not be blank."),
+    ],
+)
+def test_g1_rejects_placeholder_or_blank_owner_without_writing(g1_draft, owner, error):
+    runner, draft, revision = g1_draft
+
+    result = runner.invoke(main, ["g1", "approve", revision, "--by", owner])
+
+    assert result.exit_code == 1, result.output
+    assert error in result.output
+    for name in ("revisions", "approvals", "active"):
+        assert not (draft.parent / name).exists()
+
+
+@pytest.mark.parametrize(
+    ("owner", "expected"),
+    [
+        ("  Nguyễn An  ", "Nguyễn An"),
+        ("An <Biên tập>", "An <Biên tập>"),
+        ("<An> Nguyễn", "<An> Nguyễn"),
+        ("〈An〉", "〈An〉"),
+        ("＜An＞", "＜An＞"),
+    ],
+)
+def test_g1_records_trimmed_owner_without_enclosing_ascii_brackets(g1_draft, owner, expected):
+    runner, draft, revision = g1_draft
+
+    result = runner.invoke(main, ["g1", "approve", revision, "--by", owner])
+
+    assert result.exit_code == 0, result.output
+    record = json.loads((draft.parent / "approvals" / f"{revision}.json").read_bytes())
+    assert record["approved_by"] == expected
+
+
+def test_g1_rejects_placeholder_on_reactivation_without_changing_legacy_approval(g1_draft):
+    runner, draft, first = g1_draft
+    g1 = draft.parent
+    first_contents = draft.read_bytes()
+    approved = runner.invoke(main, ["g1", "approve", first, "--by", "Nguyễn An"])
+    assert approved.exit_code == 0, approved.output
+
+    first_approval = g1 / "approvals" / f"{first}.json"
+    legacy = json.loads(first_approval.read_bytes())
+    legacy["approved_by"] = "<tên bạn>"
+    first_approval.write_text(json.dumps(legacy), encoding="utf-8")
+
+    second_contents = first_contents + b"\n# New revision\n"
+    draft.write_bytes(second_contents)
+    second = hashlib.sha256(second_contents).hexdigest()
+    approved = runner.invoke(main, ["g1", "approve", second, "--by", "Nguyễn An"])
+    assert approved.exit_code == 0, approved.output
+
+    protected = {
+        path: path.read_bytes()
+        for revision in (first, second)
+        for path in (g1 / "approvals" / f"{revision}.json", g1 / "revisions" / f"{revision}.yaml")
+    }
+    draft.write_bytes(first_contents)
+    rejected = runner.invoke(main, ["g1", "approve", first, "--by", "<tên bạn>"])
+    assert rejected.exit_code == 1, rejected.output
+    assert "without surrounding angle brackets" in rejected.output
+    assert (g1 / "active").read_text() == second + "\n"
+    assert {path: path.read_bytes() for path in protected} == protected
+
+    reactivated = runner.invoke(main, ["g1", "approve", first, "--by", "Nguyễn An"])
+    assert reactivated.exit_code == 0, reactivated.output
+    assert (g1 / "active").read_text() == first + "\n"
+    assert {path: path.read_bytes() for path in protected} == protected
+
+
 @pytest.mark.parametrize("has_g1_directory", [False, True])
 def test_g1_points_existing_channels_to_the_draft_template(tmp_path, monkeypatch, has_g1_directory):
     monkeypatch.chdir(tmp_path)
