@@ -57,9 +57,11 @@ one agent run on a fresh clone, and the G3 approval is void in that case already
 A video made with a `foreach` stage (ADR-0009) uses `state.json` version 2. Each stage
 record then also holds `items`, an attempt record per item ID (status, failures, error,
 fingerprint, artifact hashes), and `active_items`, the IDs the stage last ran for, in
-order. A video that has no `foreach` stage stays on version 1 and `reel` explains why
-when its pipeline later gains one: that needs a new pipeline name, because moving a v1
-video is out of scope.
+order. A video that has no `foreach` stage stays on version 1. A completed v1 video
+can explicitly upgrade to v2 when its existing pipeline gains appended `foreach`
+stages. Upgrade verifies the original stages and approvals and writes only state and
+media ignore rules; it does not run stages. Before new stages run, restoring the original
+pack and rolling back restores the previous state and ignore file from a local backup.
 
 - Item artifacts live in `artifacts/<stage>/items/<id>/`. Text items are tracked; for a
   media stage `reel new` ignores `artifacts/<stage>/items/` like any other media.

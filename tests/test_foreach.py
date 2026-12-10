@@ -99,6 +99,30 @@ def start(brief):
     invoke("new", "rain", "--pipeline", "demo.scenes", "--brief", str(brief))
 
 
+def test_upgrade_rejects_reordered_independent_stages(channel, scene_pack):
+    pack, _, brief = scene_pack
+    manifest = pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    pipeline = config["pipelines"]["scenes"]
+    write, render, _ = pipeline["stages"]
+    seed = {**write, "id": "seed", "produces": {"seed-list": {"path": "scenes.yaml"}}}
+    pipeline["stages"] = [write, seed]
+    manifest.write_text(yaml.safe_dump(config))
+    start(brief)
+    invoke("tick", "rain")
+    video = channel / "videos/rain"
+    before = [(video / path).read_bytes() for path in ("state.json", ".gitignore")]
+
+    pipeline["stages"] = [seed, write, render]
+    manifest.write_text(yaml.safe_dump(config))
+    invoke("check")
+    result = CliRunner().invoke(main, ["upgrade", "rain"])
+    assert result.exit_code == 1, result.output
+    assert "in their original order" in result.output
+    assert [(video / path).read_bytes() for path in ("state.json", ".gitignore")] == before
+    assert not (video / ".staging/v1-upgrade").exists()
+
+
 def test_foreach_reruns_only_the_changed_scene_and_preserves_assembly_order(channel, scene_pack):
     pack, plan, brief = scene_pack
     start(brief)

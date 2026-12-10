@@ -156,8 +156,12 @@ class VideoState(StrictModel):
     @classmethod
     def load(cls, video: Path) -> Self:
         path = video / "state.json"
+        return cls.parse(path.read_bytes(), path)
+
+    @classmethod
+    def parse(cls, contents: bytes, path: Path) -> Self:
         try:
-            state = cls.model_validate_json(path.read_bytes())
+            state = cls.model_validate_json(contents)
             if state.schema_version == 1 and any(
                 stage.items or stage.active_items is not None or stage.unverified_items
                 for stage in state.stages.values()
@@ -170,6 +174,9 @@ class VideoState(StrictModel):
     def save(self, video: Path) -> None:
         staging = video / ".staging"
         staging.mkdir(exist_ok=True)
+        write_atomically(video / "state.json", self.contents(), staging=staging)
+
+    def contents(self) -> bytes:
         exclude = set()
         if self.g1_revision is None:
             exclude.add("g1_revision")
@@ -224,7 +231,7 @@ class VideoState(StrictModel):
             )
             + "\n"
         )
-        write_atomically(video / "state.json", contents.encode("utf-8"), staging=staging)
+        return contents.encode("utf-8")
 
 
 def stage_action(
@@ -276,18 +283,7 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
             draft.mkdir()
             copyfile(brief, draft / "brief.md")
             (draft / "video.yaml").write_text(f"pipeline: {dumps(pipeline)}\n", encoding="utf-8")
-            rules = ["/.staging/"]
-            for stage in resolved.stages:
-                if stage.produces_media:
-                    paths = official_paths(stage).values()
-                    if stage.foreach:
-                        rules.append(f"/artifacts/{stage.id}/items/")
-                        continue
-                    for path in paths:
-                        literal = "".join(
-                            "\\" + char if char in r"\*?[] " else char for char in path.as_posix()
-                        )
-                        rules.append(f"/{literal}")
+            rules = ["/.staging/", *media_ignore_rules(resolved.stages)]
             (draft / ".gitignore").write_text("\n".join(rules) + "\n", encoding="utf-8")
             VideoState(
                 schema_version=2 if any(stage.foreach for stage in resolved.stages) else 1,
@@ -298,6 +294,18 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
                 },
             ).save(draft)
             draft.rename(video)
+
+
+def media_ignore_rules(stages: tuple[Stage, ...]) -> Iterator[str]:
+    for stage in stages:
+        if not stage.produces_media:
+            continue
+        if stage.foreach:
+            yield f"/artifacts/{stage.id}/items/"
+            continue
+        for path in official_paths(stage).values():
+            literal = "".join("\\" + char if char in r"\*?[] " else char for char in path.as_posix())
+            yield f"/{literal}"
 
 
 def find_video(root: Path, name: str) -> Path:

@@ -1,5 +1,8 @@
 import json
+import sys
+from hashlib import sha256
 from pathlib import Path
+from subprocess import run
 
 import pytest
 from click.testing import CliRunner
@@ -7,6 +10,246 @@ from click.testing import CliRunner
 from reel import gates
 from reel.agents import AGENT_ADAPTERS
 from reel.cli import main
+
+
+@pytest.fixture
+def short_extension(channel, short_video):
+    runner, adapter = short_video
+    video = channel / "videos/cold-glass"
+    pack = channel / "packs/science-shorts"
+    manifest = pack / "pack.yaml"
+    original_pack = manifest.read_text()
+    result = runner.invoke(main, ["tick", "cold-glass"])
+    assert result.exit_code == 0, result.output
+    gate = runner.invoke(main, ["gate", "show", "cold-glass", "g2", "--no-content"])
+    assert gate.exit_code == 0, gate.output
+    revision = next(line.split()[-1] for line in gate.output.splitlines() if line.startswith("Revision: "))
+    # The video must use its pinned approval, not the channel's active pointer.
+    (channel / "g1/active").unlink()
+    # Seed the already-approved fixture without calling the approval command.
+    state = json.loads((video / "state.json").read_bytes())
+    state["gates"]["g2"]["approved_revision"] = revision
+    (video / "state.json").write_text(json.dumps(state) + "\n")
+    (pack / "after_g2.py").write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        'work = Path(os.environ["REEL_STAGING"])\n'
+        'if sys.argv[1] == "plan":\n'
+        '    (work / "scenes.json").write_text(\'[{"id":"example","data":{}}]\')\n'
+        'elif sys.argv[1] == "style":\n'
+        '    (work / "board.txt").write_text("Style board\\n")\n'
+        "else:\n"
+        '    raise RuntimeError("Rendering ran before style approval")\n'
+    )
+    python = json.dumps(sys.executable)
+    extension = f"""\
+      - id: plan
+        executor: command
+        command: [{python}, after_g2.py, plan]
+        uses: [after_g2.py]
+        needs: [script]
+        produces:
+          scene-list: {{path: scenes.json}}
+      - id: style
+        executor: command
+        command: [{python}, after_g2.py, style]
+        uses: [after_g2.py]
+        needs: [scene-list]
+        gate: style
+        produces:
+          board: {{path: board.txt}}
+      - id: scene
+        executor: command
+        command: [{python}, after_g2.py, scene]
+        uses: [after_g2.py]
+        needs: [board]
+        foreach: {{artifact: scene-list, format: json}}
+        produces:
+          clip: {{path: clip.mp4, media: true}}
+"""
+    assert original_pack.count("\nchecks:\n") == 1
+    extended_pack = original_pack.replace("\nchecks:\n", "\n" + extension + "\nchecks:\n")
+    manifest.write_text(extended_pack)
+    return runner, adapter, video, manifest, original_pack, extended_pack, revision
+
+
+def video_snapshot(video):
+    return {
+        path.relative_to(video): sha256(path.read_bytes()).hexdigest()
+        for path in video.rglob("*")
+        if path.is_file() and ".staging" not in path.relative_to(video).parts
+    }
+
+
+def test_upgrade_approved_short_and_roll_back_before_running_new_stages(short_extension):
+    runner, adapter, video, manifest, original_pack, extended_pack, revision = short_extension
+    snapshot = video_snapshot(video)
+    state_path = video / "state.json"
+    before = json.loads(state_path.read_bytes())
+    assert before["schema_version"] == 1
+    assert before["g1_revision"]
+    assert before["gates"]["g2"]["approved_revision"] == revision
+    calls = adapter.calls.copy()
+
+    blocked = runner.invoke(main, ["tick", video.name])
+    assert blocked.exit_code == 1, blocked.output
+    assert "do not match this video's recorded state" in blocked.output
+
+    result = runner.invoke(main, ["upgrade", video.name])
+    assert result.exit_code == 0, result.output
+    assert "/artifacts/scene/items/" in (video / ".gitignore").read_text().splitlines()
+    state = json.loads(state_path.read_bytes())
+    assert state["schema_version"] == 2
+    assert state["stages"]["scene"]["active_items"] == []
+    assert state["check_results"] == before["check_results"]
+
+    upgraded = video_snapshot(video)
+    refused = runner.invoke(main, ["upgrade", video.name, "--rollback"])
+    assert refused.exit_code == 1, refused.output
+    assert "Restore the original pack" in refused.output
+    assert video_snapshot(video) == upgraded
+
+    manifest.write_text(original_pack)
+    rolled_back = runner.invoke(main, ["upgrade", video.name, "--rollback"])
+    assert rolled_back.exit_code == 0, rolled_back.output
+    assert video_snapshot(video) == snapshot
+    status = runner.invoke(main, ["status", video.name])
+    assert "g2 (script): approved" in status.output
+    assert "Cannot inspect" not in status.output
+
+    manifest.write_text(extended_pack)
+    for args in (["upgrade", video.name], ["check"], ["tick", video.name]):
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    status = runner.invoke(main, ["status", video.name])
+    assert status.exit_code == 0, status.output
+    for stage in ("sources", "script", "review-script"):
+        assert f"{stage}: complete" in status.output
+    assert "stale" not in status.output
+    assert "style (style): waiting" in status.output
+    assert "scene: waiting" in status.output
+    assert not (video / "artifacts/scene").exists()
+    assert adapter.calls == calls
+    g2 = runner.invoke(main, ["gate", "show", video.name, "g2", "--no-content"])
+    assert g2.exit_code == 0, g2.output
+    assert "g2 (script): approved" in g2.output
+    assert f"Revision: {revision}" in g2.output
+    after = json.loads(state_path.read_bytes())
+    assert after["g1_revision"] == before["g1_revision"]
+    assert after["gates"]["g2"] == before["gates"]["g2"]
+    assert {stage: after["stages"][stage] for stage in before["stages"]} == before["stages"]
+    current = video_snapshot(video)
+    assert all(
+        current[path] == digest
+        for path, digest in snapshot.items()
+        if path.name not in {"state.json", ".gitignore"}
+    )
+
+    manifest.write_text(original_pack)
+    refused = runner.invoke(main, ["upgrade", video.name, "--rollback"])
+    assert refused.exit_code == 1, refused.output
+    assert "snapshot" in refused.output
+    assert video_snapshot(video) == current
+
+
+def test_upgrade_rejects_changed_review_without_promotion(short_extension):
+    runner, _, video, *_ = short_extension
+    (video / "artifacts/review-script/review.json").write_text('{"defects": []}\n\n')
+    snapshot = video_snapshot(video)
+    failed = runner.invoke(main, ["upgrade", video.name])
+    assert failed.exit_code == 1, failed.output
+    assert "review-script" in failed.output
+    assert video_snapshot(video) == snapshot
+
+
+def test_upgrade_rejects_channel_config_outside_the_channel(short_extension, channel, tmp_path):
+    runner, _, video, *_ = short_extension
+    config = channel / "channel.yaml"
+    outside = tmp_path / "outside.yaml"
+    config.rename(outside)
+    config.symlink_to(outside)
+    snapshot = video_snapshot(video)
+    failed = runner.invoke(main, ["upgrade", video.name])
+    assert failed.exit_code == 1, failed.output
+    assert "outside the channel" in failed.output
+    assert "channel.yaml" in failed.output
+    assert video_snapshot(video) == snapshot
+    assert not (video / ".staging/v1-upgrade").exists()
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["negated-ignore", "tracked-backup"])
+def test_upgrade_requires_git_to_ignore_the_backup(short_extension, tracked):
+    runner, _, video, *_ = short_extension
+    backup = video / ".staging/v1-upgrade"
+    if tracked:
+        state = backup / "original/state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text("{}\n")
+        run(["git", "add", "-f", "--", str(state)], cwd=video, shell=False, check=True)
+        state.unlink()
+        state.parent.rmdir()
+        backup.rmdir()
+    else:
+        (video / ".gitignore").write_text("/.staging/\n!/.staging/\n")
+    snapshot = video_snapshot(video)
+    failed = runner.invoke(main, ["upgrade", video.name])
+    assert failed.exit_code == 1, failed.output
+    assert "Git must ignore" in failed.output
+    assert video_snapshot(video) == snapshot
+    assert not backup.exists()
+
+
+def test_rollback_preserves_user_ignore_edits(short_extension):
+    runner, _, video, manifest, original_pack, *_ = short_extension
+    upgraded = runner.invoke(main, ["upgrade", video.name])
+    assert upgraded.exit_code == 0, upgraded.output
+    manifest.write_text(original_pack)
+    ignore = video / ".gitignore"
+    ignore.write_text(ignore.read_text() + "# Local edit\n")
+    snapshot = video_snapshot(video)
+    failed = runner.invoke(main, ["upgrade", video.name, "--rollback"])
+    assert failed.exit_code == 1, failed.output
+    assert "snapshot" in failed.output
+    assert video_snapshot(video) == snapshot
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["upgrade", "rollback"])
+def test_upgrade_restores_ignore_if_state_promotion_fails(short_extension, monkeypatch, rollback):
+    runner, _, video, manifest, original_pack, *_ = short_extension
+    args = ["upgrade", video.name]
+    prepared = "upgraded"
+    if rollback:
+        upgraded = runner.invoke(main, args)
+        assert upgraded.exit_code == 0, upgraded.output
+        manifest.write_text(original_pack)
+        args.append("--rollback")
+        prepared = "original"
+    snapshot = video_snapshot(video)
+    replace = Path.replace
+
+    def fail_state_replace(source, target):
+        if target == video / "state.json":
+            raise OSError("simulated state promotion failure")
+        return replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_state_replace)
+        failed = runner.invoke(main, args)
+        assert failed.exit_code == 1, failed.output
+        assert "simulated state promotion failure" in failed.output
+        assert video_snapshot(video) == snapshot
+
+        # Model a process dying after publishing ignore rules but before replacing state.
+        prepared_ignore = video / ".staging/v1-upgrade" / prepared / ".gitignore"
+        (video / ".gitignore").write_bytes(prepared_ignore.read_bytes())
+        interrupted = runner.invoke(main, args)
+        assert interrupted.exit_code == 1, interrupted.output
+        assert "simulated state promotion failure" in interrupted.output
+        assert video_snapshot(video) == snapshot
+
+    retried = runner.invoke(main, args)
+    assert retried.exit_code == 0, retried.output
+
 
 SCRIPT = """\
 ## Narration

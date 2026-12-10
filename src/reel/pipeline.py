@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node
 
-from reel.channel import Name, ReelError, validate_name
+from reel.channel import Name, ReelError, channel_path, validate_name
 
 
 class UniqueKeysLoader(yaml.SafeLoader):
@@ -625,7 +625,8 @@ def load_pipeline(root: Path, qualified_name: str, *, validate_checks: bool = Tr
 
 
 def check_channel(root: Path) -> list[str]:
-    settings = ChannelSettings.read(root / "channel.yaml")
+    settings_path = channel_path(root, root / "channel.yaml")
+    settings = ChannelSettings.read(settings_path)
     checks = declared_checks(root, "channel", settings.checks)
     for check in checks:
         check.validate()
