@@ -6,7 +6,13 @@ from time import monotonic, sleep
 import pytest
 import yaml
 from click.testing import CliRunner
-from pipeline_helpers import declare_check, set_max_retries, start_video
+from pipeline_helpers import (
+    approve_positioning,
+    declare_check,
+    replacement_positioning,
+    set_max_retries,
+    start_video,
+)
 
 from reel import agents
 from reel import cross_review as cross_review_module
@@ -1317,6 +1323,39 @@ def test_reject_reviews_identical_output_again_with_the_owner_note(channel, tmp_
     assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer"]
     assert f"Owner's rejection note:\n{note}" in adapter.reviews[-1].prompt
     assert "Cross-review: clear" in gate_output(runner)
+
+
+def test_switch_reuses_current_review_and_does_not_reactivate_approved_feedback(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    def invoke(*args):
+        result = runner.invoke(main, list(args))
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    gate = "script-review"
+    note = "Keep the rain detail."
+    invoke("tick", "rain")
+    invoke("reject", "rain", gate, shown_revision(runner), "--note", note)
+    invoke("tick", "rain")
+    assert note in adapter.reviews[-1].prompt
+    invoke("approve", "rain", gate, shown_revision(runner))
+    replacement = replacement_positioning(channel)
+    revision = approve_positioning(channel, runner, replacement)
+
+    invoke("g1", "switch", "rain", revision, "--return-to", gate)
+    calls = list(adapter.calls)
+    assert f"Waiting for gate {gate!r}" in invoke("tick", "rain")
+    assert adapter.calls == calls
+
+    (review_pack / "rubric.md").write_text("Flag unsupported facts.\n")
+    assert f"Waiting for gate {gate!r}" in invoke("tick", "rain")
+    assert adapter.calls == [*calls, "reviewer"]
+    assert note not in adapter.reviews[-1].prompt
+    assert replacement in adapter.reviews[-1].prompt
 
 
 def test_retry_item_survives_a_review_round_in_the_same_tick(channel, tmp_path, review_pack, adapter):

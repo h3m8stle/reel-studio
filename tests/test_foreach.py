@@ -7,6 +7,7 @@ from fcntl import LOCK_EX, LOCK_SH, LOCK_UN, flock
 import pytest
 import yaml
 from click.testing import CliRunner
+from pipeline_helpers import approve_positioning, replacement_positioning
 
 from reel import video as video_module
 from reel.artifacts import Promotion
@@ -148,8 +149,8 @@ def add_gate(pack):
     manifest.write_text(yaml.safe_dump(data))
 
 
-def revision():
-    return invoke("gate", "show", "rain", "scenes").split("Revision: ", 1)[1].splitlines()[0]
+def revision(gate="scenes"):
+    return invoke("gate", "show", "rain", gate).split("Revision: ", 1)[1].splitlines()[0]
 
 
 def test_command_stages_never_list_guarded_artifacts(channel, scene_pack, monkeypatch):
@@ -249,6 +250,49 @@ def test_collection_gate_shows_verified_text_for_each_item(scene_pack):
         assert "end.clip:" in paths_only
         assert "First scene text" not in paths_only
         assert "Last scene text" not in paths_only
+
+
+def test_switch_reopens_the_selected_collection_and_later_gate_without_rebuilding(channel, scene_pack):
+    pack, _, brief = scene_pack
+    manifest = pack / "pack.yaml"
+    data = yaml.safe_load(manifest.read_text())
+    for stage, gate in zip(data["pipelines"]["scenes"]["stages"], ("script", "scenes", "final"), strict=True):
+        stage["gate"] = gate
+    manifest.write_text(yaml.safe_dump(data))
+    start(brief)
+    invoke("new", "other", "--pipeline", "demo.scenes", "--brief", str(brief))
+
+    approved = {}
+    for gate in ("script", "scenes", "final"):
+        assert f"Waiting for gate {gate!r}" in invoke("tick", "rain")
+        approved[gate] = revision(gate)
+        invoke("approve", "rain", gate, approved[gate])
+    video = channel / "videos/rain"
+    final = video / "artifacts/assemble/final.txt"
+    final_stamp = final.stat().st_mtime_ns
+    other = channel / "videos/other/state.json"
+    other_before = other.read_bytes()
+
+    revision_b = approve_positioning(channel, CliRunner(), replacement_positioning(channel))
+    state_before = (video / "state.json").read_bytes()
+    assert "--return-to" in failure("g1", "switch", "rain", revision_b)
+    assert "Unknown gate" in failure("g1", "switch", "rain", revision_b, "--return-to", "absent")
+    assert (video / "state.json").read_bytes() == state_before
+    invoke("g1", "switch", "rain", revision_b, "--return-to", "scenes")
+    assert "script (write): approved" in invoke("status", "rain")
+    assert revision("script") == approved["script"]
+
+    for gate in ("scenes", "final"):
+        assert f"Waiting for gate {gate!r}" in invoke("tick", "rain")
+        assert "does not match" in failure("approve", "rain", gate, approved[gate])
+        invoke("approve", "rain", gate, revision(gate))
+        history = VideoState.load(video).gates[gate].approval_history
+        assert [record.revision for record in history] == [approved[gate]]
+    assert "is complete" in invoke("tick", "rain")
+    assert (pack / "render-log").read_text().splitlines() == ["intro", "end"]
+    assert final.read_text() == "intro end"
+    assert final.stat().st_mtime_ns == final_stamp
+    assert other.read_bytes() == other_before
 
 
 def test_collection_gate_reject_resumes_each_item_and_reviews_manual_edit(channel, scene_pack):

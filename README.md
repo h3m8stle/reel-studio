@@ -52,6 +52,16 @@ the active approved revision in the new video's `state.json`. For v1, the approv
 positioning revision is the source of channel identity. `channel.md` remains an
 optional notes file and Reel does not read it for production.
 
+`reel status VIDEO` shows the pinned G1 revision. Retries and rejections keep
+that revision even if the channel has applied another. To switch one video to
+a revision already approved for the same channel, run
+`reel g1 switch VIDEO REVISION --return-to GATE`. You may omit `--return-to`
+only before any video gate has been approved; Reel then selects the first
+gate. The selected gate and those after it need fresh approval. Earlier
+approvals and valid artifacts are unchanged; `reel tick` uses the new
+positioning for any work it needs to run. The video state retains the previous
+G1 pin and the approvals that were reopened.
+
 Each pack declares named pipelines in `pack.yaml`. The CLI qualifies a pipeline
 name with its pack, as in `demo.text`. A `command` stage declares its argument list,
 any pack files it `uses`, the named artifacts it `needs` and the artifacts it

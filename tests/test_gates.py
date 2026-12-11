@@ -1,11 +1,18 @@
 import subprocess
 import sys
+from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
 import yaml
 from click.testing import CliRunner
-from pipeline_helpers import declare_check, set_max_retries, start_video
+from pipeline_helpers import (
+    approve_positioning,
+    declare_check,
+    replacement_positioning,
+    set_max_retries,
+    start_video,
+)
 
 from reel.cli import main
 from reel.gates import GateState, review_gate
@@ -76,6 +83,63 @@ def test_tick_pauses_at_each_pipeline_gate(channel, tmp_path):
     )
     assert approved.exit_code == 0, approved.output
     assert "is complete" in runner.invoke(main, ["tick", "rain"]).output
+
+
+def test_switch_requires_an_explicit_gate_after_rejecting_a_prior_approval(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    (channel / "videos/rain/artifacts/write/script.md").write_text("Pending change.\n")
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", shown_revision(runner), "--note", "Revisit the edit."]
+    )
+    assert rejected.exit_code == 0, rejected.output
+
+    revision = approve_positioning(channel, runner, replacement_positioning(channel))
+    switched = runner.invoke(main, ["g1", "switch", "rain", revision])
+    assert switched.exit_code == 1, switched.output
+    assert "Choose an affected gate with --return-to" in switched.output
+
+
+def test_interrupted_switch_does_not_commit_the_pin_or_reopen_the_gate(channel, tmp_path, monkeypatch):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    approved_revision = shown_revision(runner, "script-review")
+    approved = runner.invoke(main, ["approve", "rain", "script-review", approved_revision])
+    assert approved.exit_code == 0, approved.output
+    revision = approve_positioning(channel, runner, replacement_positioning(channel))
+    state = channel / "videos/rain/state.json"
+    before = state.read_bytes()
+    replace = Path.replace
+
+    def interrupt(path, target):
+        if target == state:
+            raise KeyboardInterrupt
+        return replace(path, target)
+
+    command = ["g1", "switch", "rain", revision, "--return-to", "script-review"]
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        failed = runner.invoke(main, command)
+        assert failed.exit_code == 1, failed.output
+        assert "Aborted!" in failed.output
+    assert state.read_bytes() == before
+    assert shown_revision(runner, "script-review") == approved_revision
+
+    switched = runner.invoke(main, command)
+    assert switched.exit_code == 0, switched.output
+    status = runner.invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert f"G1 revision: {revision}" in status.output
+    assert "script-review (write): waiting" in status.output
+    assert shown_revision(runner, "script-review") != approved_revision
 
 
 def test_approve_rechecks_only_uncached_blocking_checks_for_the_reviewed_outputs(channel, tmp_path):

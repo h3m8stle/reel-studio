@@ -11,7 +11,7 @@ from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
 from reel.positioning import approve_g1, read_active_g1_revision, read_g1_draft
 from reel.upgrade import upgrade_video
-from reel.video import decide_gate, new_video, show_gate, tick_video, video_status
+from reel.video import decide_gate, new_video, show_gate, switch_video_g1, tick_video, video_status
 
 
 class ReelGroup(click.Group):
@@ -61,6 +61,19 @@ def approve_positioning(revision: str, owner: str) -> None:
     """Approve the reviewed revision and apply it to new videos."""
     approve_g1(find_channel(), revision, owner)
     click.echo(f"Approved and applied G1 revision {revision}.")
+
+
+@g1.command("switch")
+@click.argument("video")
+@click.argument("revision")
+@click.option("--return-to", help="Affected gate; defaults to the first gate before any approval.")
+def switch_positioning(video: str, revision: str, return_to: str | None) -> None:
+    """Switch one video to another approved G1 revision."""
+    gate = switch_video_g1(find_channel(), video, revision, return_to)
+    if gate is None:
+        click.echo(f"Video {video!r} already uses G1 revision {revision}.")
+    else:
+        click.echo(f"Switched {video!r} to G1 revision {revision}; returning to gate {gate!r}.")
 
 
 @main.group()
@@ -137,6 +150,7 @@ def upgrade(video: str, rollback: bool) -> None:
 def status(video: str) -> None:
     """Show a video's stage progress and review gates."""
     report = video_status(find_channel(), video)
+    click.echo(f"G1 revision: {report.g1_revision or 'unrecorded'}")
     for stage, progress in report.stages.items():
         detail = f" — {progress.detail}" if progress.detail else ""
         click.echo(f"{stage}: {progress.status}{detail}")
