@@ -86,11 +86,21 @@ A previously completed stage without a fingerprint runs once to record it.
 After a rerun, stages that consume unchanged artifact contents can reuse their
 existing outputs.
 
-### Run a Codex agent stage
+### Run an agent stage
 
-Install the Codex CLI and sign in with a ChatGPT account using `codex login`.
-Declare an adapter, a model available to that account, and a UTF-8 prompt file
-relative to the pack directory.
+Install the CLI for the stage's `agent` and sign in with its subscription account:
+
+- `codex`: `codex login` with ChatGPT.
+- `claude`: `claude auth login --claudeai` with a Claude subscription, not Claude Console.
+- `agy`: `agy login` with a Google account, not a Google Cloud project. Use Antigravity
+  CLI 1.5.28 or newer and find available model slugs with `agy models`. Remove any
+  `modelProvider: gemini` override; it selects Gemini API-key mode. If your Antigravity
+  policy blocks reads outside its workspace, allow reads only for the declared stage
+  inputs and pack files the stage needs. Reel does not override your permission rules.
+
+Declare the adapter, a model available to that account, and a UTF-8 prompt file
+relative to the pack directory. Claude Code and Antigravity run text stages;
+video review still uses Codex. Reel does not use paid API keys for these adapters.
 
 ```yaml
 pipelines:
@@ -108,12 +118,12 @@ pipelines:
 ```
 
 The agent receives the video's pinned G1 positioning, the paths of declared
-inputs and files in `uses`, and the declared video parameters. Codex runs pack
-tools with the channel owner's permissions and writes the declared output paths
-relative to staging. The fingerprint includes the adapter, model, prompt, and
-any additional pack files listed in `uses`. The `reel check` command validates
-the pack without running Codex and rejects agent inputs or outputs marked
-`media: true`. An agent run that takes longer than 45 minutes is stopped, with
+inputs and files in `uses`, and the declared video parameters. It writes the
+declared outputs relative to staging, using the tools its CLI permits without
+an interactive prompt. The fingerprint includes the adapter, model, prompt, and
+any additional pack files in `uses`. `reel check` validates the pack without
+running an agent and rejects ordinary agent stages with `media: true` inputs
+or outputs. An agent run that takes longer than 45 minutes is stopped, with
 every process it started, and counts as a failed attempt.
 
 An agent that cannot proceed can write its reason in `BLOCKED.md` at the staging

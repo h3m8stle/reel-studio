@@ -1,11 +1,11 @@
 from dataclasses import dataclass
-from json import dumps
+from json import JSONDecodeError, dumps, loads
 from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, environ, fdopen, fstat, killpg
 from os import open as open_fd
 from pathlib import Path
 from signal import SIGINT, SIGKILL
 from stat import S_ISREG
-from subprocess import DEVNULL, PIPE, STDOUT, Popen, TimeoutExpired, run
+from subprocess import DEVNULL, PIPE, STDOUT, CompletedProcess, Popen, TimeoutExpired, run
 from typing import Protocol, TextIO
 
 from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
@@ -74,6 +74,31 @@ class AgentAdapter(Protocol):
     ) -> int: ...
 
 
+def login_status(
+    name: str, command: list[str], work: Path, env: dict[str, str], *, install: str, retry: str
+) -> CompletedProcess[str]:
+    try:
+        return run(
+            command,
+            cwd=work,
+            env=env,
+            stdin=DEVNULL,
+            stdout=PIPE,
+            stderr=STDOUT,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
+            shell=False,
+        )
+    except FileNotFoundError as error:
+        raise StagePrerequisiteError(f"{name} CLI is unavailable. {install}") from error
+    except OSError as error:
+        raise StagePrerequisiteError(f"Cannot launch {name} to check its login: {error}") from error
+    except TimeoutExpired as error:
+        raise StagePrerequisiteError(f"Timed out checking {name} login. {retry}") from error
+
+
 class CodexAdapter:
     reads_images = True
 
@@ -91,28 +116,14 @@ class CodexAdapter:
         env.pop("CODEX_API_KEY", None)
         env.pop("OPENAI_API_KEY", None)
         codex = ["codex", "-c", 'model_provider="openai"']
-        try:
-            login = run(
-                [*codex, "login", "status"],
-                cwd=work,
-                env=env,
-                stdin=DEVNULL,
-                stdout=PIPE,
-                stderr=STDOUT,
-                text=True,
-                errors="replace",
-                timeout=10,
-                check=False,
-                shell=False,
-            )
-        except FileNotFoundError as error:
-            raise StagePrerequisiteError(
-                "Codex CLI is unavailable. Install codex and run codex login."
-            ) from error
-        except OSError as error:
-            raise StagePrerequisiteError(f"Cannot launch Codex to check its login: {error}") from error
-        except TimeoutExpired as error:
-            raise StagePrerequisiteError("Timed out checking Codex login. Run codex login status.") from error
+        login = login_status(
+            "Codex",
+            [*codex, "login", "status"],
+            work,
+            env,
+            install="Install codex and run codex login.",
+            retry="Run codex login status.",
+        )
         if login.returncode or "Logged in using ChatGPT" not in login.stdout.splitlines():
             raise StagePrerequisiteError(
                 "Codex requires a ChatGPT login. Run codex login with your ChatGPT account."
@@ -136,7 +147,128 @@ class CodexAdapter:
         return run_agent_process(command, prompt, work, env, log, lock_fd)
 
 
-AGENT_ADAPTERS: dict[str, AgentAdapter] = {"codex": CodexAdapter()}
+class ClaudeAdapter:
+    def run(
+        self,
+        model: str,
+        prompt: str,
+        work: Path,
+        log: TextIO,
+        lock_fd: int,
+        *,
+        images: tuple[Path, ...] = (),
+    ) -> int:
+        env = {**environ, IN_STAGE_ENV: "1", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1"}
+        for name in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_PROFILE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_VERTEX",
+        ):
+            env.pop(name, None)
+        # Keep the stored sign-in, not settings-based credential helpers or provider overrides.
+        settings = {"forceLoginMethod": "claudeai", "fallbackModel": [], "fastMode": False}
+        claude = ["claude", "--setting-sources=", "--settings", dumps(settings)]
+        login = login_status(
+            "Claude Code",
+            [*claude, "auth", "status", "--json"],
+            work,
+            env,
+            install="Install claude and run claude auth login --claudeai.",
+            retry="Run claude auth status.",
+        )
+        try:
+            status = loads(login.stdout)
+        except JSONDecodeError:
+            status = None
+        if (
+            login.returncode
+            or not isinstance(status, dict)
+            or status.get("loggedIn") is not True
+            or status.get("authMethod") != "claude.ai"
+            or status.get("apiProvider") != "firstParty"
+        ):
+            raise StagePrerequisiteError(
+                "Claude Code requires a claude.ai subscription login. Run claude auth login --claudeai."
+            )
+        command = [
+            *claude,
+            "--print",
+            "--no-session-persistence",
+            "--permission-mode=acceptEdits",
+            "--permission-prompts=none",
+            # The brief, pack files, and previous output live outside staging's work directory.
+            "--allowedTools=Read",
+            f"--model={model}",
+        ]
+        # Claude can describe paths relative to the enclosing Git repository, not its process cwd.
+        staging = dumps(str(work), ensure_ascii=False)
+        prompt = (
+            f"The Reel staging directory is {staging}. Resolve every relative output path "
+            f"and BLOCKED.md under this absolute directory.\n\n{prompt}"
+        )
+        return run_agent_process(command, prompt, work, env, log, lock_fd)
+
+
+class AntigravityAdapter:
+    def run(
+        self,
+        model: str,
+        prompt: str,
+        work: Path,
+        log: TextIO,
+        lock_fd: int,
+        *,
+        images: tuple[Path, ...] = (),
+    ) -> int:
+        env = {**environ, IN_STAGE_ENV: "1"}
+        for name in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"):
+            env.pop(name, None)
+        agy = ["agy", "--settings", '{"useG1Credits":false}']
+        login = login_status(
+            "Antigravity",
+            [*agy, "login", "--status"],
+            work,
+            env,
+            install="Install agy and run agy login.",
+            retry="Run agy login --status.",
+        )
+        if login.returncode and "GEMINI_API_KEY" in login.stdout:
+            raise StagePrerequisiteError(
+                "Antigravity is configured for API-key access. Remove the modelProvider: gemini "
+                "override from the Antigravity CLI settings and run agy login."
+            )
+        # A signed-in Cloud or API-key session is not the Google account route.
+        if login.returncode or not any(
+            line.startswith("Signed in as ") and line.endswith(" (Google OAuth).")
+            for line in login.stdout.splitlines()
+        ):
+            raise StagePrerequisiteError(
+                "Antigravity requires a Google account subscription login. "
+                "Use agy 1.5.28 or newer and run agy login."
+            )
+        command = [
+            *agy,
+            "--mode=accept-edits",
+            f"--model={model}",
+            "--input-format=stream-json",
+            "--output-format=stream-json",
+        ]
+        # One stdin turn keeps the brief and channel identity out of the process arguments.
+        turn = dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+        return run_agent_process(command, turn, work, env, log, lock_fd)
+
+
+AGENT_ADAPTERS: dict[str, AgentAdapter] = {
+    "codex": CodexAdapter(),
+    "claude": ClaudeAdapter(),
+    "agy": AntigravityAdapter(),
+}
 
 
 @dataclass(frozen=True)
