@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from hashlib import file_digest, sha256
 from json import dumps
 from pathlib import Path
@@ -6,7 +7,7 @@ from pydantic import FiniteFloat
 
 from reel.artifacts import artifact_hashes
 from reel.channel import ReelError
-from reel.pipeline import AgentStage, Stage
+from reel.pipeline import AgentStage, ResolvedDependency, Stage
 
 type VideoParam = str | bool | int | FiniteFloat | None
 
@@ -28,6 +29,7 @@ def stage_fingerprint(
     params: dict[str, VideoParam],
     used_files: dict[str, Path],
     prompt: str,
+    pack_dependencies: Mapping[str, ResolvedDependency],
 ) -> str:
     dependencies = {}
     for name, path in used_files.items():
@@ -58,4 +60,10 @@ def stage_fingerprint(
         del declaration["foreach"]
     if not stage.needs_collections:
         del declaration["needs_collections"]
+    if not stage.dependencies:
+        del declaration["dependencies"]
+    else:
+        declaration["dependencies"] = {
+            name: list(pack_dependencies[name].resolve_identity()) for name in stage.dependencies
+        }
     return digest_payload([1, declaration, dependencies, artifacts, params])

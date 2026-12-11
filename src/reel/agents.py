@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from json import JSONDecodeError, dumps, loads
 from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, environ, fdopen, fstat, killpg
@@ -311,6 +312,7 @@ def agent_prompt(
     review_task: ReviewTask | None = None,
     item: Path | None = None,
     collections: dict[str, str] | None = None,
+    dependencies: Mapping[str, Path] | None = None,
 ) -> str:
     context: dict[str, object] = {
         "stage": stage.id,
@@ -319,6 +321,8 @@ def agent_prompt(
         "params": params,
         "outputs": {name: artifact.path for name, artifact in stage.produces.items()},
     }
+    if dependencies:
+        context["dependencies"] = {name: str(path) for name, path in dependencies.items()}
     if item is not None:
         context["item"] = str(item)
     if collections:

@@ -518,6 +518,32 @@ def test_new_defects_every_round_stop_at_the_round_cap(channel, tmp_path, review
     assert status_lines(runner)["script-review (write)"] == "waiting"
 
 
+def test_cache_failure_preserves_the_last_maker_run(channel, tmp_path, monkeypatch, review_pack, adapter):
+    manifest = review_pack / "pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    pack["dependencies"] = {"tool": {"version": "1", "command": ["true"]}}
+    pack["pipelines"]["text"]["stages"][0]["dependencies"] = ["tool"]
+    manifest.write_text(yaml.safe_dump(pack))
+    set_max_retries(channel, 15)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    adapter.maker_exit = 5
+    for _ in range(11):
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1
+    assert adapter.calls == ["maker"] * 11
+    with monkeypatch.context() as invalid:
+        invalid.setenv("REEL_CACHE_DIR", str(channel / "cache"))
+        blocked = runner.invoke(main, ["tick", "rain"])
+    assert "outside the channel" in blocked.output
+    assert cross_review(channel).runs == 11
+    adapter.maker_exit = 0
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert adapter.calls == ["maker"] * 12
+    assert cross_review(channel).runs == 12
+
+
 def test_agent_runs_of_a_gate_cycle_stop_at_the_run_cap(channel, tmp_path, review_pack, adapter):
     set_max_retries(channel, 50)
     adapter.mode = "exit"

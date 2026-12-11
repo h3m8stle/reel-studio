@@ -212,6 +212,45 @@ def test_approve_rechecks_only_uncached_blocking_checks_for_the_reviewed_outputs
     assert claims.read_text() == "unverified\n"
 
 
+def test_approval_only_needs_setup_files_for_current_blocking_checks(channel, tmp_path):
+    add_pipeline_gates(channel)
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    config["dependencies"] = {}
+    config["checks"] = {}
+    for name, artifact, blocking in [
+        ("required", "script", True),
+        ("notes", "script", False),
+        ("later", "final", True),
+    ]:
+        (pack / name).write_text("original")
+        config["dependencies"][name] = {"version": "1", "command": ["true"], "uses": [name]}
+        config["checks"][name] = {
+            "artifact": artifact,
+            "blocking": blocking,
+            "dependencies": [name],
+            "command": ["sh", "-c", f"printf . >> {name}.runs"],
+        }
+    manifest.write_text(yaml.safe_dump(config))
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approve = ["approve", "rain", "script-review", shown_revision(runner)]
+    for name in config["dependencies"]:
+        (pack / name).unlink()
+    failed = runner.invoke(main, approve)
+    assert failed.exit_code == 1
+    assert "Dependency 'required' uses missing" in failed.output
+    (pack / "required").write_text("changed")
+    approved = runner.invoke(main, approve)
+    assert approved.exit_code == 0, approved.output
+    assert (pack / "required.runs").read_text() == ".."
+    assert (pack / "notes.runs").read_text() == "."
+    assert not (pack / "later.runs").exists()
+    assert runner.invoke(main, ["check"]).exit_code == 1
+
+
 def test_unchanged_gate_approval_runs_no_check_commands(channel, tmp_path):
     add_pipeline_gates(channel)
     pack = channel / "packs/demo"

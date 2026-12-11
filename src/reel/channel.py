@@ -85,9 +85,15 @@ def init_channel(root: Path, pack: str | None = None) -> None:
         add_pack(root, pack)
 
 
-def find_channel() -> Path:
-    cwd = Path.cwd()
-    for root in (cwd, *cwd.parents):
+def containing_channel(directory: Path) -> Path | None:
+    for root in (directory, *directory.parents):
         if (root / "channel.yaml").is_file():
             return root
-    raise ReelError("No channel.yaml found. Run this command in a channel created by reel init.")
+    return None
+
+
+def find_channel() -> Path:
+    root = containing_channel(Path.cwd())
+    if root is None:
+        raise ReelError("No channel.yaml found. Run this command in a channel created by reel init.")
+    return root

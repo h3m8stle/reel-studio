@@ -121,6 +121,34 @@ booleans, numbers, or null. The command receives only the keys it declared as
 a JSON object in `REEL_PARAMS`. A declared key with no value stops the tick before
 that stage starts.
 
+A pack can declare heavy runtime dependencies under `dependencies` in `pack.yaml`
+with a `version`, a setup `command`, and any pack files the setup `uses`. Stages
+and pack command checks list the dependencies they require under `dependencies`.
+When a dependent stage or check runs, the harness prepares each version once in
+the shared cache (`REEL_CACHE_DIR`, `XDG_CACHE_HOME/reel`, or `~/.cache/reel`,
+passing `REEL_DEPENDENCY_NAME`, `REEL_DEPENDENCY_VERSION`, and
+`REEL_DEPENDENCY_DIR` to the setup command) instead of copying heavy directories
+into the channel repository. Setup runs in a verified copy of only the files in
+`uses`, with their pack-relative paths and executable bits preserved. List the
+setup script and all its local inputs. Use snapshot-relative paths for pack
+executables (for example, `./tools/setup`) and pack file arguments. Reel rejects
+executables pointing back into the live pack, including through `PATH`; it does
+not rewrite arguments. The supervisor checks the selected path again just before
+launch, but checking and executing are not atomic. Do not change executable
+links during setup. Write persistent outputs only to
+`REEL_DEPENDENCY_DIR`. Changing a setup file's executable bits also invalidates
+the cache entry. Setup may write scratch files in its working directory, but
+must leave declared `channel.yaml` inputs unchanged. Keep all writers in the
+setup process group and wait for them to finish before returning. Workers that
+deliberately detach are not supervised. If Reel cannot confirm that writers
+stopped, it leaves the entry unavailable. Before removing a quarantined entry
+and its `.attempt` record, confirm that no setup process can still write to it.
+
+Command stages and pack checks receive the prepared
+paths in `REEL_DEPENDENCIES`, and agent stages receive them under `dependencies`
+in their stage context. Changing a declared dependency's version, command, or
+`uses` files marks only the stages that depend on it stale.
+
 `reel status` reports `stale` when a completed stage's own fingerprint has changed.
 It reports `waiting` for completed stages whose upstream outputs are pending.
 Before each run, `reel tick` captures the stage declaration, the contents of its

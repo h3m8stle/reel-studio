@@ -75,6 +75,7 @@ from reel.cross_review import (
     validate_review,
     with_effective_severities,
 )
+from reel.dependencies import prepare_dependencies
 from reel.fingerprint import VideoParam, digest_payload, stage_fingerprint, stage_params
 from reel.foreach import Collection, Item, Member, read_items
 from reel.gates import (
@@ -109,6 +110,7 @@ from reel.pipeline import (
     ChannelSettings,
     Config,
     Foreach,
+    ResolvedDependency,
     ResolvedPipeline,
     RubricSeverities,
     Stage,
@@ -118,6 +120,7 @@ from reel.pipeline import (
     is_review_stage,
     load_pipeline,
     resolve_used_file,
+    select_dependencies,
     stage_dependencies,
 )
 from reel.positioning import (
@@ -955,6 +958,7 @@ class StageInputs:
     prompt: str
     item: Item | None = None
     collections: dict[str, Collection] = field(default_factory=dict)
+    dependencies: dict[str, ResolvedDependency] = field(default_factory=dict)
 
 
 def stage_inputs(
@@ -978,7 +982,8 @@ def stage_inputs(
     used_files = {
         name: resolve_used_file(pipeline.pack_dir, f"Stage {stage.id!r}", name) for name in stage.uses
     }
-    fingerprint = stage_fingerprint(stage, selected, params, used_files, prompt)
+    stage_deps = select_dependencies(f"Stage {stage.id!r}", stage.dependencies, pipeline.dependencies)
+    fingerprint = stage_fingerprint(stage, selected, params, used_files, prompt, stage_deps)
     selected_collections = {}
     for name in stage.needs_collections:
         if name not in collections:
@@ -991,7 +996,15 @@ def stage_inputs(
                 {name: collection.fingerprint_data for name, collection in selected_collections.items()},
             ]
         )
-    return StageInputs(selected, params, fingerprint, used_files, prompt, collections=selected_collections)
+    return StageInputs(
+        selected,
+        params,
+        fingerprint,
+        used_files,
+        prompt,
+        collections=selected_collections,
+        dependencies=stage_deps,
+    )
 
 
 @dataclass(frozen=True)
@@ -1308,7 +1321,8 @@ def run_foreach(
                 work.inputs,
                 guard=guard,
                 guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
-                g1_revision=state.g1_revision,
+                state=state,
+                run_budget=video_repair.record if video_repair else None,
                 gate=gate if gate and item in gate.rejected_items else None,
                 lock_fd=lock_fd,
                 checks=scoped_checks,
@@ -2299,8 +2313,6 @@ class VideoRepair:
         if reason is not None and self.maker.gate is not None:
             escalate(video, state, self.maker, reason)
             raise VideoRepairStoppedError(self.maker.gate)
-        if agent and not exhausted:
-            self.record.runs += 1
 
 
 def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict[str, VideoRepair]:
@@ -2558,9 +2570,6 @@ def run_pipeline_pass(
                 and (maker is not None or not isinstance(stage.review, list))
             ):
                 defects, review_task = cross_review_inputs(video, pipeline, state, index, maker, record, warn)
-                # Counted with the run's start, so an interrupted run still counts.
-                if isinstance(stage, AgentStage):
-                    record.runs += 1
                 record.escalation = None
                 if maker is not None and isinstance(maker.review, list):
                     review_media = video_review_media(video, pipeline, maker)
@@ -2584,7 +2593,8 @@ def run_pipeline_pass(
                     inputs,
                     guard=guard,
                     guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
-                    g1_revision=state.g1_revision,
+                    state=state,
+                    run_budget=video_repair.record if video_repair else record,
                     gate=gate,
                     lock_fd=lock_fd,
                     checks=checks,
@@ -2818,7 +2828,8 @@ def run_stage(
     guard: ArtifactGuard,
     # Listing the guarded artifacts walks every item, so only an agent run asks for it.
     guarded: Callable[[], tuple[GuardedArtifact, ...]],
-    g1_revision: G1Revision | None,
+    state: VideoState,
+    run_budget: CrossReviewState | None,
     gate: GateState | None,
     lock_fd: int,
     checks: StageChecks,
@@ -2858,14 +2869,15 @@ def run_stage(
         with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
             blocker_error = ""
             if isinstance(stage, AgentStage):
-                if g1_revision is None:
+                if state.g1_revision is None:
                     raise StagePrerequisiteError(
                         "This video has no pinned G1 revision. Start a video with an approved G1."
                     )
                 try:
-                    identity = read_approved_positioning(root, g1_revision)
+                    identity = read_approved_positioning(root, state.g1_revision)
                 except (ReelError, OSError) as error:
                     raise StagePrerequisiteError(str(error)) from error
+                dependency_paths = prepare_dependencies(root, pack_dir, inputs.dependencies)
                 previous = None
                 reviewed = None
                 previous_dir = scratch / "previous"
@@ -2920,6 +2932,7 @@ def run_stage(
                     review_task=task,
                     item=item_path,
                     collections=manifest_paths,
+                    dependencies=dependency_paths,
                 )
                 adapter = AGENT_ADAPTERS[stage.agent]
                 # The prompt names official artifacts by absolute path and Codex runs
@@ -2929,8 +2942,12 @@ def run_stage(
                 # render would slow Long videos, so only agent stages are guarded.
                 snapshot = guard.capture(guarded())
                 try:
-                    if evidence is not None:
-                        images = evidence.images(artifact_paths[stage.needs[0]])
+                    images = evidence.images(artifact_paths[stage.needs[0]]) if evidence is not None else None
+                    if run_budget is not None:
+                        # Persist before dispatch so an interrupted adapter run still counts.
+                        run_budget.runs += 1
+                        state.save(video)
+                    if images is not None:
                         exit_code = adapter.run(stage.model, prompt, work, log, lock_fd, images=images)
                     else:
                         exit_code = adapter.run(stage.model, prompt, work, log, lock_fd)
@@ -2949,8 +2966,10 @@ def run_stage(
                     blocker_error = str(error)
                 executor = f"Agent {stage.agent!r}"
             else:
+                dependency_paths = prepare_dependencies(root, pack_dir, inputs.dependencies)
                 context = {
                     "REEL_COLLECTIONS": dumps(manifest_paths),
+                    "REEL_DEPENDENCIES": dumps({name: str(path) for name, path in dependency_paths.items()}),
                     "REEL_ITEM": str(item_path) if item_path is not None else "",
                     "REEL_REJECTION_NOTE_FILE": "",
                 }
