@@ -68,6 +68,10 @@ class GateState(StrictModel):
         self.g1_generation += 1
 
     @property
+    def has_recorded_approval(self) -> bool:
+        return self.approved_revision is not None or bool(self.approval_history)
+
+    @property
     def awaiting_positioning_approval(self) -> bool:
         return self.g1_generation > 0 and self.approved_revision is None
 
@@ -264,7 +268,7 @@ def review_gate(
     if record.approved_revision is None and (not complete or not reachable):
         return upcoming
     downstream_error = None
-    if record.approved_revision is not None and downstream_started:
+    if record.has_recorded_approval and downstream_started:
         downstream_error = (
             "A later stage has already run. Restore the approved artifacts or start a new video."
         )

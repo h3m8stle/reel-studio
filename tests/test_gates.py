@@ -615,7 +615,8 @@ def test_gate_reject_cannot_change_a_video_through_an_external_symlink(channel, 
     assert (external / "state.json").read_bytes() == previous_state
 
 
-def test_missing_approved_artifact_blocks_without_rerunning_a_stage_used_downstream(channel, tmp_path):
+@pytest.mark.parametrize("reopen", [False, True])
+def test_missing_approved_artifact_blocks_without_rerunning_its_producer(channel, tmp_path, reopen):
     add_pipeline_gates(channel)
     runner = CliRunner()
     start_video(tmp_path, runner)
@@ -625,6 +626,10 @@ def test_missing_approved_artifact_blocks_without_rerunning_a_stage_used_downstr
     script = channel / "videos/rain/artifacts/write/script.md"
     original = script.read_bytes()
     script.unlink()
+    if reopen:
+        revision = approve_positioning(channel, runner, replacement_positioning(channel))
+        switched = runner.invoke(main, ["g1", "switch", "rain", revision, "--return-to", "script-review"])
+        assert switched.exit_code == 0, switched.output
 
     for args in [["gate", "show", "rain"], ["status", "rain"]]:
         result = runner.invoke(main, args)
@@ -637,7 +642,15 @@ def test_missing_approved_artifact_blocks_without_rerunning_a_stage_used_downstr
     assert not script.exists()
 
     script.write_bytes(original)
-    assert "Waiting for gate 'final-review'" in runner.invoke(main, ["tick", "rain"]).output
+    if reopen:
+        ready = runner.invoke(main, ["tick", "rain"])
+        assert ready.exit_code == 0, ready.output
+        assert "Waiting for gate 'script-review'" in ready.output
+        approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+        assert approved.exit_code == 0, approved.output
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'final-review'" in result.output
 
 
 def test_gate_shows_approval_error_only_for_the_revision_that_failed(channel, tmp_path):

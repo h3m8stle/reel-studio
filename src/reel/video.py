@@ -1010,7 +1010,7 @@ def run_foreach(
     if (
         not stage.produces_media
         and gate is not None
-        and (gate.approved_revision is not None or gate.approval_history)
+        and gate.has_recorded_approval
         and any(state.stages[later.id].status != "pending" for later in pipeline.stages[stage_index + 1 :])
     ):
         members = (
@@ -1473,9 +1473,7 @@ def switch_video_g1(root: Path, name: str, revision: G1Revision, return_to: Name
         if not gates:
             raise ReelError(f"Video {name!r} has no pipeline gate to return to.")
         if return_to is None:
-            if any(
-                gate.approved_revision is not None or gate.approval_history for gate in state.gates.values()
-            ):
+            if any(gate.has_recorded_approval for gate in state.gates.values()):
                 raise ReelError("Choose an affected gate with --return-to after any gate has been approved.")
             return_to = gates[0]
         elif return_to not in gates:
