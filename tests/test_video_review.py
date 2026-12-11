@@ -473,10 +473,17 @@ def test_g1_switch_returns_to_g2_before_a_stopped_g3_repair(tmp_path, channel, v
         "id": "script",
         "executor": "command",
         "gate": "g2",
+        "review": "check-g2",
         "command": ["sh", "-c", 'printf "Rain script\\n" > "$REEL_STAGING/script.md"'],
         "produces": {"script": {"path": "script.md"}},
     }
-    pipeline = [scene, script, *stages]
+    script_rubric = channel / "packs/demo/script-rubric.md"
+    script_rubric.write_text("Review the script.\n")
+    text_review = reviewer_stage()
+    text_review.update(id="check-g2", model="script-reviewer", uses=["script-rubric.md", "severities.yaml"])
+    text_review["rubric"]["criteria"] = "script-rubric.md"
+    text_review["produces"] = {"script-review": {"path": "review.json"}}
+    pipeline = [scene, script, text_review, *stages]
     if foreach:
         scene["foreach"] = {"artifact": "scenes", "format": "json"}
         script["needs"] = ["scenes"]  # Run the independent scene stage before G2.
@@ -497,6 +504,15 @@ def test_g1_switch_returns_to_g2_before_a_stopped_g3_repair(tmp_path, channel, v
             },
         )
     write_pack(channel, pipeline)
+    judge = adapter.run
+
+    def judge_script_or_final(model, prompt, work, log, lock_fd, *, images=()):
+        if model == "script-reviewer":
+            (work / "review.json").write_text('{"defects": []}')
+            return 0
+        return judge(model, prompt, work, log, lock_fd, images=images)
+
+    adapter.run = judge_script_or_final
     adapter.defects = lambda number: [defect(target=target)]
     set_max_retries(channel, 0)
     runner = CliRunner()
@@ -507,9 +523,19 @@ def test_g1_switch_returns_to_g2_before_a_stopped_g3_repair(tmp_path, channel, v
     assert failed.exit_code == 1, failed.output
     assert "exited with status 7" in failed.output
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    g3 = invoke(runner, "gate", "show", "rain", "g3")
+    old_g3_ticket = g3.split("Revision: ", 1)[1].splitlines()[0]
 
+    script_rubric.write_text("Review the script's accuracy.\n")
     revision = approve_positioning(channel, runner, replacement_positioning(channel))
     invoke(runner, "g1", "switch", "rain", revision, "--return-to", "g2")
+    assert "g2 (script): upcoming" in invoke(runner, "status", "rain")
+    assert "g3 (final): upcoming" in invoke(runner, "gate", "show", "rain", "g3")
+    refused = runner.invoke(
+        main, ["approve", "rain", "g3", old_g3_ticket, "--accept-defects", "--reason", "Reviewed manually."]
+    )
+    assert refused.exit_code == 1, refused.output
+    assert "is not the gate waiting for review" in refused.output
     if foreach:
         retry = runner.invoke(main, ["tick", "rain", "--retry-item", target])
         assert retry.exit_code == 1, retry.output

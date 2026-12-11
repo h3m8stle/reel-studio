@@ -67,6 +67,10 @@ class GateState(StrictModel):
         self.error = self.error_revision = None
         self.g1_generation += 1
 
+    @property
+    def awaiting_positioning_approval(self) -> bool:
+        return self.g1_generation > 0 and self.approved_revision is None
+
     def active_rejection_note(self) -> str | None:
         if self.approved_revision is not None or self.last_rejection is None:
             return None

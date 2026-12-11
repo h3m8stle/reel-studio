@@ -1006,16 +1006,18 @@ def run_foreach(
     if changed or verification_changed or pruned:
         state.save(video)
     stage_index = pipeline.stages.index(stage)
-    preserve_approved_text = (
+    approved_items: set[str] = set()
+    if (
         not stage.produces_media
         and gate is not None
-        and gate.approved_revision is not None
+        and (gate.approved_revision is not None or gate.approval_history)
         and any(state.stages[later.id].status != "pending" for later in pipeline.stages[stage_index + 1 :])
-    )
-    approved_items: set[str] = set()
-    if preserve_approved_text and gate is not None:
+    ):
+        members = (
+            gate.approved_items if gate.approved_revision is not None else gate.approval_history[-1].items
+        )
         # Earlier v2 records lack membership. Preserve their text conservatively.
-        approved_items = set(gate.approved_items if gate.approved_items is not None else progress.items)
+        approved_items = set(members if members is not None else progress.items)
     ran_item = False
     for item, work in plan.plans.items():
         attempt = progress.items.setdefault(item, AttemptState())
@@ -1259,7 +1261,14 @@ def inspect_pipeline(
             and record is not None
             and record.round_pending
             and (record.repair_stopped or video_repair_needs_rejection(gated, record))
-            and not any(earlier.is_active for earlier in gates)
+            and not any(
+                earlier.is_active
+                or (
+                    (earlier_record := state.gates.get(earlier.id)) is not None
+                    and earlier_record.awaiting_positioning_approval
+                )
+                for earlier in gates
+            )
         )
         review = stage_gate_review(
             video,
@@ -1969,7 +1978,7 @@ def deferred_video_repairs(
         if stage.gate is None:
             continue
         gate = state.gates.get(stage.gate)
-        if gate is not None and gate.g1_generation and gate.approved_revision is None:
+        if gate is not None and gate.awaiting_positioning_approval:
             reopening = index
             gate_id = stage.gate
             break

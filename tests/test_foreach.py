@@ -282,6 +282,13 @@ def test_switch_reopens_the_selected_collection_and_later_gate_without_rebuildin
     assert "script (write): approved" in invoke("status", "rain")
     assert revision("script") == approved["script"]
 
+    first_scene = video / "artifacts/render/items/intro/clip.txt"
+    original_scene = first_scene.read_bytes()
+    first_scene.unlink()
+    assert "Restore the approved artifact" in failure("tick", "rain")
+    assert not first_scene.exists()
+    first_scene.write_bytes(original_scene)
+
     for gate in ("scenes", "final"):
         assert f"Waiting for gate {gate!r}" in invoke("tick", "rain")
         assert "does not match" in failure("approve", "rain", gate, approved[gate])
