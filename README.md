@@ -427,9 +427,26 @@ An agent item revises its own previous output with the note. A command can read
 the note from the path in `REEL_REJECTION_NOTE_FILE` during a rejected item
 attempt; make the output depend only on the item and inputs, because a lost
 media item is made again without the note and keeps the approval only if its
-bytes match. New videos using a `foreach` pipeline use state version 2. To
-introduce `foreach` in a pack with active v1 videos, add a new pipeline name
-and use it for new videos.
+bytes match. New videos using a `foreach` pipeline use state version 2.
+
+To extend a completed v1 video in place, first take a pre-upgrade channel
+snapshot, including ignored files, and rehearse on a copy. Append the new
+stages (including `foreach`) to the existing pipeline without replacing its
+original stages or their inputs. Run `reel check`, then `reel upgrade VIDEO`.
+The upgrade verifies the pinned G1 snapshot, the completed stages in their
+original order, artifact hashes, and recorded gate approvals. It adds pending
+stages and any new media ignore rules without running a stage or changing a gate. Other v1 videos using the
+edited pipeline still need their own upgrade or the original pipeline.
+
+Before starting new work with `reel tick VIDEO`, you can restore the original
+pack and run `reel upgrade VIDEO --rollback` to restore the exact v1 state and
+ignore file. This uses a local backup in the video's `.staging/` directory;
+Git must ignore that directory and the backup files before an upgrade can start.
+Rollback refuses to overwrite changes to `state.json` or `.gitignore`, including
+manual edits made before the first tick. If the upgrade is interrupted, keep
+that backup and retry the upgrade or restore the original pack and roll back.
+Once work has started or either file has been edited, use the pre-upgrade channel
+snapshot instead so state and artifacts stay together.
 
 Cross-review does not cover items or collections yet: `reel check` rejects a
 stage with `review:` or a review stage that declares `foreach` or

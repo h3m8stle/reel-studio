@@ -10,6 +10,7 @@ from reel.gates import GateReview, gate_text_artifacts
 from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
 from reel.positioning import approve_g1, read_active_g1_revision, read_g1_draft
+from reel.upgrade import upgrade_video
 from reel.video import decide_gate, new_video, show_gate, tick_video, video_status
 
 
@@ -117,6 +118,18 @@ def new(video: str, pipeline: str, brief: Path) -> None:
     """Start a video by copying its brief into the channel."""
     new_video(find_channel(), video, pipeline, brief)
     click.echo(f"Created video {video!r} using {pipeline}.")
+
+
+@main.command()
+@click.argument("video")
+@click.option("--rollback", is_flag=True, help="Restore the saved v1 files before running new stages.")
+def upgrade(video: str, rollback: bool) -> None:
+    """Upgrade a completed v1 video after appending foreach stages to its pipeline."""
+    upgrade_video(find_channel(), video, rollback=rollback)
+    if rollback:
+        click.echo(f"Restored {video!r} to v1 state.")
+    else:
+        click.echo(f"Upgraded {video!r} to v2 state. No stages were run.")
 
 
 @main.command()
