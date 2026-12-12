@@ -15,6 +15,11 @@ modelRoles:
   commit: '@tiny'
   widget: '@tiny'
 
+advisor:
+  enabled: true
+  reviewMode: agent-end
+  syncBacklog: 'off'
+
 task:
   # The other bundled agents already bind to @task, @slow, or @smol.
   agentModelOverrides:

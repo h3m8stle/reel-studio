@@ -112,8 +112,10 @@ implementing; the `task` role does not switch it. Use `--model` and `--thinking`
 to override the main session. Use `omp --config .omp/quality-first.yml` for
 Astra High in the main session and Astra Medium for `task` workers.
 
-The advisor role selects Astra High but does not enable it. Run `/advisor on`
-to enable it for the session; it does not replace independent PR review.
+Interactive sessions enable the Astra High advisor by default. It reviews
+completed runs without making the main agent wait for its backlog. Run
+`/advisor off` to disable it for the current session. The advisor uses additional
+model quota and does not replace independent PR review.
 
 Project defaults restrict ordinary chat model selection to Codex OAuth without
 restricting standalone `omp search`. To restrict ancillary calls to the active
