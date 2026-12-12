@@ -152,6 +152,39 @@ def test_upgrade_approved_short_and_roll_back_before_running_new_stages(short_ex
     assert video_snapshot(video) == current
 
 
+def test_refused_commands_preserve_exact_legacy_upgrade_rollback(short_extension):
+    runner, _, video, manifest, original_pack, _, revision = short_extension
+    state = video / "state.json"
+    ignore = video / ".gitignore"
+    legacy = json.loads(state.read_bytes())
+    del legacy["video_id"]
+    state.write_bytes(json.dumps(legacy, indent=4).encode() + b"\n\n")
+    original = state.read_bytes(), ignore.read_bytes()
+    upgraded = runner.invoke(main, ["upgrade", video.name])
+    assert upgraded.exit_code == 0, upgraded.output
+    prepared = state.read_bytes(), ignore.read_bytes()
+    assert "video_id" not in json.loads(prepared[0])
+    backup = video / ".staging/v1-upgrade"
+    saved = video_snapshot(backup)
+
+    for command, reason in (
+        (["approve", video.name, "g2", revision], "not the gate waiting for review"),
+        (["tick", video.name, "--retry-item", "scene"], "Expected --retry-item"),
+        (["tick", video.name, "--retry-item", "scene[../bad]"], "Expected --retry-item"),
+        (["tick", video.name, "--retry-item", "script[example]"], "Unknown foreach stage"),
+    ):
+        refused = runner.invoke(main, command)
+        assert refused.exit_code == 1, refused.output
+        assert reason in refused.output
+        assert (state.read_bytes(), ignore.read_bytes()) == prepared
+        assert video_snapshot(backup) == saved
+
+    manifest.write_text(original_pack)
+    restored = runner.invoke(main, ["upgrade", video.name, "--rollback"])
+    assert restored.exit_code == 0, restored.output
+    assert (state.read_bytes(), ignore.read_bytes()) == original
+
+
 def test_upgrade_rejects_changed_review_without_promotion(short_extension):
     runner, _, video, *_ = short_extension
     (video / "artifacts/review-script/review.json").write_text('{"defects": []}\n\n')
@@ -213,9 +246,16 @@ def test_rollback_preserves_user_ignore_edits(short_extension):
     assert video_snapshot(video) == snapshot
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("rollback", [False, True], ids=["upgrade", "rollback"])
-def test_upgrade_restores_ignore_if_state_promotion_fails(short_extension, monkeypatch, rollback):
-    runner, _, video, manifest, original_pack, *_ = short_extension
+def test_upgrade_restores_ignore_if_state_promotion_fails(short_extension, monkeypatch, rollback, legacy):
+    runner, _, video, manifest, original_pack, _, revision = short_extension
+    if legacy:
+        state = video / "state.json"
+        raw = json.loads(state.read_bytes())
+        del raw["video_id"]
+        state.write_bytes(json.dumps(raw, indent=4).encode() + b"\n\n")
+    original = video_snapshot(video)
     args = ["upgrade", video.name]
     prepared = "upgraded"
     if rollback:
@@ -247,8 +287,25 @@ def test_upgrade_restores_ignore_if_state_promotion_fails(short_extension, monke
         assert "simulated state promotion failure" in interrupted.output
         assert video_snapshot(video) == snapshot
 
+    backup = video / ".staging/v1-upgrade"
+    saved = video_snapshot(backup)
+    for action in (["tick", video.name], ["approve", video.name, "g2", revision], ["handoff", video.name]):
+        mismatch = runner.invoke(main, action)
+        assert mismatch.exit_code == 1, mismatch.output
+        assert "do not match this video's recorded state" in mismatch.output
+        assert video_snapshot(video) == snapshot
+        assert video_snapshot(backup) == saved
+
+    expected = video_snapshot(backup / prepared)
     retried = runner.invoke(main, args)
     assert retried.exit_code == 0, retried.output
+    promoted = video_snapshot(video)
+    assert expected.items() <= promoted.items()
+    if not rollback:
+        manifest.write_text(original_pack)
+        restored = runner.invoke(main, ["upgrade", video.name, "--rollback"])
+        assert restored.exit_code == 0, restored.output
+    assert video_snapshot(video) == original
 
 
 SCRIPT = """\

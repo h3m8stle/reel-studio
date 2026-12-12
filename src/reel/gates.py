@@ -422,6 +422,7 @@ def foreach_gate(
     items: dict[str, dict[str, ArtifactHashes]],
     *,
     ready: bool,
+    reachable: bool = True,
 ) -> GateReview | None:
     if stage.gate is None:
         return None
@@ -429,7 +430,7 @@ def foreach_gate(
         f"{item}.{name}": video / path for item in items for name, path in official_paths(stage, item).items()
     }
     note = gate.last_rejection.note if gate and gate.last_rejection else None
-    if not ready:
+    if not ready or (not reachable and (gate is None or gate.approved_revision is None)):
         return GateReview(stage.gate, stage.id, "upcoming", paths, note=note)
     revision = collection_revision(
         video,
@@ -444,6 +445,8 @@ def foreach_gate(
         return GateReview(
             stage.gate, stage.id, "approved", paths, revision, note, artifact_hashes=artifact_hashes
         )
+    if not reachable:
+        return GateReview(stage.gate, stage.id, "upcoming", paths, note=note)
     error = gate.error if gate and gate.error_revision == revision else None
     return GateReview(
         stage.gate, stage.id, "waiting", paths, revision, note, error, artifact_hashes=artifact_hashes

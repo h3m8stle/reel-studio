@@ -182,3 +182,9 @@ Releasing an approved output across a boundary—passing an approved G1 position
 into pack selection and production, or releasing a G3-approved final for publishing;
 videos not yet handed off remain subject to pending G1 boundary reviews.
 _Avoid_: delivery, release, publish
+
+**Boundary review**:
+The channel owner's review of videos that had not reached **Handoff** when a
+stricter mandatory editorial boundary took effect. The owner clears unaffected
+videos or holds affected videos until they return to the gate that needs another
+approval.

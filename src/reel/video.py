@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
@@ -16,6 +16,7 @@ from subprocess import DEVNULL, STDOUT, run
 from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, sleep
 from typing import Literal, Self, TextIO
+from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, Field, ValidationError
 
@@ -119,12 +120,23 @@ from reel.pipeline import (
     resolve_used_file,
     stage_dependencies,
 )
-from reel.positioning import active_g1_revision, read_approved_positioning
+from reel.positioning import (
+    BoundaryReview,
+    active_g1_revision,
+    approve_g1,
+    positioning_lock,
+    read_active_g1,
+    read_approved_positioning,
+)
 from reel.stage_environment import IN_STAGE_ENV, require_outside_stage
 from reel.storage import write_atomically
 from reel.video_evidence import Evidence
 
 type StageStatus = Literal["pending", "running", "failed", "complete"]
+type BoundaryDecision = Literal["continued", "held", "revised"]
+type BoundaryStatus = BoundaryDecision | Literal["pending", "missing"]
+
+REMEDIATION_GATES = {"g2", "g3"}
 
 REVIEW_DEFECTS_ENV = "REEL_REVIEW_DEFECTS"
 
@@ -156,11 +168,31 @@ class G1Change(StrictModel):
     return_to: Name
 
 
+class Handoff(StrictModel):
+    handed_off_at: AwareDatetime
+    g1_revision: G1Revision | None
+    g3_revision: Sha256Hex
+    stage: Name
+    artifact: Name
+    path: str
+    sha256: Sha256Hex
+
+
+class BoundaryRuling(StrictModel):
+    review: UUID
+    cohort: UUID
+    decision: BoundaryDecision
+
+
 class VideoState(StrictModel):
     # Gate records are optional for videos created before pipeline gates.
     schema_version: Literal[1, 2]
     g1_revision: G1Revision | None = None
     g1_history: list[G1Change] = Field(default_factory=list)
+    handoff: Handoff | None = None
+    video_id: UUID | None = None
+    boundary_decisions: list[BoundaryRuling] = Field(default_factory=list)
+    boundary_return_to: Literal["g2", "g3"] | None = None
     stages: dict[Name, StageState]
     check_results: dict[str, CheckResult] = Field(default_factory=dict)
     gates: dict[Name, GateState] = Field(default_factory=dict)
@@ -194,6 +226,14 @@ class VideoState(StrictModel):
             exclude.add("g1_revision")
         if not self.g1_history:
             exclude.add("g1_history")
+        if self.handoff is None:
+            exclude.add("handoff")
+        if self.video_id is None:
+            exclude.add("video_id")
+        if not self.boundary_decisions:
+            exclude.add("boundary_decisions")
+        if self.boundary_return_to is None:
+            exclude.add("boundary_return_to")
         if not self.check_results:
             exclude.add("check_results")
         if not self.gates:
@@ -307,15 +347,20 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
             (draft / "video.yaml").write_text(f"pipeline: {dumps(pipeline)}\n", encoding="utf-8")
             rules = ["/.staging/", *media_ignore_rules(resolved.stages)]
             (draft / ".gitignore").write_text("\n".join(rules) + "\n", encoding="utf-8")
-            VideoState(
-                schema_version=2 if any(stage.foreach for stage in resolved.stages) else 1,
-                g1_revision=revision,
-                stages={
-                    stage.id: StageState(active_items=[] if stage.foreach else None)
-                    for stage in resolved.stages
-                },
-            ).save(draft)
-            draft.rename(video)
+            with positioning_lock(root):
+                active = read_active_g1(root)
+                if active is None or active.revision != revision:
+                    revision = active_g1_revision(root)
+                VideoState(
+                    schema_version=2 if any(stage.foreach for stage in resolved.stages) else 1,
+                    g1_revision=revision,
+                    video_id=uuid4(),
+                    stages={
+                        stage.id: StageState(active_items=[] if stage.foreach else None)
+                        for stage in resolved.stages
+                    },
+                ).save(draft)
+                draft.rename(video)
 
 
 def media_ignore_rules(stages: tuple[Stage, ...]) -> Iterator[str]:
@@ -337,6 +382,199 @@ def find_video(root: Path, name: str) -> Path:
     if not video.is_dir():
         raise ReelError(f"Unknown video {name!r}.")
     return video
+
+
+def _channel_video(root: Path, name: str) -> Path:
+    return channel_path(root, find_video(root, name))
+
+
+def _read_video_state(video: Path) -> VideoState:
+    path = independent_file(video / "state.json", "Video state")
+    return VideoState.parse(path.read_bytes(), path)
+
+
+def _video_states(root: Path) -> Iterator[tuple[Name, VideoState]]:
+    directory = channel_path(root, root / "videos")
+    if not directory.exists():
+        return
+    for entry in sorted(directory.iterdir()):
+        if entry.is_symlink():
+            raise ReelError(f"Video entry must not use a symbolic link: {entry}.")
+        if not entry.is_dir() or not ((entry / "video.yaml").exists() or (entry / "state.json").exists()):
+            continue
+        yield entry.name, _read_video_state(find_video(root, entry.name))
+
+
+def _assign_video_id(state: VideoState) -> bool:
+    """Return whether the next locked save needs to publish a new identity."""
+    if state.video_id is not None or state.handoff is not None:
+        return False
+    state.video_id = uuid4()
+    return True
+
+
+def _ensure_video_id(video: Path, state: VideoState) -> None:
+    if _assign_video_id(state):
+        state.save(video)
+
+
+def _legacy_enrollment_state(video: Path, locks: ExitStack) -> VideoState:
+    # Never wait for a video while holding the positioning lock.
+    try:
+        locks.enter_context(lock_video(video, wait_for_probes=False))
+    except _VideoBusyError:
+        # The lock holder may have published its identity since the scan.
+        state = _read_video_state(video)
+        if state.video_id is None and state.handoff is None:
+            raise
+        return state
+    return _read_video_state(video)
+
+
+def _unhanded_videos(
+    root: Path, previous: BoundaryReview | None
+) -> tuple[dict[UUID, Name], dict[UUID, UUID]]:
+    unhanded: dict[UUID, Name] = {}
+    # A missing video's decisions live with it. Keep its last cohort until it returns.
+    absent = previous.absent.copy() if previous else {}
+    if previous:
+        absent.update(dict.fromkeys(previous.videos, previous.id))
+
+    def enroll(name: Name, state: VideoState) -> None:
+        if state.video_id is None:
+            return  # Legacy handoff without a cohort identity.
+        absent.pop(state.video_id, None)
+        if state.handoff is not None:
+            return
+        if previous and _review_blocks(_review_status(previous, state)):
+            raise ReelError("A G1 boundary review is still open. Run reel g1 review.")
+        unhanded[state.video_id] = name
+
+    legacy: list[Name] = []
+    for name, state in _video_states(root):
+        if state.video_id is None and state.handoff is None:
+            legacy.append(name)
+        else:
+            enroll(name, state)
+
+    # A refused tightening must not invalidate a prepared upgrade's exact backup.
+    with ExitStack() as locks:
+        pending: list[tuple[Path, VideoState]] = []
+        for name in legacy:
+            video = _channel_video(root, name)
+            state = _legacy_enrollment_state(video, locks)
+            if _assign_video_id(state):
+                pending.append((video, state))
+            enroll(name, state)
+        for video, state in pending:
+            state.save(video)
+    return unhanded, absent
+
+
+def apply_channel_g1(
+    root: Path, revision: str, owner: str, *, tightens_from: str | None
+) -> BoundaryReview | None:
+    return approve_g1(
+        root,
+        revision,
+        owner,
+        tightens_from=tightens_from,
+        review_cohort=lambda previous: _unhanded_videos(root, previous),
+    )
+
+
+def _active_boundary_review(root: Path) -> BoundaryReview | None:
+    active = read_active_g1(root)
+    return active.boundary_review if active else None
+
+
+def _review_status(review: BoundaryReview, state: VideoState) -> BoundaryStatus:
+    last = state.boundary_decisions[-1] if state.boundary_decisions else None
+    if last and last.review == review.id:
+        return last.decision
+    if state.handoff is not None or state.video_id is None:
+        return "missing"
+    if last and last.decision == "held":
+        return "held"
+    if state.video_id in review.videos or state.boundary_return_to is not None:
+        return "pending"
+    cohort = review.absent.get(state.video_id)
+    if cohort is not None and (last is None or last.cohort != cohort):
+        return "pending"
+    return "missing"
+
+
+def _record_boundary_decision(review: BoundaryReview, state: VideoState, decision: BoundaryDecision) -> None:
+    if state.video_id is None:
+        raise ReelError("Cannot record a boundary decision without a video ID.")
+    cohort = review.absent.get(state.video_id, review.id)
+    state.boundary_decisions.append(BoundaryRuling(review=review.id, cohort=cohort, decision=decision))
+
+
+def boundary_review_status(root: Path) -> tuple[BoundaryReview | None, list[tuple[Name, BoundaryStatus]]]:
+    with positioning_lock(root):
+        review = _active_boundary_review(root)
+        if review is None:
+            return None, []
+        members: dict[Name, BoundaryStatus] = dict.fromkeys(review.videos.values(), "missing")
+        for name, state in _video_states(root):
+            status = _review_status(review, state)
+            if status != "missing":
+                members[name] = status
+        return review, list(members.items())
+
+
+def _review_blocks(status: BoundaryStatus) -> bool:
+    return status in {"pending", "held"}
+
+
+def _require_boundary_clear(root: Path, name: str, state: VideoState) -> None:
+    review = _active_boundary_review(root)
+    if review is not None and _review_blocks(_review_status(review, state)):
+        raise ReelError(f"Video {name!r} is blocked by G1 boundary review {review.id}. Run reel g1 review.")
+
+
+def _boundary_member(root: Path, name: str, review_id: str, state: VideoState) -> BoundaryReview:
+    review = _active_boundary_review(root)
+    if review is None or str(review.id) != review_id:
+        raise ReelError("That is not the current boundary review. Run reel g1 review.")
+    if _review_status(review, state) == "missing":
+        raise ReelError(f"Video {name!r} is not in G1 boundary review {review_id}.")
+    return review
+
+
+def _require_remediable_video(root: Path, video: Path, state: VideoState) -> None:
+    if state.g1_revision is None:
+        raise ReelError("Cannot hold a video without a recorded G1 revision.")
+    settings = VideoSettings.read(independent_file(video / "video.yaml", "Video settings"))
+    pipeline = video_pipeline(root, settings, state, validate_checks=False)
+    if not any(stage.gate in REMEDIATION_GATES for stage in pipeline.stages):
+        raise ReelError("Cannot hold a video without a g2 or g3 gate to reopen.")
+
+
+def review_boundary_videos(
+    root: Path, review_id: str, names: tuple[str, ...], decision: Literal["held", "continued"]
+) -> Iterator[tuple[str, str | None]]:
+    """Apply explicit decisions individually so interrupted batches can be retried."""
+    require_outside_stage("Cannot decide a G1 boundary review")
+    for name in dict.fromkeys(names):
+        try:
+            video = _channel_video(root, name)
+            with shared_packs_lock(root), lock_video(video), positioning_lock(root):
+                state = _read_video_state(video)
+                review = _boundary_member(root, name, review_id, state)
+                status = _review_status(review, state)
+                if status != decision:
+                    if status != "pending":
+                        raise ReelError(f"Video {name!r} is already {status} in this review.")
+                    if decision == "held":
+                        _require_remediable_video(root, video, state)
+                    _record_boundary_decision(review, state, decision)
+                    state.save(video)
+        except (ReelError, OSError) as error:
+            yield name, str(error)
+        else:
+            yield name, None
 
 
 def video_pipeline(
@@ -1056,6 +1294,7 @@ def run_foreach(
         attempt.error = None
         progress.status = "running"
         ran_item = True
+        _assign_video_id(state)
         state.save(video)
         promotion = Promotion(video, stage.id, item)
         guard = ArtifactGuard(video, stage.id)
@@ -1174,7 +1413,7 @@ def inspect_pipeline(
                     report = StageReport("blocked", str(error))
             reports[stage.id] = report
             complete = report.status == "complete"
-            review = foreach_gate(video, stage, gate, item_hashes, ready=reachable and complete)
+            review = foreach_gate(video, stage, gate, item_hashes, ready=complete, reachable=reachable)
             if review is not None:
                 gates.append(review)
             ready = complete and (review is None or review.status == "approved")
@@ -1433,8 +1672,12 @@ def lock_exclusively(fd: int) -> None:
             sleep(0.01)
 
 
+class _VideoBusyError(ReelError):
+    """Another operation holds the video lock."""
+
+
 @contextmanager
-def lock_video(video: Path) -> Iterator[int]:
+def lock_video(video: Path, *, wait_for_probes: bool = True) -> Iterator[int]:
     staging = video / ".staging"
     lock_path = staging / "tick.lock"
     if staging.is_symlink() or lock_path.is_symlink():
@@ -1442,9 +1685,12 @@ def lock_video(video: Path) -> Iterator[int]:
     staging.mkdir(exist_ok=True)
     with lock_path.open("a") as lock:
         try:
-            lock_exclusively(lock.fileno())
+            if wait_for_probes:
+                lock_exclusively(lock.fileno())
+            else:
+                flock(lock, LOCK_EX | LOCK_NB)
         except BlockingIOError as error:
-            raise ReelError(f"Video {video.name!r} is already running.") from error
+            raise _VideoBusyError(f"Video {video.name!r} is already running.") from error
         interrupted = False
         try:
             yield lock.fileno()
@@ -1457,19 +1703,108 @@ def lock_video(video: Path) -> Iterator[int]:
                 flock(lock, LOCK_UN)
 
 
-def switch_video_g1(root: Path, name: str, revision: G1Revision, return_to: Name | None) -> Name | None:
+def handoff_video(root: Path, name: str) -> Handoff:
+    """Freeze the current G3 approval and its final file's exact digest."""
+    require_outside_stage("Cannot hand off a video")
+    video = _channel_video(root, name)
+    with shared_packs_lock(root), lock_video(video):
+        state = _read_video_state(video)
+        _require_boundary_clear(root, name, state)
+        recover_promotions(video, state)
+        recover_agent_guards(video, state)
+        settings = VideoSettings.read(independent_file(video / "video.yaml", "Video settings"))
+        pipeline = video_pipeline(root, settings, state, validate_checks=False)
+        g3 = next((stage for stage in pipeline.stages if stage.gate == "g3"), None)
+        if (
+            g3 is None
+            or g3.foreach is not None
+            or not g3.produces_media
+            or len(g3.produces) != 1
+            or any(
+                stage.id not in g3.review_chain for stage in pipeline.stages[pipeline.stages.index(g3) + 1 :]
+            )
+        ):
+            raise ReelError("Handoff requires a terminal g3 gate with exactly one final media file.")
+
+        artifact, relative = next(iter(official_paths(g3).items()))
+        if missing_artifacts(video, (relative,)):
+            raise ReelError(f"Final media is missing: {relative}.")
+        independent_file(video / relative, "Final media")
+        _ensure_video_id(video, state)
+        status = inspect_pipeline(video, pipeline, state, settings.params)
+        approved = next((review for review in status.gates if review.id == "g3"), None)
+        if approved is None or approved.revision is None or approved.status != "approved":
+            raise ReelError("Handoff requires a current approved G3 revision.")
+        digest = approved.artifact_hashes[artifact].official
+        if digest != state.stages[g3.id].artifacts.get(artifact):
+            raise ReelError("Final media does not match the approved G3 artifact hash.")
+
+        receipt = Handoff(
+            handed_off_at=state.handoff.handed_off_at if state.handoff is not None else datetime.now(UTC),
+            g1_revision=state.g1_revision,
+            g3_revision=approved.revision,
+            stage=g3.id,
+            artifact=artifact,
+            path=relative.as_posix(),
+            sha256=digest,
+        )
+        if state.handoff is not None:
+            if receipt != state.handoff:
+                raise ReelError("This video has a different handoff. Use a new video to hand off again.")
+            return state.handoff
+        _save_boundary_guarded(root, video, state, receipt=receipt)
+        return receipt
+
+
+def _save_boundary_guarded(
+    root: Path,
+    video: Path,
+    state: VideoState,
+    *,
+    approved_gate: str | None = None,
+    receipt: Handoff | None = None,
+) -> None:
+    with positioning_lock(root):
+        _require_boundary_clear(root, video.name, state)
+        if state.boundary_return_to is not None:
+            if approved_gate is None:
+                raise ReelError(f"Expected an approved G3 and fresh approval of {state.boundary_return_to}.")
+            if approved_gate == state.boundary_return_to:
+                state.boundary_return_to = None
+        if receipt is not None:
+            # A receipt excludes the video from review, so attach it only after the locked check.
+            state.handoff = receipt
+        state.save(video)
+
+
+def switch_video_g1(
+    root: Path, name: str, revision: G1Revision, return_to: Name | None, *, review_id: str | None = None
+) -> Name | None:
     """Pin an approved positioning revision and reopen the selected and later gates."""
     require_outside_stage("Cannot switch a video's G1 revision")
-    video = channel_path(root, find_video(root, name))
+    video = _channel_video(root, name)
     with shared_packs_lock(root), lock_video(video):
-        state_path = independent_file(video / "state.json", "Video state")
-        state = VideoState.parse(state_path.read_bytes(), state_path)
+        state = _read_video_state(video)
         previous = state.g1_revision
         if previous is None:
             raise ReelError(f"Video {name!r} has no recorded G1 revision to switch from.")
+        remedy = None
+        if review_id is not None:
+            remedy = _boundary_member(root, name, review_id, state)
+            if revision != remedy.target:
+                raise ReelError(f"Use the tightening target revision {remedy.target}.")
+            if return_to not in REMEDIATION_GATES:
+                raise ReelError("Choose --return-to g2 or g3 to resolve a G1 hold.")
+            status = _review_status(remedy, state)
+            if status == "revised" and revision == previous:
+                return None
+            if status != "held":
+                raise ReelError(f"Video {name!r} must be held before resolving its G1 boundary review.")
         read_approved_positioning(root, revision)
-        if revision == previous:
+        if revision == previous and remedy is None:
             return None
+        if remedy is None and state.boundary_return_to is not None:
+            raise ReelError(f"First approve {state.boundary_return_to} under the required G1 revision.")
 
         settings = VideoSettings.read(independent_file(video / "video.yaml", "Video settings"))
         pipeline = video_pipeline(root, settings, state, validate_checks=False)
@@ -1486,6 +1821,10 @@ def switch_video_g1(root: Path, name: str, revision: G1Revision, return_to: Name
         recover_promotions(video, state)
         recover_agent_guards(video, state)
         gates = list(gated)
+        if state.boundary_return_to is not None:
+            if state.boundary_return_to not in gated:
+                raise ReelError(f"Missing required gate {state.boundary_return_to!r}.")
+            return_to = min(return_to, state.boundary_return_to, key=gates.index)
         for gate in gates[gates.index(return_to) :]:
             if (record := state.gates.get(gate)) is None:
                 state.gates[gate] = record = GateState()
@@ -1495,16 +1834,24 @@ def switch_video_g1(root: Path, name: str, revision: G1Revision, return_to: Name
                 else None
             )
             record.reopen_for_positioning(legacy_review=legacy_review)
-        state.g1_history.append(
-            G1Change(
-                previous_revision=previous,
-                revision=revision,
-                changed_at=datetime.now(UTC),
-                return_to=return_to,
+        if revision != previous:
+            state.g1_history.append(
+                G1Change(
+                    previous_revision=previous,
+                    revision=revision,
+                    changed_at=datetime.now(UTC),
+                    return_to=return_to,
+                )
             )
-        )
         state.g1_revision = revision
-        state.save(video)
+        if remedy is None:
+            state.save(video)
+        else:
+            with positioning_lock(root):
+                _boundary_member(root, name, str(remedy.id), state)
+                _record_boundary_decision(remedy, state, "revised")
+                state.boundary_return_to = "g2" if return_to == "g2" else "g3"
+                state.save(video)
         return return_to
 
 
@@ -1513,12 +1860,25 @@ def tick_video(
 ) -> str | None:
     video = find_video(root, name)
     with lock_video(video) as lock_fd:
-        state = VideoState.load(video)
+        state = _read_video_state(video)
         recover_promotions(video, state)
         recover_agent_guards(video, state)
         settings = ChannelSettings.read(root / "channel.yaml")
         video_settings = VideoSettings.read(video / "video.yaml")
         pipeline = video_pipeline(root, video_settings, state, validate_checks=True)
+        selection = None
+        if retry_item is not None:
+            stage_id, separator, item = retry_item.partition("[")
+            if not separator or not item.endswith("]"):
+                raise ReelError("Expected --retry-item 'stage[item]'.")
+            try:
+                stage_id = NAME_ADAPTER.validate_python(stage_id)
+                item = NAME_ADAPTER.validate_python(item[:-1])
+            except ValidationError as error:
+                raise ReelError("Expected --retry-item 'stage[item]'.") from error
+            if not any(stage.id == stage_id and stage.foreach for stage in pipeline.stages):
+                raise ReelError(f"Unknown foreach stage {stage_id!r}.")
+            selection = (stage_id, item)
         channel_checks = declared_checks(root, "channel", settings.checks)
         for check in channel_checks:
             check.validate()
@@ -1535,19 +1895,6 @@ def tick_video(
             for gate in retired_rejections:
                 gate.rejection_pending = False
             state.save(video)
-        selection = None
-        if retry_item is not None:
-            stage_id, separator, item = retry_item.partition("[")
-            if not separator or not item.endswith("]"):
-                raise ReelError("Expected --retry-item 'stage[item]'.")
-            try:
-                stage_id = NAME_ADAPTER.validate_python(stage_id)
-                item = NAME_ADAPTER.validate_python(item[:-1])
-            except ValidationError as error:
-                raise ReelError("Expected --retry-item 'stage[item]'.") from error
-            if not any(stage.id == stage_id and stage.foreach for stage in pipeline.stages):
-                raise ReelError(f"Unknown foreach stage {stage_id!r}.")
-            selection = (stage_id, item)
         return run_pipeline(
             root,
             video,
@@ -1585,7 +1932,9 @@ def decide_gate(
             raise ReelError("Accepting defects needs a non-blank reason and applies only to approval.")
     video = find_video(root, name)
     with lock_video(video) as lock_fd:
-        state = VideoState.load(video)
+        state = _read_video_state(video)
+        if note is None:
+            _require_boundary_clear(root, name, state)
         recover_promotions(video, state)
         recover_agent_guards(video, state)
         # Approval validates the blocking checks for the artifacts at this gate.
@@ -1604,13 +1953,16 @@ def decide_gate(
             raise ReelError(f"Gate {gate!r} does not match the requested revision. Run reel gate show again.")
 
         stage = next(stage for stage in pipeline.stages if stage.id == review.stage)
+        acceptance = None
+        if note is None:
+            acceptance = review_acceptance(video, pipeline, state, stage, status, gate, accept_reason)
+        if stage.foreach:
+            decide_foreach_gate(root, video, pipeline, state, stage, gate, revision, note, lock_fd, warn)
+            return
+        if note is None:
+            _ensure_video_id(video, state)
         record = state.gates.setdefault(gate, GateState())
         progress = state.stages[stage.id]
-        if stage.foreach:
-            # A foreach stage has no review stage, so this refuses --accept-defects.
-            review_acceptance(video, pipeline, state, stage, status, gate, accept_reason)
-            decide_foreach_gate(root, video, pipeline, state, stage, record, revision, note, lock_fd, warn)
-            return
         if note is not None:
             record.last_rejection = GateRejection(
                 revision=revision, note=note, g1_generation=record.g1_generation
@@ -1629,7 +1981,6 @@ def decide_gate(
             progress.failures = 0
             progress.error = None
         else:
-            acceptance = review_acceptance(video, pipeline, state, stage, status, gate, accept_reason)
             try:
                 channel = ChannelSettings.read(root / "channel.yaml")
                 declarations = (*declared_checks(root, "channel", channel.checks), *pipeline.checks)
@@ -1685,7 +2036,10 @@ def decide_gate(
                     record.cross_review.acceptances.append(acceptance)
                     approved, _, _ = inspect_gate(video, stage, record, recorded_review(state, stage))
                     acceptance.revision = record.approved_revision = approved or revision
-        state.save(video)
+        if note is None:
+            _save_boundary_guarded(root, video, state, approved_gate=gate)
+        else:
+            state.save(video)
 
 
 def reset_review_attempts(state: VideoState, stage: Stage, *, rerun: bool) -> None:
@@ -1806,7 +2160,7 @@ def decide_foreach_gate(
     pipeline: ResolvedPipeline,
     state: VideoState,
     stage: Stage,
-    gate: GateState,
+    gate_id: str,
     revision: str,
     note: str | None,
     lock_fd: int,
@@ -1817,9 +2171,12 @@ def decide_foreach_gate(
     paths = stage_input_paths(video, pipeline)
     plan = foreach_plan(video, pipeline, stage, progress, paths, parameters)
     complete = foreach_report(stage, plan, progress.status).status == "complete"
-    review = foreach_gate(video, stage, gate, plan.hashes, ready=complete)
+    review = foreach_gate(video, stage, state.gates.get(gate_id), plan.hashes, ready=complete)
     if review is None or review.status != "waiting" or review.revision != revision:
         raise ReelError("The review changed. Run reel gate show again.")
+    if note is None:
+        _ensure_video_id(video, state)
+    gate = state.gates.setdefault(gate_id, GateState())
     hashes = {item: reviewed_item_hashes(stage, value) for item, value in plan.hashes.items()}
     if note is not None:
         gate.last_rejection = GateRejection(revision=revision, note=note)
@@ -1861,7 +2218,7 @@ def decide_foreach_gate(
     gate.approved_revision = revision
     gate.approved_items = list(hashes)
     gate.error = gate.error_revision = None
-    state.save(video)
+    _save_boundary_guarded(root, video, state, approved_gate=stage.gate)
 
 
 def recover_promotions(video: Path, state: VideoState) -> None:
@@ -1981,8 +2338,6 @@ def deferred_video_repairs(
     pipeline: ResolvedPipeline, state: VideoState, repairs: dict[str, VideoRepair] | None = None
 ) -> DeferredRepairs | None:
     """Keep repairs for later gates from preempting a gate reopened by a G1 switch."""
-    if not state.g1_history:
-        return None
     for index, stage in enumerate(pipeline.stages):
         if stage.gate is None:
             continue
@@ -2217,6 +2572,7 @@ def run_pipeline_pass(
             progress.error = None
             progress.attempt_fingerprint = inputs.fingerprint
             checks.prune()
+            _assign_video_id(state)
             state.save(video)
             gate = state.gates.get(stage.gate) if stage.gate is not None else None
             try:

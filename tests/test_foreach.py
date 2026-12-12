@@ -2,7 +2,9 @@ import json
 import os
 import sys
 import threading
+from contextlib import nullcontext
 from fcntl import LOCK_EX, LOCK_SH, LOCK_UN, flock
+from hashlib import sha256
 
 import pytest
 import yaml
@@ -12,6 +14,7 @@ from pipeline_helpers import approve_positioning, replacement_positioning
 from reel import video as video_module
 from reel.artifacts import Promotion
 from reel.cli import main
+from reel.positioning import read_active_g1_revision
 from reel.video import VideoState
 
 
@@ -122,6 +125,112 @@ def test_upgrade_rejects_reordered_independent_stages(channel, scene_pack):
     assert "in their original order" in result.output
     assert [(video / path).read_bytes() for path in ("state.json", ".gitignore")] == before
     assert not (video / ".staging/v1-upgrade").exists()
+
+
+@pytest.mark.parametrize("blocker", ["absent", "pending", "busy", "snapshot", "approval", "approvals-file"])
+def test_refused_work_preserves_legacy_foreach_rollback(channel, scene_pack, blocker):
+    pack, _, brief = scene_pack
+    manifest = pack / "pack.yaml"
+    extended = manifest.read_bytes()
+    config = yaml.safe_load(extended)
+    pipeline = config["pipelines"]["scenes"]
+    pipeline["stages"] = pipeline["stages"][:1]
+    original_pack = yaml.safe_dump(config)
+    manifest.write_text(original_pack)
+
+    def tightening():
+        baseline = read_active_g1_revision(channel)
+        draft = replacement_positioning(channel)
+        (channel / "g1/positioning.yaml").write_text(draft)
+        revision = sha256(draft.encode()).hexdigest()
+        return ("g1", "approve", revision, "--by", "Owner", "--tightens-boundary-from", baseline)
+
+    later = channel / "videos/zulu"
+    if blocker in {"pending", "busy"}:
+        invoke("new", "zulu", "--pipeline", "demo.scenes", "--brief", str(brief))
+        if blocker == "pending":
+            assert "zulu: pending" in invoke(*tightening())
+        else:
+            path = later / "state.json"
+            legacy = json.loads(path.read_bytes())
+            del legacy["video_id"]
+            path.write_text(json.dumps(legacy))
+    start(brief)
+    invoke("tick", "rain")
+    video = channel / "videos/rain"
+    state = video / "state.json"
+    ignore = video / ".gitignore"
+    legacy = json.loads(state.read_bytes())
+    del legacy["video_id"]
+    state.write_bytes(json.dumps(legacy, indent=4).encode() + b"\n\n")
+    original = state.read_bytes(), ignore.read_bytes()
+    manifest.write_bytes(extended)
+    invoke("upgrade", "rain")
+    prepared = state.read_bytes(), ignore.read_bytes()
+    assert "video_id" not in json.loads(prepared[0])
+    backup = video / ".staging/v1-upgrade"
+    saved = {path: path.read_bytes() for path in backup.rglob("*") if path.is_file()}
+    active = channel / "g1/active"
+    before = active.read_bytes()
+    if blocker == "absent":
+        assert "item is absent" in failure("tick", "rain", "--retry-item", "render[ghost]")
+    else:
+        command = tightening()
+        target = command[2]
+        if blocker == "snapshot":
+            (channel / f"g1/revisions/{target}.yaml").write_text("changed")
+        elif blocker == "approval":
+            (channel / f"g1/approvals/{target}.json").write_text("{}")
+        elif blocker == "approvals-file":
+            approvals = channel / "g1/approvals"
+            approvals.rename(channel / "g1/saved-approvals")
+            approvals.write_text("not a directory")
+        reasons = {
+            "pending": "still open",
+            "busy": "already running",
+            "snapshot": "snapshot has been modified",
+            "approval": "invalid G1 approval",
+            "approvals-file": "g1/approvals",
+        }
+        with video_module.lock_video(later) if blocker == "busy" else nullcontext():
+            assert reasons[blocker] in failure(*command)
+
+    assert not (pack / "render-log").exists()
+    assert active.read_bytes() == before
+    assert (state.read_bytes(), ignore.read_bytes()) == prepared
+    assert {path: path.read_bytes() for path in backup.rglob("*") if path.is_file()} == saved
+    manifest.write_text(original_pack)
+    invoke("upgrade", "rain", "--rollback")
+    assert (state.read_bytes(), ignore.read_bytes()) == original
+
+
+def test_legacy_id_is_published_at_foreach_dispatch_not_idle_tick(channel, scene_pack, monkeypatch):
+    pack, _, brief = scene_pack
+    start(brief)
+    invoke("tick", "rain")
+    state = channel / "videos/rain/state.json"
+    legacy = json.loads(state.read_bytes())
+    del legacy["video_id"]
+    before = json.dumps(legacy).encode()
+    state.write_bytes(before)
+    invoke("tick", "rain")
+    assert state.read_bytes() == before
+    render = pack / "render.py"
+    render.write_text(render.read_text() + "\n")
+    run = video_module.run
+    published = None
+
+    def observe_dispatch(*args, **kwargs):
+        nonlocal published
+        monkeypatch.setattr(video_module, "run", run)
+        running = json.loads(state.read_bytes())
+        assert running["stages"]["render"]["items"]["intro"]["status"] == "running"
+        published = running["video_id"]
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(video_module, "run", observe_dispatch)
+    invoke("tick", "rain")
+    assert json.loads(state.read_bytes())["video_id"] == published
 
 
 def test_foreach_reruns_only_the_changed_scene_and_preserves_assembly_order(channel, scene_pack):
