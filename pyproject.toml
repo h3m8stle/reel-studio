@@ -24,7 +24,7 @@ dev = [
     "pytest-xdist>=3.8.0",
     "ruff>=0.17.6",
     "types-jsonschema>=4.26.0.20261006",
-    "types-pyyaml>=6.0.12.20261122",
+    "types-pyyaml>=6.0.12.20261206",
 ]
 
 [build-system]
