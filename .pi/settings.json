@@ -1,0 +1,18 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "openai-codex",
+  "defaultModel": "gpt-6.3-astra",
+  "defaultThinkingLevel": "medium",
+  "enabledModels": ["openai-codex/gpt-6.3-astra", "openai-codex/*"],
+  "subagents": {
+    "agentOverrides": {
+      "oracle": { "model": "openai-codex/gpt-6.3-astra", "thinking": "high" },
+      "reviewer": { "model": "openai-codex/gpt-6.3-astra", "thinking": "high" },
+      "evidence-auditor": { "model": "openai-codex/gpt-6.3-astra", "thinking": "high" },
+      "worker": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+      "researcher": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+      "scout": { "model": "openai-codex/gpt-6-luna", "thinking": "medium" },
+      "delegate": { "model": "openai-codex/gpt-6-luna", "thinking": "low" }
+    }
+  }
+}
