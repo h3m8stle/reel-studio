@@ -6,7 +6,13 @@ from hashlib import sha256
 import pytest
 import yaml
 from click.testing import CliRunner
-from pipeline_helpers import declare_check, set_max_retries, start_video
+from pipeline_helpers import (
+    approve_positioning,
+    declare_check,
+    replacement_positioning,
+    set_max_retries,
+    start_video,
+)
 
 from reel.agents import AGENT_ADAPTERS
 from reel.channel import ReelError
@@ -110,9 +116,17 @@ def test_agent_receives_pinned_identity_and_runs_again_for_changed_prompt_and_mo
     assert fake_adapter.calls[2][0] == "other-model"
 
     (agent_pack / "guidance.md").write_text("Use a different detail.\n")
-    changed_uses = runner.invoke(main, ["tick", "rain"])
-    assert changed_uses.exit_code == 0, changed_uses.output
-    assert len(fake_adapter.calls) == 4
+    fake_adapter.mode = "exit"
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "exited with status 7" in failed.output
+
+    fake_adapter.mode = "success"
+    retried = runner.invoke(main, ["tick", "rain"])
+    assert retried.exit_code == 0, retried.output
+    assert len(fake_adapter.calls) == 5
+    assert original in fake_adapter.calls[-1][1]
+    assert updated not in fake_adapter.calls[-1][1]
 
 
 @pytest.mark.parametrize(
@@ -183,6 +197,9 @@ def test_reject_uses_exact_previous_output_until_checked_replacement_promotes(
     assert len(fake_adapter.calls) == 1
     official.write_text("accepted\n")
 
+    original_positioning = (channel / "g1/positioning.yaml").read_text()
+    replacement = replacement_positioning(channel)
+    approve_positioning(channel, runner, replacement)
     fake_adapter.mode = "check"
     failed_check = runner.invoke(main, ["tick", "rain"])
     assert failed_check.exit_code == 1, failed_check.output
@@ -193,6 +210,8 @@ def test_reject_uses_exact_previous_output_until_checked_replacement_promotes(
     retried = runner.invoke(main, ["tick", "rain"])
     assert retried.exit_code == 0, retried.output
     for _, prompt, previous in fake_adapter.calls[1:]:
+        assert original_positioning in prompt
+        assert replacement not in prompt
         assert previous == "accepted\n"
         assert "Add context about the rain." in prompt
         assert "/previous/script.md" in prompt
@@ -203,6 +222,91 @@ def test_reject_uses_exact_previous_output_until_checked_replacement_promotes(
     assert rerun.exit_code == 0, rerun.output
     assert "Add context about the rain." not in fake_adapter.calls[-1][1]
     assert fake_adapter.calls[-1][2] is None
+
+
+def test_switch_to_an_inactive_approved_positioning_before_first_tick(
+    channel, tmp_path, agent_pack, fake_adapter
+):
+    runner = CliRunner()
+    original = (channel / "g1/positioning.yaml").read_text()
+    revision_a = sha256(original.encode()).hexdigest()
+    revision_b = approve_positioning(channel, runner, replacement_positioning(channel))
+    manifest = agent_pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    config["pipelines"]["text"]["stages"][0]["gate"] = "g2"
+    manifest.write_text(yaml.safe_dump(config))
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    before_status = runner.invoke(main, ["status", "rain"])
+    assert before_status.exit_code == 0, before_status.output
+    assert f"G1 revision: {revision_b}" in before_status.output
+
+    before = (video / "state.json").read_bytes()
+    unapproved = runner.invoke(main, ["g1", "switch", "rain", "0" * 64])
+    assert unapproved.exit_code == 1, unapproved.output
+    assert "Missing or invalid G1 approval" in unapproved.output
+    inside_stage = runner.invoke(main, ["g1", "switch", "rain", revision_a], env={"REEL_IN_STAGE": "1"})
+    assert inside_stage.exit_code == 1, inside_stage.output
+    assert "from inside a Reel stage" in inside_stage.output
+    assert (video / "state.json").read_bytes() == before
+
+    switched = runner.invoke(main, ["g1", "switch", "rain", revision_a])
+    assert switched.exit_code == 0, switched.output
+    after_status = runner.invoke(main, ["status", "rain"])
+    assert after_status.exit_code == 0, after_status.output
+    assert f"G1 revision: {revision_a}" in after_status.output
+    state = VideoState.load(video)
+    [change] = state.g1_history
+    assert (change.previous_revision, change.revision, change.return_to) == (revision_b, revision_a, "g2")
+    assert change.changed_at.isoformat().endswith("+00:00")
+
+    after = (video / "state.json").read_bytes()
+    repeated = runner.invoke(main, ["g1", "switch", "rain", revision_a])
+    assert repeated.exit_code == 0, repeated.output
+    assert (video / "state.json").read_bytes() == after
+    assert (channel / "g1/active").read_text().strip() == revision_b
+
+    ran = runner.invoke(main, ["tick", "rain"])
+    assert ran.exit_code == 0, ran.output
+    assert "Waiting for gate 'g2'" in ran.output
+    assert original in fake_adapter.calls[-1][1]
+
+    shown = runner.invoke(main, ["gate", "show", "rain", "g2"])
+    [old_ticket] = re.findall(r"Revision: ([0-9a-f]{64})", shown.output)
+    switched_back = runner.invoke(main, ["g1", "switch", "rain", revision_b])
+    assert switched_back.exit_code == 0, switched_back.output
+    stale = runner.invoke(main, ["approve", "rain", "g2", old_ticket])
+    assert stale.exit_code == 1, stale.output
+    assert "does not match" in stale.output
+
+
+def test_switch_preserves_a_pending_rejection_under_the_new_identity(
+    channel, tmp_path, agent_pack, fake_adapter
+):
+    runner = CliRunner()
+    manifest = agent_pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    config["pipelines"]["text"]["stages"][0]["gate"] = "g2"
+    manifest.write_text(yaml.safe_dump(config))
+    start_video(tmp_path, runner)
+    ran = runner.invoke(main, ["tick", "rain"])
+    assert ran.exit_code == 0, ran.output
+    gate = runner.invoke(main, ["gate", "show", "rain", "g2"])
+    [old_ticket] = re.findall(r"Revision: ([0-9a-f]{64})", gate.output)
+    rejected = runner.invoke(main, ["reject", "rain", "g2", old_ticket, "--note", "Explain the rainfall."])
+    assert rejected.exit_code == 0, rejected.output
+
+    replacement = replacement_positioning(channel)
+    revision = approve_positioning(channel, runner, replacement)
+    switched = runner.invoke(main, ["g1", "switch", "rain", revision])
+    assert switched.exit_code == 0, switched.output
+    ran = runner.invoke(main, ["tick", "rain"])
+    assert ran.exit_code == 0, ran.output
+    assert "Waiting for gate 'g2'" in ran.output
+    _, prompt, previous = fake_adapter.calls[-1]
+    assert "Explain the rainfall." in prompt
+    assert replacement in prompt
+    assert previous == "accepted\n"
 
 
 @pytest.mark.parametrize("state_saved", [False, True])

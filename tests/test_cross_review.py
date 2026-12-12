@@ -6,7 +6,13 @@ from time import monotonic, sleep
 import pytest
 import yaml
 from click.testing import CliRunner
-from pipeline_helpers import declare_check, set_max_retries, start_video
+from pipeline_helpers import (
+    approve_positioning,
+    declare_check,
+    replacement_positioning,
+    set_max_retries,
+    start_video,
+)
 
 from reel import agents
 from reel import cross_review as cross_review_module
@@ -1317,6 +1323,196 @@ def test_reject_reviews_identical_output_again_with_the_owner_note(channel, tmp_
     assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer"]
     assert f"Owner's rejection note:\n{note}" in adapter.reviews[-1].prompt
     assert "Cross-review: clear" in gate_output(runner)
+
+
+def test_switch_reuses_current_review_and_does_not_reactivate_approved_feedback(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    def invoke(*args):
+        result = runner.invoke(main, list(args))
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    gate = "script-review"
+    note = "Keep the rain detail."
+    invoke("tick", "rain")
+    invoke("reject", "rain", gate, shown_revision(runner), "--note", note)
+    invoke("tick", "rain")
+    assert note in adapter.reviews[-1].prompt
+    invoke("approve", "rain", gate, shown_revision(runner))
+    replacement = replacement_positioning(channel)
+    revision = approve_positioning(channel, runner, replacement)
+
+    invoke("g1", "switch", "rain", revision, "--return-to", gate)
+    calls = list(adapter.calls)
+    assert f"Waiting for gate {gate!r}" in invoke("tick", "rain")
+    assert adapter.calls == calls
+
+    (review_pack / "rubric.md").write_text("Flag unsupported facts.\n")
+    assert f"Waiting for gate {gate!r}" in invoke("tick", "rain")
+    assert adapter.calls == [*calls, "reviewer"]
+    assert note not in adapter.reviews[-1].prompt
+    assert replacement in adapter.reviews[-1].prompt
+
+
+def test_switch_requires_restoring_missing_cross_reviewed_script(channel, tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    gate = "script-review"
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
+    final = video / "artifacts/finish/final.md"
+
+    ready = runner.invoke(main, ["tick", "rain"])
+    assert ready.exit_code == 0, ready.output
+    old_revision = shown_revision(runner)
+    approved = runner.invoke(main, ["approve", "rain", gate, old_revision])
+    assert approved.exit_code == 0, approved.output
+    rendered = runner.invoke(main, ["tick", "rain"])
+    assert rendered.exit_code == 0, rendered.output
+    original = script.read_bytes()
+    assert final.read_bytes() == original
+
+    revision = approve_positioning(channel, runner, replacement_positioning(channel))
+    switched = runner.invoke(main, ["g1", "switch", "rain", revision, "--return-to", gate])
+    assert switched.exit_code == 0, switched.output
+    script.unlink()
+
+    blocked = runner.invoke(main, ["tick", "rain"])
+    assert blocked.exit_code == 1, blocked.output
+    assert "Restore the approved artifacts or start a new video." in blocked.output
+    assert not script.exists()
+    assert adapter.calls == ["maker", "reviewer"]
+    for args in [["gate", "show", "rain"], ["status", "rain"]]:
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        assert "script-review (write): blocked" in result.output
+        assert "Missing artifacts: artifacts/write/script.md" in result.output
+
+    script.write_bytes(original)
+    ready = runner.invoke(main, ["tick", "rain"])
+    assert ready.exit_code == 0, ready.output
+    assert "Waiting for gate 'script-review'" in ready.output
+    new_revision = shown_revision(runner)
+    assert new_revision != old_revision
+    approved = runner.invoke(main, ["approve", "rain", gate, new_revision])
+    assert approved.exit_code == 0, approved.output
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert final.read_bytes() == original
+    assert adapter.calls == ["maker", "reviewer"]
+
+
+@pytest.mark.parametrize("approval_origin", ["legacy", "initial", "previous-switch"])
+def test_switch_recovers_restored_script_after_exhausted_retries(
+    channel, tmp_path, review_pack, adapter, approval_origin
+):
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    gate = "script-review"
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
+    final = video / "artifacts/finish/final.md"
+
+    def invoke(*args):
+        result = runner.invoke(main, list(args))
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    def switch():
+        revision = approve_positioning(channel, runner, replacement_positioning(channel))
+        invoke("g1", "switch", "rain", revision, "--return-to", gate)
+
+    if approval_origin == "previous-switch":
+        switch()
+    invoke("tick", "rain")
+    approved_revision = shown_revision(runner)
+    invoke("approve", "rain", gate, approved_revision)
+    approved_script = script.read_bytes()
+    if approval_origin == "legacy":
+        state = VideoState.load(video)
+        state.gates[gate].approved_output = None
+        state.save(video)
+    if approval_origin == "previous-switch":
+        switch()
+        (review_pack / "rubric.md").write_text("Check typos, too.\n")
+        adapter.review_for = lambda number, copies: {"defects": [defect("typo", "script")]}
+        assert "Waiting for gate 'script-review'" in invoke("tick", "rain")
+        assert adapter.calls == ["maker", "reviewer", "reviewer"]
+    script.unlink()
+
+    adapter.maker_exit = 5
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    assert not final.exists()
+
+    script.write_text("Not the approved script.\n")
+    switch()
+    (review_pack / "rubric.md").write_text("Check the restored narration.\n")
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    assert script.read_text() == "Not the approved script.\n"
+    assert not final.exists()
+
+    calls = list(adapter.calls)
+    script.write_bytes(approved_script)
+    assert "Waiting for gate 'script-review'" in invoke("tick", "rain")
+    assert adapter.calls == [*calls, "reviewer"]
+    assert not final.exists()
+    new_revision = shown_revision(runner)
+    assert new_revision != approved_revision
+    refused = runner.invoke(main, ["approve", "rain", gate, approved_revision])
+    assert refused.exit_code == 1, refused.output
+    invoke("approve", "rain", gate, new_revision)
+    invoke("tick", "rain")
+    assert final.read_bytes() == approved_script
+    assert adapter.calls == [*calls, "reviewer"]
+
+
+def test_switch_does_not_recover_approved_output_under_a_new_fingerprint(
+    channel, tmp_path, review_pack, adapter
+):
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
+
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    script.chmod(0o755)
+    original = script.read_bytes()
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    # The next successful execution produces the same bytes with a different mode.
+    (video / "brief.md").write_text("Rain against the windows.\n")
+    remade = runner.invoke(main, ["tick", "rain"])
+    assert remade.exit_code == 0, remade.output
+    assert script.read_bytes() == original
+    assert not (script.stat().st_mode & 0o100)
+    script.unlink()
+
+    adapter.maker_exit = 5
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    revision = approve_positioning(channel, runner, replacement_positioning(channel))
+    switched = runner.invoke(main, ["g1", "switch", "rain", revision, "--return-to", "script-review"])
+    assert switched.exit_code == 0, switched.output
+    script.write_bytes(original)
+    script.chmod(0o755)
+
+    blocked = runner.invoke(main, ["tick", "rain"])
+    assert blocked.exit_code == 1, blocked.output
+    assert "retries exhausted" in blocked.output
+    assert not (video / "artifacts/finish/final.md").exists()
 
 
 def test_retry_item_survives_a_review_round_in_the_same_tick(channel, tmp_path, review_pack, adapter):

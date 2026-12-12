@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from hashlib import sha256
 from json import dumps
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, sleep
 from typing import Literal, Self, TextIO
 
-from pydantic import Field, ValidationError
+from pydantic import AwareDatetime, Field, ValidationError
 
 from reel.agents import (
     AGENT_ADAPTERS,
@@ -47,6 +48,7 @@ from reel.channel import (
     Sha256Hex,
     StagePrerequisiteError,
     channel_path,
+    independent_file,
     open_directory_nofollow,
     validate_name,
 )
@@ -79,12 +81,14 @@ from reel.gates import (
     GateReview,
     GateState,
     ReviewRecord,
+    approval_output_digest,
     check_reviewed_artifacts,
     collection_revision,
     foreach_gate,
     inspect_gate,
     item_review_digest,
     rejected_without_artifacts,
+    restored_approval_artifacts,
     review_gate,
     reviewed_item_hashes,
     snapshot_rejected_artifacts,
@@ -145,10 +149,18 @@ class StageState(AttemptState):
     unverified_items: list[Name] = Field(default_factory=list)
 
 
+class G1Change(StrictModel):
+    previous_revision: G1Revision
+    revision: G1Revision
+    changed_at: AwareDatetime
+    return_to: Name
+
+
 class VideoState(StrictModel):
     # Gate records are optional for videos created before pipeline gates.
     schema_version: Literal[1, 2]
     g1_revision: G1Revision | None = None
+    g1_history: list[G1Change] = Field(default_factory=list)
     stages: dict[Name, StageState]
     check_results: dict[str, CheckResult] = Field(default_factory=dict)
     gates: dict[Name, GateState] = Field(default_factory=dict)
@@ -180,6 +192,8 @@ class VideoState(StrictModel):
         exclude = set()
         if self.g1_revision is None:
             exclude.add("g1_revision")
+        if not self.g1_history:
+            exclude.add("g1_history")
         if not self.check_results:
             exclude.add("check_results")
         if not self.gates:
@@ -190,11 +204,19 @@ class VideoState(StrictModel):
             fields = {"rejection_pending"} if not gate.rejection_pending else set()
             if gate.approved_items is None:
                 fields.add("approved_items")
+            if gate.approved_output is None:
+                fields.add("approved_output")
+            if not gate.approval_history:
+                fields.add("approval_history")
+            if not gate.g1_generation:
+                fields.add("g1_generation")
             if not gate.rejected_items:
                 fields.add("rejected_items")
             if gate.cross_review is None:
                 fields.add("cross_review")
             gate_fields: dict[str, bool | set[str]] = dict.fromkeys(fields, True)
+            if gate.last_rejection is not None and not gate.last_rejection.g1_generation:
+                gate_fields["last_rejection"] = {"g1_generation"}
             if gate.cross_review is not None:
                 unset_review = {
                     field
@@ -408,7 +430,7 @@ def stage_gate_review(
     """Review the gate of the stage at `index`.
 
     `review_clear` is False while the stage's review stage has not cleared its
-    output; the gate then stays upcoming unless it was already approved.
+    output. That prevents a new approval but does not bypass artifact recovery.
     """
     stage = pipeline.stages[index]
     if stage.gate is None:
@@ -674,6 +696,7 @@ class VideoStatus:
     error: str | None = None
     # A tick was changing the state, so only recorded progress is shown and no gates.
     deferred: bool = False
+    g1_revision: G1Revision | None = None
 
 
 def stage_input_paths(video: Path, pipeline: ResolvedPipeline) -> dict[str, Path]:
@@ -987,16 +1010,18 @@ def run_foreach(
     if changed or verification_changed or pruned:
         state.save(video)
     stage_index = pipeline.stages.index(stage)
-    preserve_approved_text = (
+    approved_items: set[str] = set()
+    if (
         not stage.produces_media
         and gate is not None
-        and gate.approved_revision is not None
+        and gate.has_recorded_approval
         and any(state.stages[later.id].status != "pending" for later in pipeline.stages[stage_index + 1 :])
-    )
-    approved_items: set[str] = set()
-    if preserve_approved_text and gate is not None:
+    ):
+        members = (
+            gate.approved_items if gate.approved_revision is not None else gate.approval_history[-1].items
+        )
         # Earlier v2 records lack membership. Preserve their text conservatively.
-        approved_items = set(gate.approved_items if gate.approved_items is not None else progress.items)
+        approved_items = set(members if members is not None else progress.items)
     ran_item = False
     for item, work in plan.plans.items():
         attempt = progress.items.setdefault(item, AttemptState())
@@ -1120,10 +1145,14 @@ def inspect_pipeline(
     paths = stage_input_paths(video, pipeline)
     collections: dict[str, Collection] = {}
     unavailable: dict[str, bool] = {}
+    deferred_repairs = deferred_video_repairs(pipeline, state)
     # Review stage id -> index and currency of the stage whose gate waits for it.
     held_gates: dict[str, tuple[int, bool]] = {}
     reachable = True
     for index, stage in enumerate(pipeline.stages):
+        if deferred_repairs is not None and stage.id in deferred_repairs.stages:
+            unavailable.update(dict.fromkeys(stage.produces, True))
+            continue
         progress = state.stages[stage.id]
         current = True
         declared_inputs = {*stage.needs, *stage.needs_collections}
@@ -1236,7 +1265,14 @@ def inspect_pipeline(
             and record is not None
             and record.round_pending
             and (record.repair_stopped or video_repair_needs_rejection(gated, record))
-            and not any(earlier.is_active for earlier in gates)
+            and not any(
+                earlier.is_active
+                or (
+                    (earlier_record := state.gates.get(earlier.id)) is not None
+                    and earlier_record.awaiting_positioning_approval
+                )
+                for earlier in gates
+            )
         )
         review = stage_gate_review(
             video,
@@ -1264,7 +1300,7 @@ def inspect_pipeline(
         if not ready:
             awaiting = awaiting_revision(reports[gated.id], gate_current, review)
             unavailable.update(dict.fromkeys(gated.produces, awaiting))
-    return VideoStatus(reports, tuple(gates))
+    return VideoStatus(reports, tuple(gates), g1_revision=state.g1_revision)
 
 
 def awaiting_revision(report: StageReport, current: bool, review: GateReview | None) -> bool:
@@ -1317,7 +1353,7 @@ def deferred_status(state: VideoState) -> VideoStatus:
             continue
         detail = foreach_progress_detail(stage, progress)
         reports[stage] = StageReport(progress.status, f"{detail}. Tick active; verification deferred.")
-    return VideoStatus(reports, deferred=True)
+    return VideoStatus(reports, deferred=True, g1_revision=state.g1_revision)
 
 
 # How often `reel status` inspects a v2 video again when its state changed meanwhile.
@@ -1337,7 +1373,7 @@ def video_status(root: Path, name: str) -> VideoStatus:
                 pipeline = video_pipeline(root, settings, state, validate_checks=False)
                 status = inspect_pipeline(video, pipeline, state, settings.params)
         except (ReelError, OSError) as error:
-            status = VideoStatus(recorded_reports(state), error=str(error))
+            status = VideoStatus(recorded_reports(state), error=str(error), g1_revision=state.g1_revision)
         if state.schema_version != 2:
             return status
         if tick_active(video):
@@ -1419,6 +1455,57 @@ def lock_video(video: Path) -> Iterator[int]:
             # An interrupted command can still be using staging with the inherited lock.
             if not interrupted:
                 flock(lock, LOCK_UN)
+
+
+def switch_video_g1(root: Path, name: str, revision: G1Revision, return_to: Name | None) -> Name | None:
+    """Pin an approved positioning revision and reopen the selected and later gates."""
+    require_outside_stage("Cannot switch a video's G1 revision")
+    video = channel_path(root, find_video(root, name))
+    with shared_packs_lock(root), lock_video(video):
+        state_path = independent_file(video / "state.json", "Video state")
+        state = VideoState.parse(state_path.read_bytes(), state_path)
+        previous = state.g1_revision
+        if previous is None:
+            raise ReelError(f"Video {name!r} has no recorded G1 revision to switch from.")
+        read_approved_positioning(root, revision)
+        if revision == previous:
+            return None
+
+        settings = VideoSettings.read(independent_file(video / "video.yaml", "Video settings"))
+        pipeline = video_pipeline(root, settings, state, validate_checks=False)
+        gated = {stage.gate: stage for stage in pipeline.stages if stage.gate is not None}
+        if not gated:
+            raise ReelError(f"Video {name!r} has no pipeline gate to return to.")
+        if return_to is None:
+            if any(gate.has_recorded_approval for gate in state.gates.values()):
+                raise ReelError("Choose an affected gate with --return-to after any gate has been approved.")
+            return_to = next(iter(gated))
+        elif return_to not in gated:
+            raise ReelError(f"Unknown gate {return_to!r} for video {name!r}.")
+
+        recover_promotions(video, state)
+        recover_agent_guards(video, state)
+        gates = list(gated)
+        for gate in gates[gates.index(return_to) :]:
+            if (record := state.gates.get(gate)) is None:
+                state.gates[gate] = record = GateState()
+            legacy_review = (
+                recorded_review(state, gated[gate])
+                if record.approved_revision is not None and record.approved_output is None
+                else None
+            )
+            record.reopen_for_positioning(legacy_review=legacy_review)
+        state.g1_history.append(
+            G1Change(
+                previous_revision=previous,
+                revision=revision,
+                changed_at=datetime.now(UTC),
+                return_to=return_to,
+            )
+        )
+        state.g1_revision = revision
+        state.save(video)
+        return return_to
 
 
 def tick_video(
@@ -1525,10 +1612,12 @@ def decide_gate(
             decide_foreach_gate(root, video, pipeline, state, stage, record, revision, note, lock_fd, warn)
             return
         if note is not None:
-            record.last_rejection = GateRejection(revision=revision, note=note)
+            record.last_rejection = GateRejection(
+                revision=revision, note=note, g1_generation=record.g1_generation
+            )
             record.rejection_pending = True
+            record.archive_approval()
             record.review_round += 1
-            record.approved_revision = None
             record.error = None
             record.error_revision = None
             # An owner action starts a new cross-review cycle (ADR-0017).
@@ -1571,8 +1660,9 @@ def decide_gate(
                 record.error_revision = revision
                 state.save(video)
                 raise
-            progress.artifacts = hashes
+            progress.artifacts = {name: digest.official for name, digest in hashes.items()}
             record.approved_revision = revision
+            record.approved_output = approval_output_digest(progress.fingerprint, hashes)
             record.error = None
             record.error_revision = None
             reset_review_attempts(state, stage, rerun=False)
@@ -1734,9 +1824,9 @@ def decide_foreach_gate(
     if note is not None:
         gate.last_rejection = GateRejection(revision=revision, note=note)
         gate.rejected_items = {item: item_review_digest(value) for item, value in hashes.items()}
+        gate.archive_approval()
         gate.review_round += 1
-        gate.approved_revision = gate.error = gate.error_revision = None
-        gate.approved_items = None
+        gate.error = gate.error_revision = None
         for item in hashes:
             attempt = progress.items[item]
             attempt.status = "pending"
@@ -1881,6 +1971,51 @@ def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict
     return repairs
 
 
+@dataclass(frozen=True)
+class DeferredRepairs:
+    gate: Name
+    stages: set[str]
+
+
+def deferred_video_repairs(
+    pipeline: ResolvedPipeline, state: VideoState, repairs: dict[str, VideoRepair] | None = None
+) -> DeferredRepairs | None:
+    """Keep repairs for later gates from preempting a gate reopened by a G1 switch."""
+    if not state.g1_history:
+        return None
+    for index, stage in enumerate(pipeline.stages):
+        if stage.gate is None:
+            continue
+        gate = state.gates.get(stage.gate)
+        if gate is not None and gate.awaiting_positioning_approval:
+            reopening = index
+            gate_id = stage.gate
+            break
+    else:
+        return None
+    if repairs is None:
+        repairs = pending_video_repairs(pipeline, state)
+    if not repairs:
+        return None
+
+    later_makers = {stage.id for stage in pipeline.stages[reopening + 1 :]}
+    deferred: set[str] = set()
+    deferred_outputs: set[str] = set()
+    # Video repair targets cannot feed an earlier gate. Defer both those repairs
+    # and their independent consumers that happen to be ordered before this gate.
+    for stage in pipeline.stages[:reopening]:
+        repair = repairs.get(stage.id)
+        if (
+            (repair is not None and repair.maker.id in later_makers)
+            or not deferred_outputs.isdisjoint(stage.needs)
+            or not deferred_outputs.isdisjoint(stage.needs_collections)
+            or (stage.foreach is not None and stage.foreach.artifact in deferred_outputs)
+        ):
+            deferred.add(stage.id)
+            deferred_outputs.update(stage.produces)
+    return DeferredRepairs(gate_id, deferred) if deferred else None
+
+
 def reset_video_repair_attempts(pipeline: ResolvedPipeline, state: VideoState, maker: Stage) -> None:
     """Restore retries on the repair path before discarding the pending batch."""
     record = gate_record(state, maker)
@@ -1917,7 +2052,15 @@ def run_pipeline_pass(
     collections: dict[str, Collection] = {}
     approved_gates: list[int] = []
     repairs = pending_video_repairs(pipeline, state)
+    deferred_repairs = deferred_video_repairs(pipeline, state, repairs)
+    if deferred_repairs is not None and retry and retry[0][0] in deferred_repairs.stages:
+        stage_id, item = retry[0]
+        raise ReelError(
+            f"Cannot retry {stage_id}[{item}]: resolve reopened gate {deferred_repairs.gate!r} first."
+        )
     for index, stage in enumerate(pipeline.stages):
+        if deferred_repairs is not None and stage.id in deferred_repairs.stages:
+            continue
         progress = state.stages[stage.id]
         video_repair = repairs.get(stage.id)
         if video_repair is not None and video_repair.record.repair_stopped:
@@ -1968,15 +2111,28 @@ def run_pipeline_pass(
             if review.status == "missing" and not stage.produces_media:
                 progress.status = "pending"
                 progress.failures = 0
-            if review.status == "approved" and progress.status != "complete":
-                # The approved output was restored after a failed repair.
-                hashes = inspect_artifacts(promotion.destination, stage.produces)
-                progress.status = "complete"
-                progress.failures = 0
-                progress.error = None
-                progress.attempt_fingerprint = None
-                progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
-                state.save(video)
+            if progress.status != "complete":
+                hashes = review.artifact_hashes if review.status == "approved" else None
+                if (
+                    hashes is None
+                    and current
+                    and video_repair is None
+                    and progress.status in {"failed", "running"}
+                    and (archived := state.gates.get(review.id)) is not None
+                ):
+                    hashes = restored_approval_artifacts(
+                        video, stage, archived, inputs.fingerprint, progress.artifacts
+                    )
+                if hashes is not None:
+                    # Restoring the producer does not approve a reopened gate.
+                    progress.status = "complete"
+                    progress.failures = 0
+                    progress.error = None
+                    progress.attempt_fingerprint = None
+                    progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
+                    state.save(video)
+                    if review.status != "approved" and review_clear:
+                        review = stage_gate_review(video, pipeline, state, index, current=current)
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
         if progress.attempt_fingerprint not in (None, inputs.fingerprint):
             progress.failures = 0
@@ -2196,7 +2352,8 @@ def cross_review_inputs(
     if not isinstance(stage, AgentStage):
         raise ReelError(f"Review stage {stage.id!r} must be an agent stage.")
     previous = previous_review.open_defects if previous_review is not None else None
-    note = owner_note(state.gates.get(maker.gate) if maker.gate is not None else None)
+    gate = state.gates.get(maker.gate) if maker.gate is not None else None
+    note = gate.active_rejection_note() if gate is not None else None
     severities = review_severities(pipeline.pack_dir, stage)
     if not stage.rubric or not stage.rubric.targets:
         return (), ReviewerRun(severities, maker.id, previous, note)
@@ -2208,13 +2365,6 @@ def cross_review_inputs(
     return (), ReviewerRun(
         severities, maker.id, previous, note, targets, artifact_hashes(final_path).official
     )
-
-
-def owner_note(gate: GateState | None) -> str | None:
-    """Return the rejection note that started this gate cycle, if the owner rejected last."""
-    if gate is None or gate.approved_revision is not None or gate.last_rejection is None:
-        return None
-    return gate.last_rejection.note
 
 
 def escalate(video: Path, state: VideoState, maker: Stage, reason: Escalation | None) -> None:
@@ -2382,7 +2532,8 @@ def run_stage(
                 elif defects:
                     # Defects reach the maker as a rejection note does (ADR-0013).
                     snapshot_artifacts(promotion.destination, previous_dir, stage.produces)
-                    reviewed = ReviewedOutput(defects_json(defects), previous_paths, owner_note(gate))
+                    review_note = gate.active_rejection_note() if gate is not None else None
+                    reviewed = ReviewedOutput(defects_json(defects), previous_paths, review_note)
                 artifact_paths, used_files = inputs.paths, inputs.used_files
                 task = None
                 if review_task is not None:
