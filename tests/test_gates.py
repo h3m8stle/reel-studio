@@ -539,14 +539,17 @@ def test_tick_does_not_continue_if_an_executor_changes_an_earlier_approved_artif
     assert not (channel / "videos/rain/artifacts/finish").exists()
 
 
-def test_restoring_approved_artifact_after_failed_repair_recovers_video(channel, tmp_path):
+@pytest.mark.parametrize("switch_g1", [False, True])
+def test_restoring_approved_artifact_after_failed_repair_recovers_video(channel, tmp_path, switch_g1):
     add_pipeline_gates(channel)
     set_max_retries(channel, 0)
     runner = CliRunner()
     start_video(tmp_path, runner)
     assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
-    assert runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)]).exit_code == 0
-    script = channel / "videos/rain/artifacts/write/script.md"
+    old_revision = shown_revision(runner)
+    assert runner.invoke(main, ["approve", "rain", "script-review", old_revision]).exit_code == 0
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
     original = script.read_bytes()
     script.unlink()
     writer = channel / "packs/demo/write.sh"
@@ -557,10 +560,23 @@ def test_restoring_approved_artifact_after_failed_repair_recovers_video(channel,
     assert "retries exhausted" in failed.output
 
     script.write_bytes(original)
+    if switch_g1:
+        replacement = approve_positioning(channel, runner, replacement_positioning(channel))
+        switched = runner.invoke(main, ["g1", "switch", "rain", replacement, "--return-to", "script-review"])
+        assert switched.exit_code == 0, switched.output
     assert runner.invoke(main, ["tick", "rain"]).exit_code == 1
     writer.write_bytes(original_writer)
     restored = runner.invoke(main, ["tick", "rain"])
     assert restored.exit_code == 0, restored.output
+    if switch_g1:
+        assert "Waiting for gate 'script-review'" in restored.output
+        assert not (video / "artifacts/finish").exists()
+        revision = shown_revision(runner)
+        assert revision != old_revision
+        approved = runner.invoke(main, ["approve", "rain", "script-review", revision])
+        assert approved.exit_code == 0, approved.output
+        restored = runner.invoke(main, ["tick", "rain"])
+        assert restored.exit_code == 0, restored.output
     assert "Waiting for gate 'final-review'" in restored.output
 
 

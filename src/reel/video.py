@@ -81,12 +81,14 @@ from reel.gates import (
     GateReview,
     GateState,
     ReviewRecord,
+    approval_output_digest,
     check_reviewed_artifacts,
     collection_revision,
     foreach_gate,
     inspect_gate,
     item_review_digest,
     rejected_without_artifacts,
+    restored_approval_artifacts,
     review_gate,
     reviewed_item_hashes,
     snapshot_rejected_artifacts,
@@ -202,6 +204,8 @@ class VideoState(StrictModel):
             fields = {"rejection_pending"} if not gate.rejection_pending else set()
             if gate.approved_items is None:
                 fields.add("approved_items")
+            if gate.approved_output is None:
+                fields.add("approved_output")
             if not gate.approval_history:
                 fields.add("approval_history")
             if not gate.g1_generation:
@@ -1469,22 +1473,28 @@ def switch_video_g1(root: Path, name: str, revision: G1Revision, return_to: Name
 
         settings = VideoSettings.read(independent_file(video / "video.yaml", "Video settings"))
         pipeline = video_pipeline(root, settings, state, validate_checks=False)
-        gates = [stage.gate for stage in pipeline.stages if stage.gate is not None]
-        if not gates:
+        gated = {stage.gate: stage for stage in pipeline.stages if stage.gate is not None}
+        if not gated:
             raise ReelError(f"Video {name!r} has no pipeline gate to return to.")
         if return_to is None:
             if any(gate.has_recorded_approval for gate in state.gates.values()):
                 raise ReelError("Choose an affected gate with --return-to after any gate has been approved.")
-            return_to = gates[0]
-        elif return_to not in gates:
+            return_to = next(iter(gated))
+        elif return_to not in gated:
             raise ReelError(f"Unknown gate {return_to!r} for video {name!r}.")
 
         recover_promotions(video, state)
         recover_agent_guards(video, state)
+        gates = list(gated)
         for gate in gates[gates.index(return_to) :]:
             if (record := state.gates.get(gate)) is None:
                 state.gates[gate] = record = GateState()
-            record.reopen_for_positioning()
+            legacy_review = (
+                recorded_review(state, gated[gate])
+                if record.approved_revision is not None and record.approved_output is None
+                else None
+            )
+            record.reopen_for_positioning(legacy_review=legacy_review)
         state.g1_history.append(
             G1Change(
                 previous_revision=previous,
@@ -1650,8 +1660,9 @@ def decide_gate(
                 record.error_revision = revision
                 state.save(video)
                 raise
-            progress.artifacts = hashes
+            progress.artifacts = {name: digest.official for name, digest in hashes.items()}
             record.approved_revision = revision
+            record.approved_output = approval_output_digest(progress.fingerprint, hashes)
             record.error = None
             record.error_revision = None
             reset_review_attempts(state, stage, rerun=False)
@@ -2100,15 +2111,28 @@ def run_pipeline_pass(
             if review.status == "missing" and not stage.produces_media:
                 progress.status = "pending"
                 progress.failures = 0
-            if review.status == "approved" and progress.status != "complete":
-                # The approved output was restored after a failed repair.
-                hashes = inspect_artifacts(promotion.destination, stage.produces)
-                progress.status = "complete"
-                progress.failures = 0
-                progress.error = None
-                progress.attempt_fingerprint = None
-                progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
-                state.save(video)
+            if progress.status != "complete":
+                hashes = review.artifact_hashes if review.status == "approved" else None
+                if (
+                    hashes is None
+                    and current
+                    and video_repair is None
+                    and progress.status in {"failed", "running"}
+                    and (archived := state.gates.get(review.id)) is not None
+                ):
+                    hashes = restored_approval_artifacts(
+                        video, stage, archived, inputs.fingerprint, progress.artifacts
+                    )
+                if hashes is not None:
+                    # Restoring the producer does not approve a reopened gate.
+                    progress.status = "complete"
+                    progress.failures = 0
+                    progress.error = None
+                    progress.attempt_fingerprint = None
+                    progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
+                    state.save(video)
+                    if review.status != "approved" and review_clear:
+                        review = stage_gate_review(video, pipeline, state, index, current=current)
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
         if progress.attempt_fingerprint not in (None, inputs.fingerprint):
             progress.failures = 0

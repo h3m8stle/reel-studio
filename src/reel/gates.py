@@ -19,9 +19,9 @@ from reel.artifacts import (
     open_artifact_nofollow,
     snapshot_artifacts,
 )
-from reel.channel import Name, ReelError, StagePrerequisiteError
+from reel.channel import Name, ReelError, Sha256Hex, StagePrerequisiteError
 from reel.checks import BlockingCheckError, StageChecks
-from reel.cross_review import CrossReviewState, CrossReviewSummary, DefectKey
+from reel.cross_review import AcceptedDefectKey, CrossReviewState, CrossReviewSummary
 from reel.fingerprint import digest_payload
 from reel.pipeline import Stage, StrictModel
 
@@ -32,10 +32,23 @@ class GateRejection(StrictModel):
     g1_generation: int = Field(default=0, ge=0)
 
 
+@dataclass(frozen=True)
+class ReviewRecord:
+    """What a reviewed gate's revision holds besides its artifacts (ADR-0017)."""
+
+    # Hash of the last promoted review file, or None if no review was promoted.
+    file: str | None
+    accepted: tuple[AcceptedDefectKey, ...] = ()
+    media: str | None = None
+
+
 class GateApproval(StrictModel):
     revision: str
     review_round: int = Field(ge=0)
+    g1_generation: int = Field(default=0, ge=0)
     items: list[Name] | None = None
+    output: Sha256Hex | None = None
+    legacy_review: ReviewRecord | None = None
 
 
 class GateState(StrictModel):
@@ -43,6 +56,7 @@ class GateState(StrictModel):
     g1_generation: int = Field(default=0, ge=0)
     approved_revision: str | None = None
     approved_items: list[Name] | None = None
+    approved_output: Sha256Hex | None = None
     approval_history: list[GateApproval] = Field(default_factory=list)
     last_rejection: GateRejection | None = None
     rejection_pending: bool = False
@@ -52,18 +66,24 @@ class GateState(StrictModel):
     # Present only for gates whose stage has a review stage, so schema_version stays 1.
     cross_review: CrossReviewState | None = None
 
-    def archive_approval(self) -> None:
+    def archive_approval(self, *, legacy_review: ReviewRecord | None = None) -> None:
         if self.approved_revision is not None:
             self.approval_history.append(
                 GateApproval(
-                    revision=self.approved_revision, review_round=self.review_round, items=self.approved_items
+                    revision=self.approved_revision,
+                    review_round=self.review_round,
+                    g1_generation=self.g1_generation,
+                    items=self.approved_items,
+                    output=self.approved_output,
+                    legacy_review=legacy_review,
                 )
             )
         self.approved_revision = None
         self.approved_items = None
+        self.approved_output = None
 
-    def reopen_for_positioning(self) -> None:
-        self.archive_approval()
+    def reopen_for_positioning(self, *, legacy_review: ReviewRecord | None) -> None:
+        self.archive_approval(legacy_review=legacy_review)
         self.error = self.error_revision = None
         self.g1_generation += 1
 
@@ -140,14 +160,13 @@ def gate_text_artifacts(root: Path, review: GateReview, *, full_content: bool = 
     return previews
 
 
-@dataclass(frozen=True)
-class ReviewRecord:
-    """What a reviewed gate's revision holds besides its artifacts (ADR-0017)."""
+def _revision_artifacts(hashes: dict[str, ArtifactHashes]) -> list[tuple[str, str]]:
+    return sorted((name, digest.check) for name, digest in hashes.items())
 
-    # Hash of the last promoted review file, or None if no review was promoted.
-    file: str | None
-    accepted: tuple[DefectKey, ...] = ()
-    media: str | None = None
+
+def approval_output_digest(fingerprint: str | None, hashes: dict[str, ArtifactHashes]) -> str:
+    """Bind the approved output to the successful execution that produced it."""
+    return digest_payload([fingerprint, _revision_artifacts(hashes)])
 
 
 def gate_revision_digest(fields: list[object], g1_generation: int) -> str:
@@ -166,8 +185,7 @@ def review_revision(
     *,
     g1_generation: int = 0,
 ) -> str:
-    artifacts = sorted((name, digest.check) for name, digest in hashes.items())
-    fields: list[object] = [1, video.name, stage.gate, stage.id, round_number, artifacts]
+    fields: list[object] = [1, video.name, stage.gate, stage.id, round_number, _revision_artifacts(hashes)]
     if stage.review is not None:
         # Only gates with a reviewer, so existing approvals keep their revision.
         file = reviewed.file if reviewed is not None else None
@@ -206,6 +224,45 @@ def inspect_gate(
         video, stage, record.review_round, hashes, reviewed, g1_generation=record.g1_generation
     )
     return revision, (), hashes
+
+
+def restored_approval_artifacts(
+    video: Path,
+    stage: Stage,
+    record: GateState,
+    fingerprint: str,
+    produced: dict[str, str],
+) -> dict[str, ArtifactHashes] | None:
+    """Verify restored output without turning an archived approval into a current one."""
+    if (
+        not record.awaiting_positioning_approval
+        or not record.approval_history
+        or record.rejection_pending
+        or (record.cross_review is not None and record.cross_review.round_pending)
+    ):
+        return None
+    approval = record.approval_history[-1]
+    if approval.review_round != record.review_round:
+        return None  # Do not recover output from before a rejection.
+    if missing_artifacts(video, official_paths(stage).values()):
+        return None
+    hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
+    if len(hashes) != len(produced) or any(
+        produced.get(name) != digest.official for name, digest in hashes.items()
+    ):
+        return None
+    if approval.output is not None:
+        return hashes if approval_output_digest(fingerprint, hashes) == approval.output else None
+    # Older active approvals only recorded the full gate revision.
+    restored = review_revision(
+        video,
+        stage,
+        approval.review_round,
+        hashes,
+        approval.legacy_review,
+        g1_generation=approval.g1_generation,
+    )
+    return hashes if restored == approval.revision else None
 
 
 def snapshot_rejected_artifacts(
@@ -316,7 +373,7 @@ def check_reviewed_artifacts(
     lock_fd: int,
     warn: Callable[[str], None],
     reviewed: ReviewRecord | None = None,
-) -> dict[str, str]:
+) -> dict[str, ArtifactHashes]:
     official = Promotion(video, stage.id).destination
     with TemporaryDirectory(prefix="review-", dir=video / ".staging") as directory:
         candidate = Path(directory) / "candidate"
@@ -332,7 +389,7 @@ def check_reviewed_artifacts(
         if revision != current_revision:
             raise ReelError("Artifacts changed during approval checks. Run reel gate show again.")
         checks.verify_current_passes(stage, hashes)
-        return {name: digest.official for name, digest in hashes.items()}
+        return hashes
 
 
 def reviewed_item_hashes(stage: Stage, hashes: dict[str, ArtifactHashes]) -> dict[str, ArtifactHashes]:
