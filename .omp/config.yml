@@ -22,7 +22,3 @@ task:
 
 retry:
   modelFallback: false
-
-# Restrict ancillary model calls to the active provider, not all network I/O.
-models:
-  offline: true
