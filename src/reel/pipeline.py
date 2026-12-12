@@ -200,7 +200,7 @@ class RubricSeverities(Config):
 
 class AgentStage(StageDefinition):
     executor: Literal["agent"]
-    agent: Literal["codex"]
+    agent: Literal["codex", "claude", "agy"]
     model: str
     prompt: str
     # Set only on a review stage, which another stage names with `review:`.

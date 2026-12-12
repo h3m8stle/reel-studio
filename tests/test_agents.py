@@ -546,3 +546,90 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
         retried = runner.invoke(main, ["tick", "rain"])
         assert retried.exit_code == 0, retried.output
         assert official.read_text() == "Codex adapter wrote this.\n"
+
+
+@pytest.mark.parametrize(("agent", "key"), [("claude", "ANTHROPIC_API_KEY"), ("agy", "GEMINI_API_KEY")])
+def test_subscription_adapter_blocks_wrong_login_then_promotes_checked_text(
+    channel, tmp_path, agent_pack, monkeypatch, agent, key
+):
+    manifest = agent_pack / "pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    pack["pipelines"]["text"]["stages"][0]["agent"] = agent
+    manifest.write_text(yaml.safe_dump(pack))
+    declare_check(
+        agent_pack,
+        "pack.yaml",
+        "script-checked",
+        "script",
+        ["sh", "-c", 'grep -qx "Rain clouds gather." "$REEL_ARTIFACT"'],
+    )
+    set_max_retries(channel, 0)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    cli = fake_bin / agent
+    cli.write_text(
+        f"""#!{sys.executable}
+import json
+import os
+import sys
+from pathlib import Path
+
+assert os.environ["REEL_IN_STAGE"] == "1"
+assert {key!r} not in os.environ
+args = sys.argv[1:]
+owner_login = os.environ["REEL_TEST_SUBSCRIPTION_LOGIN"] == "yes"
+if args[-3:] == ["auth", "status", "--json"]:
+    print(json.dumps({{"loggedIn": True, "apiProvider": "firstParty",
+                       "authMethod": "claude.ai" if owner_login else "apiKey"}}))
+    sys.exit(0)
+if args[-2:] == ["login", "--status"]:
+    if os.environ["REEL_TEST_SUBSCRIPTION_LOGIN"] == "key-config":
+        print("GEMINI_API_KEY must be set when modelProvider is gemini.", file=sys.stderr)
+        sys.exit(1)
+    method = "Google OAuth" if owner_login else "Google Cloud"
+    print(f"Signed in as test@example.invalid ({{method}}).")
+    sys.exit(0)
+assert owner_login
+assert "--model=test-model" in args
+prompt = sys.stdin.read()
+if {agent!r} == "agy":
+    prompt = json.loads(prompt)["message"]["content"]
+else:
+    if "--allowedTools=Read" not in args:
+        print("The declared brief is outside the permitted working directory.")
+        sys.exit(0)
+    if json.dumps(str(Path.cwd()), ensure_ascii=False) not in prompt:
+        print("Cannot locate staging relative to the enclosing repository.")
+        sys.exit(0)
+context = json.loads(prompt.split("Stage context (JSON):\\n")[1].split("\\n\\n")[0])
+assert Path(context["inputs"]["brief"]).read_text() == "Make a scene about rain.\\n"
+Path(context["outputs"]["script"]).write_text("Rain clouds gather.\\n")
+"""
+    )
+    cli.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin), prepend=":")
+    monkeypatch.setenv(key, "test-only")
+    monkeypatch.setenv("REEL_TEST_SUBSCRIPTION_LOGIN", "no")
+    runner = CliRunner()
+    checked = runner.invoke(main, ["check"])
+    assert checked.exit_code == 0, checked.output
+    start_video(tmp_path, runner)
+
+    refused = runner.invoke(main, ["tick", "rain"])
+    official = channel / "videos/rain/artifacts/write/script.md"
+    assert refused.exit_code == 1, refused.output
+    assert "subscription" in refused.output
+    assert "test@example.invalid" not in refused.output
+    assert not official.exists()
+
+    if agent == "agy":
+        monkeypatch.setenv("REEL_TEST_SUBSCRIPTION_LOGIN", "key-config")
+        refused = runner.invoke(main, ["tick", "rain"])
+        assert refused.exit_code == 1, refused.output
+        assert "Remove the modelProvider: gemini override" in refused.output
+        assert not official.exists()
+
+    monkeypatch.setenv("REEL_TEST_SUBSCRIPTION_LOGIN", "yes")
+    retried = runner.invoke(main, ["tick", "rain"])
+    assert retried.exit_code == 0, retried.output
+    assert official.read_text() == "Rain clouds gather.\n"
