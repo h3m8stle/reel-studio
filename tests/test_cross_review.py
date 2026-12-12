@@ -1358,6 +1358,54 @@ def test_switch_reuses_current_review_and_does_not_reactivate_approved_feedback(
     assert replacement in adapter.reviews[-1].prompt
 
 
+def test_switch_requires_restoring_missing_cross_reviewed_script(channel, tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    gate = "script-review"
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
+    final = video / "artifacts/finish/final.md"
+
+    ready = runner.invoke(main, ["tick", "rain"])
+    assert ready.exit_code == 0, ready.output
+    old_revision = shown_revision(runner)
+    approved = runner.invoke(main, ["approve", "rain", gate, old_revision])
+    assert approved.exit_code == 0, approved.output
+    rendered = runner.invoke(main, ["tick", "rain"])
+    assert rendered.exit_code == 0, rendered.output
+    original = script.read_bytes()
+    assert final.read_bytes() == original
+
+    revision = approve_positioning(channel, runner, replacement_positioning(channel))
+    switched = runner.invoke(main, ["g1", "switch", "rain", revision, "--return-to", gate])
+    assert switched.exit_code == 0, switched.output
+    script.unlink()
+
+    blocked = runner.invoke(main, ["tick", "rain"])
+    assert blocked.exit_code == 1, blocked.output
+    assert "Restore the approved artifacts or start a new video." in blocked.output
+    assert not script.exists()
+    assert adapter.calls == ["maker", "reviewer"]
+    for args in [["gate", "show", "rain"], ["status", "rain"]]:
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        assert "script-review (write): blocked" in result.output
+        assert "Missing artifacts: artifacts/write/script.md" in result.output
+
+    script.write_bytes(original)
+    ready = runner.invoke(main, ["tick", "rain"])
+    assert ready.exit_code == 0, ready.output
+    assert "Waiting for gate 'script-review'" in ready.output
+    new_revision = shown_revision(runner)
+    assert new_revision != old_revision
+    approved = runner.invoke(main, ["approve", "rain", gate, new_revision])
+    assert approved.exit_code == 0, approved.output
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert final.read_bytes() == original
+    assert adapter.calls == ["maker", "reviewer"]
+
+
 def test_retry_item_survives_a_review_round_in_the_same_tick(channel, tmp_path, review_pack, adapter):
     # A reviewed stage cannot use foreach or collections, but it can build on a
     # stage that does. A round walks the pipeline again; the retry runs once.

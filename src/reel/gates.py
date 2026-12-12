@@ -250,7 +250,8 @@ def review_gate(
     gate = stage.gate
     if gate is None:
         raise ReelError(f"Stage {stage.id!r} has no gate.")
-    paths = {name: video / relative for name, relative in official_paths(stage).items()}
+    relatives = official_paths(stage)
+    paths = {name: video / relative for name, relative in relatives.items()}
     note = record.last_rejection.note if record.last_rejection else None
     upcoming = GateReview(gate, stage.id, "upcoming", paths, note=note)
     if approval_block is not None and reachable:
@@ -265,15 +266,23 @@ def review_gate(
             "Reject the gate with a note to start a new cycle.",
             nothing_to_approve=True,
         )
-    if record.approved_revision is None and (not complete or not reachable):
-        return upcoming
     downstream_error = None
     if record.has_recorded_approval and downstream_started:
         downstream_error = (
             "A later stage has already run. Restore the approved artifacts or start a new video."
         )
+    pending = record.approved_revision is None and (not complete or not reachable)
+    protect_text = downstream_error is not None and not stage.produces_media
+    if pending and not (reachable and current and protect_text):
+        return upcoming
     try:
-        revision, missing, hashes = inspect_gate(video, stage, record, reviewed)
+        if pending:
+            # A pending review still protects retained text, but needs no artifact hashes yet.
+            revision = None
+            missing = missing_artifacts(video, relatives.values())
+            hashes: dict[str, ArtifactHashes] = {}
+        else:
+            revision, missing, hashes = inspect_gate(video, stage, record, reviewed)
     except (ReelError, OSError) as error:
         if not reachable:
             return upcoming
@@ -286,7 +295,7 @@ def review_gate(
     if not reachable:
         return upcoming
     missing_detail = f"Missing artifacts: {', '.join(map(str, missing))}" if missing else None
-    if missing_detail and downstream_error and not stage.produces_media:
+    if missing_detail and protect_text:
         return GateReview(
             gate, stage.id, "blocked", paths, revision, note, f"{missing_detail}. {downstream_error}"
         )

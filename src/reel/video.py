@@ -426,7 +426,7 @@ def stage_gate_review(
     """Review the gate of the stage at `index`.
 
     `review_clear` is False while the stage's review stage has not cleared its
-    output; the gate then stays upcoming unless it was already approved.
+    output. That prevents a new approval but does not bypass artifact recovery.
     """
     stage = pipeline.stages[index]
     if stage.gate is None:
