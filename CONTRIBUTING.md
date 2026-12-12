@@ -103,6 +103,26 @@ for this repository to avoid loading a second copy. The project no longer enable
 the Claude Code or Codex plugin or registers a separate Antigravity vendor clone.
 Do not pass `-g` when installing project skills.
 
+### OMP model routing
+
+From the repository root, OMP defaults to GPT-6.3 Astra Medium for the main
+session, GPT-6.2 Sol Medium for workers using the `task` role, and GPT-6 Luna
+Medium for scouts. The main agent keeps its selected model even when it starts
+implementing; the `task` role does not switch it. Use `--model` and `--thinking`
+to override the main session. Use `omp --config .omp/quality-first.yml` for
+Astra High in the main session and Astra Medium for `task` workers.
+
+Interactive sessions enable the Astra High advisor by default. It reviews
+completed runs without making the main agent wait for its backlog. Run
+`/advisor off` to disable it for the current session. The advisor uses additional
+model quota and does not replace independent PR review.
+
+Project defaults restrict ordinary chat model selection to Codex OAuth without
+restricting standalone `omp search`. To restrict ancillary calls to the active
+provider in an interactive session, launch with `omp --offline`. Do not use
+that flag for standalone search: standalone search has no active session
+provider to match.
+
 ### Sharing a repository-authored skill
 
 Use the reserved `reel-` prefix for skills authored in this repository. For example,
