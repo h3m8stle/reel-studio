@@ -1,0 +1,4 @@
+# Opt in per launch: omp --config .omp/quality-first.yml
+modelRoles:
+  default: '@slow'
+  task: '@slow:medium'

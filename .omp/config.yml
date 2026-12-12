@@ -1,0 +1,28 @@
+modelRoleStorage: project
+
+# Scope ordinary chat selection to Codex OAuth, including startup defaults.
+enabledModels:
+  - 'openai-codex/*'
+
+modelRoles:
+  slow: openai-codex/gpt-6.3-astra:high
+  default: '@slow:medium'
+  plan: '@slow'
+  advisor: '@slow'
+  task: openai-codex/gpt-6.2-sol:medium
+  smol: openai-codex/gpt-6-luna:medium
+  tiny: '@smol:low'
+  commit: '@tiny'
+  widget: '@tiny'
+
+task:
+  # The other bundled agents already bind to @task, @slow, or @smol.
+  agentModelOverrides:
+    security-reviewer: '@slow'
+
+retry:
+  modelFallback: false
+
+# Restrict ancillary model calls to the active provider, not all network I/O.
+models:
+  offline: true
