@@ -1,5 +1,6 @@
 import json
 import sys
+import wave
 from hashlib import sha256
 from pathlib import Path
 from subprocess import run
@@ -10,11 +11,12 @@ from click.testing import CliRunner
 from reel import gates
 from reel.agents import AGENT_ADAPTERS
 from reel.cli import main
+from reel.video import VideoState, show_gate
 
 
 @pytest.fixture
-def short_extension(channel, short_video):
-    runner, adapter = short_video
+def short_extension(channel, tmp_path, monkeypatch):
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=True)
     video = channel / "videos/cold-glass"
     pack = channel / "packs/science-shorts"
     manifest = pack / "pack.yaml"
@@ -321,6 +323,12 @@ class ShortAdapter:
     def __init__(self):
         self.calls = []
         self.script = SCRIPT
+        self.art_directory = False
+        self.duplicate_hook = False
+        self.art = {
+            name: [["#ffcc55", f"M 100 100 L 900 100 L 500 {height} Z"]]
+            for name, height in (("hook", 700), ("mechanism", 800), ("payoff", 900))
+        }
 
     def run(self, model, prompt, work, log, lock_fd):
         context = json.JSONDecoder().raw_decode(prompt.split("Stage context (JSON):\n", 1)[1])[0]
@@ -335,6 +343,14 @@ class ShortAdapter:
             case "review-script":
                 assert Path(context["inputs"]["script"]).read_text() == self.script
                 (work / "review.json").write_text('{"defects": []}\n')
+            case "illustrate":
+                if self.art_directory:
+                    (work / "art.json").mkdir()
+                else:
+                    raw = json.dumps(self.art)
+                    if self.duplicate_hook:
+                        raw = r'{"h\u006fok": [], ' + raw[1:]
+                    (work / "art.json").write_text(raw)
             case _:
                 raise AssertionError(f"Unexpected stage: {stage}")
         return 0
@@ -342,20 +358,730 @@ class ShortAdapter:
 
 @pytest.fixture
 def short_video(channel, tmp_path, monkeypatch):
+    return make_short(channel, tmp_path, monkeypatch, legacy=False)
+
+
+def make_short(channel, tmp_path, monkeypatch, *, legacy):
     runner = CliRunner()
     adapter = ShortAdapter()
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
 
     brief = tmp_path / "brief.md"
     brief.write_text("Why does a cold glass get wet on the outside?\n")
+    added = runner.invoke(main, ["pack", "add", "science-shorts"])
+    assert added.exit_code == 0, added.output
+    if legacy:
+        # Recreate the completed G2-only pack that predates media stages.
+        manifest = channel / "packs/science-shorts/pack.yaml"
+        prefix, _, rest = manifest.read_text().partition("      - id: voice\n")
+        checks = rest.split("\nchecks:\n")[1].split("  art-")[0]
+        manifest.write_text(prefix.rstrip() + "\n\nchecks:\n" + checks)
     for args in (
-        ["pack", "add", "science-shorts"],
         ["check"],
         ["new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief)],
     ):
         result = runner.invoke(main, args)
         assert result.exit_code == 0, result.output
     return runner, adapter
+
+
+NARRATION = "Vì sao ly lạnh bị ướt? Hơi nước trong không khí gặp lạnh. Nước ngưng tụ thành giọt."
+
+
+@pytest.fixture
+def recorded_short(channel, short_video, tmp_path, monkeypatch):
+    runner, adapter = short_video
+    return seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{NARRATION} [C1]")
+
+
+def seed_recording(channel, runner, adapter, tmp_path, monkeypatch, narration):
+    adapter.script = SCRIPT.replace("A cold glass can collect water from the air. [C1]", narration)
+    video = channel / "videos/cold-glass"
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    # Seed an already approved test channel, including the frozen output and reset review cycle.
+    gate = show_gate(channel, video.name, "g2")
+    assert gate.status == "waiting"
+    assert gate.revision
+    state = VideoState.load(video)
+    record = state.gates["g2"]
+    record.approved_revision = gate.revision
+    record.approved_output = gates.approval_output_digest(
+        state.stages["script"].fingerprint, gate.artifact_hashes
+    )
+    record.cross_review.reset_cycle()
+    state.save(video)
+    monkeypatch.setenv("REEL_RECORDINGS", str(tmp_path))
+    return runner, adapter, video, json.loads(state.contents())
+
+
+def add_take(video, tmp_path, sample=1, *, seconds=6):
+    wav = tmp_path / "take.wav"
+    with wave.open(str(wav), "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes([sample, 0]) * 16000 * seconds)
+    digest = sha256(wav.read_bytes()).hexdigest()
+    take = wav.rename(tmp_path / f"{digest}.wav")
+    (video / "video.yaml").write_text(
+        f'pipeline: science-shorts.short\nparams:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
+    )
+    return take
+
+
+def test_short_requires_the_declared_take_only_after_g2(recorded_short, tmp_path):
+    runner, adapter, video, _ = recorded_short
+    missing = runner.invoke(main, ["tick", video.name])
+    assert missing.exit_code == 1, missing.output
+    assert "recording_sha256" in missing.output
+    take = add_take(video, tmp_path)
+    take.write_bytes(b"different recording")
+    failed = runner.invoke(main, ["tick", video.name])
+    assert failed.exit_code == 1, failed.output
+    assert "SHA-256" in failed.output
+    assert not (video / "artifacts/voice/voice.wav").exists()
+    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script"]
+
+
+def stub_whisper(tmp_path, monkeypatch, text, *, start_ms=0):
+    words = [[word, start_ms + i * 300, start_ms + i * 300 + 280] for i, word in enumerate(text.split())]
+    stub_word_times(tmp_path, monkeypatch, words)
+
+
+def stub_word_times(tmp_path, monkeypatch, words):
+    python = tmp_path / "runtime/bin/python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(words)}\nEOF\n")
+    python.chmod(0o755)
+    monkeypatch.setenv("REEL_WHISPER_HOME", str(tmp_path))
+
+
+@pytest.mark.parametrize("start_ms", [-300, 621])
+def test_invalid_whisper_timing_cannot_reach_style(recorded_short, tmp_path, monkeypatch, start_ms):
+    runner, _, video, _ = recorded_short
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, NARRATION, start_ms=start_ms)
+    failed = runner.invoke(main, ["tick", video.name])
+    assert failed.exit_code == 1, failed.output
+    assert "word times" in failed.output
+    assert not (video / "artifacts/plan").exists()
+
+
+def test_short_plan_needs_timing_anchors_and_preserves_approved_words(recorded_short, tmp_path, monkeypatch):
+    runner, _, video, _ = recorded_short
+    take = add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, "Something completely unrelated")
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 1, result.output
+    assert "align" in result.output
+    assert not (video / "artifacts/plan").exists()
+    assert (video / "artifacts/voice/voice.wav").read_bytes() == take.read_bytes()
+
+    stub_whisper(tmp_path, monkeypatch, NARRATION.replace("ướt", "ước").replace("giọt", "giật"))
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    plan = video / "artifacts/plan"
+    cues = (plan / "captions.srt").read_text().strip().split("\n\n")
+    assert cues[0].startswith("1\n00:00:00,000 --> 00:00:01,780")
+    assert cues[1].splitlines()[1].endswith("--> 00:00:03,880")
+    # The scene covers the silent tail, not the spoken caption.
+    assert cues[-1].splitlines()[1].endswith("--> 00:00:05,380")
+    text = " ".join(word for cue in cues for line in cue.splitlines()[2:] for word in line.split())
+    assert text == NARRATION
+    alignment = json.loads((plan / "alignment.json").read_bytes())
+    assert alignment["heard_ms"][5][0] == "ước?"
+    assert alignment["estimated_words"] == [6, 18]
+    scenes = json.loads((plan / "scenes.json").read_bytes())
+    assert scenes[0]["data"]["start_ms"] == 0
+    assert scenes[-1]["data"]["end_ms"] == 6000
+    assert len({item["id"] for item in scenes}) == len(cues)
+    for first, second in zip(scenes, scenes[1:], strict=False):
+        assert first["data"]["end_ms"] == second["data"]["start_ms"]
+
+
+def test_estimated_first_word_starts_after_leading_silence(recorded_short, tmp_path, monkeypatch):
+    runner, _, video, _ = recorded_short
+    add_take(video, tmp_path, seconds=12)
+    stub_whisper(tmp_path, monkeypatch, NARRATION.replace("Vì", "Vị"), start_ms=6000)
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    plan = video / "artifacts/plan"
+    assert (plan / "captions.srt").read_text().startswith("1\n00:00:06,000 --> ")
+    assert json.loads((plan / "scenes.json").read_bytes())[0]["data"]["start_ms"] == 0
+    assert json.loads((plan / "alignment.json").read_bytes())["estimated_words"] == [1]
+
+
+def caption_text(cues):
+    return " ".join(" ".join(cue.splitlines()[2:]) for cue in cues)
+
+
+@pytest.mark.parametrize("previous_end", [1780, 2600, 2700, 2800], ids=["inside", "gap", "touch", "overlap"])
+def test_missing_onset_keeps_scene_cut_in_speech_gap(recorded_short, tmp_path, monkeypatch, previous_end):
+    runner, _, video, _ = recorded_short
+    add_take(video, tmp_path)
+    rows = [[word, i * 300, i * 300 + 280] for i, word in enumerate(NARRATION.split()[:6])]
+    rows[-1][2] = previous_end
+    # Omit Hơi. Interpolating between ướt? (1500) and nước (2700) proposes a cut at 2100.
+    rows.extend([word, 2700 + i * 300, 2980 + i * 300] for i, word in enumerate(NARRATION.split()[7:]))
+    stub_word_times(tmp_path, monkeypatch, rows)
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    plan = video / "artifacts/plan"
+    scenes = [scene["data"] for scene in json.loads((plan / "scenes.json").read_bytes())]
+    cut = scenes[0]["end_ms"]
+    assert scenes[0]["start_ms"] == 0
+    assert cut == scenes[1]["start_ms"]
+    assert scenes[1]["end_ms"] == scenes[2]["start_ms"]
+    assert scenes[-1]["end_ms"] == 6000
+    if previous_end <= 2700:
+        assert previous_end <= cut <= 2700
+    if previous_end == 1780 or previous_end > 2700:
+        assert cut == 2100
+    cues = (plan / "captions.srt").read_text().strip().split("\n\n")
+    end = min(cut, previous_end)
+    assert cues[0].splitlines()[1] == f"00:00:00,000 --> 00:00:0{end // 1000},{end % 1000:03}"
+    assert cues[1].splitlines()[1].startswith("00:00:02,700 --> ")
+    assert caption_text(cues) == NARRATION
+    assert json.loads((plan / "alignment.json").read_bytes())["estimated_words"] == [7]
+
+
+@pytest.mark.parametrize("replacement", [[], [["sai", 7600, 8050]]])
+def test_cues_use_only_speech_inside_each_caption(recorded_short, tmp_path, monkeypatch, replacement):
+    runner, _, video, _ = recorded_short
+    add_take(video, tmp_path, seconds=12)
+    rows = [[word, 6000 + i * 300, 6280 + i * 300] for i, word in enumerate(NARRATION.split())]
+    # Delete both outer words. Across the first caption break omit two words or
+    # substitute a single ASR span that cannot safely be divided between cues.
+    stub_word_times(tmp_path, monkeypatch, rows[1:5] + replacement + rows[7:-1])
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    plan = video / "artifacts/plan"
+    cues = (plan / "captions.srt").read_text().strip().split("\n\n")
+    assert [cue.splitlines()[1] for cue in cues] == [
+        "00:00:06,300 --> 00:00:07,480",
+        "00:00:08,100 --> 00:00:09,880",
+        "00:00:09,900 --> 00:00:11,080",
+    ]
+    assert " ".join(word for cue in cues for word in " ".join(cue.splitlines()[2:]).split()) == NARRATION
+    assert json.loads((plan / "alignment.json").read_bytes())["estimated_words"] == [1, 6, 7, 18]
+    scenes = [scene["data"] for scene in json.loads((plan / "scenes.json").read_bytes())]
+    assert scenes[0]["start_ms"] == 0
+    assert scenes[-1]["end_ms"] == 12000
+    assert [scene["end_ms"] for scene in scenes[:-1]] == [scene["start_ms"] for scene in scenes[1:]]
+
+
+@pytest.mark.parametrize(("width", "spread"), [(0, False), (0, True), (500, False)])
+def test_caption_requires_positive_speech_scene_intersection(
+    recorded_short, tmp_path, monkeypatch, width, spread
+):
+    runner, _, video, _ = recorded_short
+    add_take(video, tmp_path)
+    rows = [[word, i * 300, i * 300 + 280] for i, word in enumerate(NARRATION.split())]
+    for i, row in enumerate(rows[:6]):
+        row[1] = i * 300 if spread else 1500
+        row[2] = row[1] + (width if i < 5 else 0)
+    stub_word_times(tmp_path, monkeypatch, rows)
+    result = runner.invoke(main, ["tick", video.name])
+    plan = video / "artifacts/plan"
+    if width:
+        assert result.exit_code == 0, result.output
+        assert (plan / "captions.srt").read_text().startswith("1\n00:00:01,500 --> 00:00:01,800")
+    else:
+        assert result.exit_code == 1, result.output
+        assert "Cannot align caption 1" in result.output
+        assert not plan.exists()
+
+
+def test_split_decimal_preserves_whisper_rows_and_approved_caption(
+    channel, short_video, tmp_path, monkeypatch
+):
+    # Three preview beats make the value/unit timing boundary observable.
+    script = "Đo 0.5 mL. [C1]"
+    runner, _, video, before = seed_recording(channel, *short_video, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path)
+    rows = [
+        ["Đo", 0, 200],
+        ["0", 910, 1050],
+        [".5", 1060, 1470],
+        ["mL.", 1530, 1920],
+    ]
+    stub_word_times(tmp_path, monkeypatch, rows)
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    plan = video / "artifacts/plan"
+    cues = (plan / "captions.srt").read_text().strip().split("\n\n")
+    assert cues[1] == "2\n00:00:00,910 --> 00:00:01,470\n0.5"
+    assert cues[2] == "3\n00:00:01,530 --> 00:00:01,920\nmL."
+    alignment = json.loads((plan / "alignment.json").read_bytes())
+    assert alignment["heard_ms"] == rows
+    assert alignment["estimated_words"] == []
+    assert json.loads((video / "state.json").read_bytes())["gates"]["g2"] == before["gates"]["g2"]
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken", "end"),
+    [
+        ("1 mL, 2 mL.", "một mi li lít, hai mi li lít.", "03,280"),
+        ("0.5 mL.", "không phẩy năm mi li lít.", "02,680"),
+        ("0.5 mL.", "0.5 mL.", "01,480"),
+        ("(0.5 mL).", "không phẩy năm mi li lít.", "02,680"),
+        ("“2 mL”.", "2 mL.", "01,480"),
+        ("2 mL.", "(hai mi li lít).", "02,080"),
+        ("2 mL.", "(2 mL).", "01,480"),
+        ("2 mL.", "“hai mi li lít.”", "02,080"),
+        ("12 mL.", "12 mL.", "01,480"),
+        ("2 mL, 2 mL.", "hai mi li lít, hai mi li lít.", "03,280"),
+    ],
+)
+def test_quantity_uses_complete_speech_span(
+    channel, short_video, tmp_path, monkeypatch, written, spoken, end
+):
+    narration = f"Đo lượng nước. {written} [C1] Kết quả đây."
+    runner, _, video, before = seed_recording(channel, *short_video, tmp_path, monkeypatch, narration)
+    add_take(video, tmp_path)
+    heard = f"Đo lượng nước. {spoken} Kết quả đây."
+    stub_whisper(tmp_path, monkeypatch, heard)
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    plan = video / "artifacts/plan"
+    cues = (plan / "captions.srt").read_text().strip().split("\n\n")
+    assert cues[1] == f"2\n00:00:00,900 --> 00:00:{end}\n{written}"
+    alignment = json.loads((plan / "alignment.json").read_bytes())
+    assert [row[0] for row in alignment["heard_ms"]] == heard.split()
+    assert alignment["estimated_words"] == []
+    assert json.loads((video / "state.json").read_bytes())["gates"]["g2"] == before["gates"]["g2"]
+    assert not (video / "artifacts/scene").exists()
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken", "diagnostic"),
+    [
+        ("1 mL, 2 mL", "một mi li lít, ba mi li lít", "Conflicting"),
+        ("1 mL, 2 mL", "hai mi li lít, một mi li lít", "Conflicting"),
+        ("2 mL", "3 mL", "Conflicting"),
+        ("2 mL", "hai lít", "Conflicting"),
+        ("0.5 mL", "05 mL", "Conflicting"),
+        ("0.5 mL", "0 .6 mL", "Conflicting"),
+        ("0.5 mL", "0 .5 ML", "Ambiguous"),
+        ("0.5 mL", "“0” .5 mL", "Ambiguous"),
+        ("0.5 mL", "0 .5 “mL”", "Ambiguous"),
+        ("2 mL", "mười hai mi li lít", "Conflicting"),
+        ("2 mL", "hai mi li lít hai mi li lít", "Ambiguous"),
+        ("2 mL", "-2 mL", "Conflicting"),
+        ("2 mL", "2 L", "Conflicting"),
+        ("2 mL", "hai mi li lít thôi", "Ambiguous"),
+        ("2 mL", "khoảng hai mi li lít", "Ambiguous"),
+        ("1 mL, 2 mL", "một mi li lít", "Missing"),
+        ("2 mL", "hai mi li lít ở đây. Có hai mi li lít", "Ambiguous"),
+        ("12 mL", "mười hai mi li lít", "Unsupported"),
+        ("1.25 mL", "một phẩy hai năm mi li lít", "Unsupported"),
+        ("2 kg", "hai ki lô gam", "Unsupported"),
+        ("2 ML", "hai mi li lít", "Unsupported"),
+        ("2 mL", "2 ML", "Conflicting"),
+        ("(2 mL)", "ba mi li lít", "Conflicting"),
+        ("(0.5 mL)", "05 mL", "Conflicting"),
+        ("(-2 mL)", "hai mi li lít", "Unsupported"),
+        ("(2 ML)", "hai mi li lít", "Unsupported"),
+        ("(2 mL]", "hai mi li lít", "Unsupported"),
+        ("(2 mL", "hai mi li lít", "Unsupported"),
+        ("2 mL)", "hai mi li lít", "Unsupported"),
+        ("(2) mL", "hai mi li lít", "Unsupported"),
+        ("(2 kg)", "2 kg", "Unsupported"),
+        ("hai mi li lít", "ba mi li lít", "Conflicting"),
+    ],
+)
+def test_unproven_quantity_cannot_be_estimated(
+    channel, short_video, tmp_path, monkeypatch, written, spoken, diagnostic
+):
+    narration = f"Đo lượng nước. Có {written} ở đây. [C1] Thử lại nhé."
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, narration)
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, narration.replace(written, spoken).replace(" [C1]", ""))
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 1, result.output
+    assert f"{diagnostic} quantity" in result.output
+    assert not (video / "artifacts/plan").exists()
+    assert not (video / "artifacts/style").exists()
+
+
+@pytest.mark.parametrize(
+    ("written", "heard"),
+    [
+        ("Có cần thêm không? 2 mL là đủ.", "Có cần thêm không? hai mi li lít là đủ."),
+        ("Rót 250mL nước lạnh.", "Rót 250mL nước mát."),
+        ("Rót phần nước còn lại (2 mL) vào ly.", "Rót phần nước còn lại hai mi li lít vào ly."),
+        ("Rót « 2 mL » vào ly.", "Rót hai mi li lít vào ly."),
+        ("Rót 2 mL vào ly.", "Rót « hai mi li lít » vào ly."),
+        ("Đọc “rót 2 mL”.", "Đọc “rót 2 mL.”"),
+        ("Đọc “rót 2 mL”.", "Đọc “rót hai mi li lít.”"),
+        ('Đọc "rót 2 mL".', 'Đọc "rót hai mi li lít."'),
+        ("Đọc “ rót 2 mL ”.", "Đọc “ rót hai mi li lít ”."),
+        (
+            "Đọc “lấy ly sạch và rót thật chậm vào ly 0.5 mL”.",
+            "Đọc “lấy ly sạch và rót thật chậm vào ly không phẩy năm mi li lít.”",
+        ),
+        ("Đọc “O'Brien rót 2 mL”.", "Đọc “O'Brien rót hai mi li lít.”"),
+        ("Không (2 mL) đâu.", "Không (hai mi li lít) đâu."),
+        ("Đọc “rót 12 mL”.", "Đọc “rót 12 mL.”"),
+        ("Đọc “rót (2 mL)”.", "Đọc “rót (hai mi li lít).”"),
+    ],
+)
+def test_quantity_does_not_absorb_prose(channel, short_video, tmp_path, monkeypatch, written, heard):
+    script = f"Đo trước. {written} [C1] Thử lại."
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path, seconds=12)
+    stub_whisper(tmp_path, monkeypatch, f"Đo trước. {heard} Thử lại.")
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    plan = video / "artifacts/plan"
+    cues = (plan / "captions.srt").read_text().strip().split("\n\n")
+    assert caption_text(cues) == script.replace(" [C1]", "")
+    alignment = json.loads((plan / "alignment.json").read_bytes())
+    assert [row[0] for row in alignment["heard_ms"]] == f"Đo trước. {heard} Thử lại.".split()
+
+
+@pytest.mark.parametrize(
+    "extra", ["hai mi li lít", "2 mL", "không phẩy năm mi li lít", "0.5 mL", "“2 mL.”", "0 .5 mL"]
+)
+def test_unrequested_millilitres_block_style(channel, short_video, tmp_path, monkeypatch, extra):
+    script = "Đo trước. Rót nước vào ly. [C1] Thử lại."
+    runner, adapter, video, before = seed_recording(channel, *short_video, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, f"Đo trước. Rót {extra} nước vào ly. Thử lại.")
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 1, result.output
+    assert "Extra quantity" in result.output
+    assert not (video / "artifacts/plan").exists()
+    assert not (video / "artifacts/style").exists()
+    assert "illustrate" not in [stage for stage, _ in adapter.calls]
+    assert json.loads((video / "state.json").read_bytes())["gates"]["g2"] == before["gates"]["g2"]
+
+
+@pytest.mark.parametrize("heard", ["2 lần", "mười hai mi li lít", "1 hai lít"])
+def test_no_new_quantity_rule_for_other_readings(channel, short_video, tmp_path, monkeypatch, heard):
+    script = "Đo trước. Rót nước vào ly. [C1] Thử lại."
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, f"Đo trước. Rót {heard} nước vào ly. Thử lại.")
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+
+
+@pytest.mark.parametrize(
+    ("written", "heard"),
+    [
+        ("Đọc “rót 2 mL”.", "Đọc “rót 2 ML.”"),
+        ("Đọc “rót 2 mL”.", "Đọc “rót ba mi li lít.”"),
+        ("Đọc “rót 2 mL”.", "Đọc “rót mười hai mi li lít.”"),
+        ("Đọc “rót 2 mL”.", "Đọc “rót hai mi li lít]."),
+        ("Rót 2 mL.", "Rót “2” mL."),
+        ("Rót 2 mL.", "Rót 2 “mL”."),
+        ("Rót “2” mL.", "Rót 2 mL."),
+        ("Rót 2 “mL”.", "Rót 2 mL."),
+        ("Rót “2” mL.", "Rót “2” mL."),
+        ("Rót 2 “mL”.", "Rót 2 “mL”."),
+        ("Rót “ 2 ” mL.", "Rót 2 mL."),
+        ("Rót 2 mL.", "Rót 2 “ mL ”."),
+        ("Rót 2 mL.", "Rót “hai” mi li lít."),
+        ("Rót “hai” mi li lít.", "Rót “hai” mi li lít."),
+        ("Rót hai mi “li lít”.", "Rót hai mi “li lít”."),
+        ("Rót “ hai ” mi li lít.", "Rót “ hai ” mi li lít."),
+        ("Rót 2 mL.", "Rót hai “mi li lít”."),
+        ("Đọc “rót 2” “mL”.", "Đọc “rót 2 mL”."),
+        ("Đọc “rót 2 mL”.", "Đọc “rót hai” “mi li lít”."),
+    ],
+)
+def test_quoted_quantity_must_be_complete_and_equal(
+    channel, short_video, tmp_path, monkeypatch, written, heard
+):
+    script = f"Đo trước. {written} [C1] Thử lại."
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, f"Đo trước. {heard} Thử lại.")
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 1, result.output
+    assert "quantity" in result.output
+    assert not (video / "artifacts/plan").exists()
+
+
+@pytest.mark.parametrize(
+    ("written", "heard"),
+    [
+        ("Đọc “rót nước”.", "Đọc “rót nước hai mi li lít.”"),
+        ("Đọc “rót nước”.", "Đọc “rót nước 0.5 mL”."),
+        ("Đọc “rót nước”.", "Đọc “rót nước (2 mL)”."),
+        ("Đọc “rót nước”.", "Đọc “rót nước (hai mi li lít).”"),
+        ("Không rót nước.", "Không (hai mi li lít) rót nước."),
+    ],
+)
+def test_extra_quoted_quantity_blocks_plan(channel, short_video, tmp_path, monkeypatch, written, heard):
+    script = f"Đo trước. {written} [C1] Thử lại."
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, f"Đo trước. {heard} Thử lại.")
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 1, result.output
+    assert "Extra quantity" in result.output
+    assert not (video / "artifacts/plan").exists()
+
+
+def test_quantity_cannot_move_to_a_repeated_instruction(channel, short_video, tmp_path, monkeypatch):
+    script = "Đo trước. Rót 2 mL nhé. [C1] Rót nhé."
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, "Đo trước. Rót nhé. Rót hai mi li lít nhé.")
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 1, result.output
+    assert "Ambiguous quantity" in result.output
+    assert not (video / "artifacts/plan").exists()
+
+
+@pytest.mark.parametrize("extra", ["", "thêm ", " nữa"])
+def test_quantity_at_transcript_edge_needs_a_true_boundary(
+    channel, short_video, tmp_path, monkeypatch, extra
+):
+    runner, adapter = short_video
+    # Use a single sourced claim with quantities at both transcript edges.
+    script = "1 mL và lượng nước đo được là 2 mL. [C1]"
+    runner, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, script)
+    add_take(video, tmp_path)
+    heard = "một mi li lít và lượng nước đo được là hai mi li lít"
+    stub_whisper(tmp_path, monkeypatch, extra + heard if extra.endswith(" ") else heard + extra)
+    result = runner.invoke(main, ["tick", video.name])
+    if extra:
+        assert result.exit_code == 1, result.output
+        assert "Ambiguous quantity" in result.output
+        assert not (video / "artifacts/plan").exists()
+    else:
+        assert result.exit_code == 0, result.output
+        assert "Waiting for gate 'style'" in result.output
+
+
+def test_transcription_uses_verified_audio_even_during_a_voice_edit(recorded_short, tmp_path, monkeypatch):
+    runner, _, video, _ = recorded_short
+    take = add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, NARRATION)
+    python = tmp_path / "runtime/bin/python"
+    # Replace the official WAV while the recognizer reads, then restore it before style.
+    python.write_text(
+        "#!/bin/sh\n"
+        'voice="$OFFICIAL_VOICE"\n'
+        'mv "$voice" "$voice.saved" || exit 1\n'
+        'printf "different audio" > "$voice"\n'
+        'cmp -s - "$voice.saved"\n'
+        "result=$?\n"
+        'mv "$voice.saved" "$voice" || exit 1\n'
+        'if [ "$result" != 0 ]; then echo "[]"; exit 0; fi\n' + python.read_text()
+    )
+    monkeypatch.setenv("OFFICIAL_VOICE", str(video / "artifacts/voice/voice.wav"))
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    assert take.stem in (video / "artifacts/style/hook.svg").read_text()
+
+
+def test_replaced_voice_cannot_change_the_preview_without_selecting_a_new_take(
+    recorded_short, tmp_path, monkeypatch
+):
+    runner, _, video, _ = recorded_short
+    take = add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, NARRATION)
+    first = runner.invoke(main, ["tick", video.name])
+    assert first.exit_code == 0, first.output
+    artifacts = video / "artifacts"
+    preview = artifacts / "style/hook.svg"
+    original = preview.read_bytes()
+    voice = artifacts / "voice/voice.wav"
+    with voice.open("r+b") as replacement:
+        replacement.seek(-2, 2)
+        replacement.write(b"\x02\x00")
+    refused = runner.invoke(main, ["tick", video.name])
+    assert refused.exit_code == 1, refused.output
+    assert "SHA-256 mismatch" in refused.output
+    assert preview.read_bytes() == original
+
+    voice.write_bytes(take.read_bytes())
+    recovered = runner.invoke(main, ["tick", video.name])
+    assert recovered.exit_code == 0, recovered.output
+    assert "Waiting for gate 'style'" in recovered.output
+    assert preview.read_bytes() == original
+
+
+def test_style_binds_three_captioned_frames_to_the_exact_take(recorded_short, tmp_path, monkeypatch):
+    runner, adapter, video, before = recorded_short
+    stub_whisper(tmp_path, monkeypatch, NARRATION)
+    revisions = []
+    for sample in (1, 2):
+        take = add_take(video, tmp_path, sample)
+        result = runner.invoke(main, ["tick", video.name])
+        assert result.exit_code == 0, result.output
+        assert "Waiting for gate 'style'" in result.output
+        gate = runner.invoke(main, ["gate", "show", video.name, "style"])
+        assert gate.exit_code == 0, gate.output
+        revisions.append(next(line for line in gate.output.splitlines() if line.startswith("Revision: ")))
+        for beat, text in (("hook", "Vì sao"), ("mechanism", "Hơi nước"), ("payoff", "Nước ngưng tụ")):
+            path = f"artifacts/style/{beat}.svg"
+            assert path in gate.output
+            frame = (video / path).read_text()
+            assert 'viewBox="0 0 1080 1920"' in frame
+            assert text in frame
+            assert take.stem in frame
+        assert not (video / "artifacts/scene").exists()
+        state = json.loads((video / "state.json").read_bytes())
+        assert state["g1_revision"] == before["g1_revision"]
+        assert state["gates"]["g2"] == before["gates"]["g2"]
+        for name in ("sources", "script", "review-script"):
+            assert state["stages"][name] == before["stages"][name]
+    assert revisions[0] != revisions[1]
+    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script", "illustrate"]
+
+
+@pytest.mark.parametrize("changed", ["art", "beats"])
+def test_style_metadata_describes_the_bytes_rendered(channel, short_video, tmp_path, changed):
+    _, adapter = short_video
+    beats = {"hook": "Original caption", "mechanism": "Middle", "payoff": "End"}
+    originals = {
+        "art": json.dumps(adapter.art).encode(),
+        "beats": json.dumps(beats).encode(),
+        "voice": b"take",
+    }
+    paths = {name: tmp_path / name for name in originals}
+    for name, path in paths.items():
+        path.write_bytes(originals[name])
+
+    if changed == "art":
+        adapter.art["hook"][0][0] = "#123abc"
+        alternate = adapter.art
+    else:
+        beats["hook"] = "Alternate caption"
+        alternate = beats
+    replacement = b" \n" + json.dumps(alternate, indent=3).encode() + b"\n\n"
+    (tmp_path / "alternate").write_bytes(replacement)
+    # Use distinct files: the saved descriptor still sees B after the pathname returns to A.
+    wrapper = tmp_path / "render.py"
+    wrapper.write_text(
+        """\
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.getcwd())
+target = Path(json.loads(os.environ["REEL_INPUTS"])[sys.argv[1]])
+original = target.with_name("original")
+alternate = target.with_name("alternate")
+open_file = Path.open
+
+def interleave(path, mode="r", *args, **kwargs):
+    if path != target or mode != "rb" or not alternate.exists():
+        return open_file(path, mode, *args, **kwargs)
+    target.replace(original)
+    try:
+        alternate.replace(target)
+        return open_file(target, mode, *args, **kwargs)
+    finally:
+        original.replace(target)
+
+Path.open = interleave
+runpy.run_path("style.py", run_name="__main__")
+"""
+    )
+    run(
+        [sys.executable, "-B", "--", str(wrapper), changed],
+        cwd=channel / "packs/science-shorts",
+        env={
+            "REEL_INPUTS": json.dumps({name: str(path) for name, path in paths.items()}),
+            "REEL_PARAMS": json.dumps({"recording_sha256": sha256(originals["voice"]).hexdigest()}),
+            "REEL_STAGING": str(tmp_path),
+        },
+        shell=False,
+        check=True,
+    )
+    assert {name: path.read_bytes() for name, path in paths.items()} == originals
+    expected = {name: sha256(raw).hexdigest() for name, raw in (originals | {changed: replacement}).items()}
+    for beat, caption in beats.items():
+        frame = (tmp_path / f"{beat}.svg").read_text()
+        assert f">{caption}</text>" in frame
+        assert f'fill="{adapter.art[beat][0][0]}"' in frame
+        assert json.loads(frame.partition("<metadata>")[2].partition("</metadata>")[0]) == expected
+
+
+def test_art_read_error_retries_identical_drawing(channel, recorded_short, tmp_path, monkeypatch):
+    runner, adapter, video, _ = recorded_short
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, NARRATION)
+    pack = channel / "packs/science-shorts"
+    manifest = pack / "pack.yaml"
+    # Keep the check definition, input bytes and permissions fixed across both attempts.
+    fault = tmp_path / "unavailable"
+    fault.touch()
+    (pack / "read_art.py").write_text(
+        "import os, runpy\n"
+        "from pathlib import Path\n"
+        f"if Path({str(fault)!r}).exists():\n"
+        "    os.environ['REEL_ARTIFACT'] += '.missing'\n"
+        "runpy.run_path('style.py', run_name='__main__')\n"
+    )
+    prefix, check = manifest.read_text().split("  art-shapes:")
+    check = check.replace("style.py, check]", "read_art.py, check]").replace(
+        "uses: [style.py", "uses: [read_art.py, style.py"
+    )
+    manifest.write_text(prefix + "  art-shapes:" + check)
+    failed = runner.invoke(main, ["tick", video.name])
+    assert failed.exit_code == 1, failed.output
+    assert "could not be completed" in failed.output
+    assert not (video / "artifacts/illustrate").exists()
+    assert not (video / "artifacts/style").exists()
+
+    fault.unlink()
+    retried = runner.invoke(main, ["tick", video.name])
+    assert retried.exit_code == 0, retried.output
+    assert "Waiting for gate 'style'" in retried.output
+    assert (video / "artifacts/illustrate/art.json").read_bytes() == json.dumps(adapter.art).encode()
+
+
+@pytest.mark.parametrize("invalid", ["malformed", "directory", "duplicate"])
+def test_bad_art_blocks_preview_and_can_be_retried(recorded_short, tmp_path, monkeypatch, invalid):
+    runner, adapter, video, _ = recorded_short
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, NARRATION)
+    good = adapter.art["hook"]
+    if invalid == "directory":
+        adapter.art_directory = True
+    elif invalid == "duplicate":
+        adapter.duplicate_hook = True
+    else:
+        adapter.art["hook"] = [["url(https://example.com)", "M 1 2 Z"]]
+    failed = runner.invoke(main, ["tick", video.name])
+    assert failed.exit_code == 1, failed.output
+    assert "art-shapes did not pass" in failed.output
+    if invalid == "directory":
+        assert "expected a JSON file, not a directory" in failed.output
+    elif invalid == "duplicate":
+        assert "Duplicate key 'hook'" in failed.output
+    assert not (video / "artifacts/illustrate").exists()
+    assert not (video / "artifacts/style").exists()
+    cached = runner.invoke(main, ["tick", video.name])
+    assert cached.exit_code == 1, cached.output
+    assert "cached result" in cached.output
+    assert not (video / "artifacts/illustrate").exists()
+    assert not (video / "artifacts/style").exists()
+    before = json.loads((video / "state.json").read_bytes())
+    adapter.art_directory = False
+    adapter.duplicate_hook = False
+    adapter.art["hook"] = good
+    retried = runner.invoke(main, ["tick", video.name])
+    assert retried.exit_code == 0, retried.output
+    assert "Waiting for gate 'style'" in retried.output
+    after = json.loads((video / "state.json").read_bytes())
+    assert after["g1_revision"] == before["g1_revision"]
+    assert after["gates"]["g2"] == before["gates"]["g2"]
+    for stage in ("sources", "script", "review-script", "voice", "plan"):
+        assert after["stages"][stage] == before["stages"][stage]
 
 
 def test_science_short_stops_at_g2_with_a_sourced_script_and_independent_review(channel, short_video):

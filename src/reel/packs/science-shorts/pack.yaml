@@ -33,9 +33,52 @@ pipelines:
         produces:
           review:
             path: review.json
+      - id: voice
+        executor: command
+        command: [python3, voice.py]
+        uses: [voice.py]
+        needs: [script]
+        params: [recording_sha256]
+        produces:
+          voice: {path: voice.wav, media: true}
+      - id: plan
+        executor: command
+        command: [python3, -B, plan.py]
+        uses: [plan.py, transcribe.py, check_citations.py, voice.py]
+        needs: [script, voice]
+        params: [recording_sha256]
+        produces:
+          subtitles: {path: captions.srt}
+          scene-list: {path: scenes.json}
+          beats: {path: beats.json}
+          alignment: {path: alignment.json}
+      - id: illustrate
+        executor: agent
+        agent: codex
+        model: gpt-6.2-sol
+        prompt: illustrate.md
+        needs: [script, beats]
+        params: [art_direction]
+        produces:
+          art: {path: art.json}
+      - id: style
+        executor: command
+        command: [python3, -B, style.py]
+        uses: [style.py, voice.py]
+        params: [recording_sha256]
+        needs: [art, beats, voice, subtitles, scene-list, alignment, script]
+        gate: style
+        produces:
+          hook: {path: hook.svg, media: true}
+          mechanism: {path: mechanism.svg, media: true}
+          payoff: {path: payoff.svg, media: true}
 
 checks:
   script-citations:
     artifact: script
     command: [python3, check_citations.py]
     uses: [check_citations.py]
+  art-shapes:
+    artifact: art
+    command: [python3, -B, style.py, check]
+    uses: [style.py, voice.py]

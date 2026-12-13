@@ -223,6 +223,85 @@ each marker. A blocking check validates those links. The reviewer checks whether
 each source actually supports its claim and whether the script fits G1.
 At G2, read the narration and follow the links before deciding on the script.
 
+### Preview Vietnamese narration and style after G2
+
+Use a **new** Short for this pipeline. Keep existing G2-only channels on
+their installed pack until the integrated scene pipeline is available:
+`reel upgrade` requires an appended `foreach` stage.
+
+Prepare Python 3.12 on `PATH` as `python3`, Codex and an isolated local speech
+runtime once per machine. The following commands explicitly download the
+multilingual `small` checkpoint, not `small.en`. The decoder pin avoids an
+incompatible change in PyAV 19. `tick` never installs or downloads models.
+
+```sh
+export REEL_WHISPER_HOME="$HOME/.cache/reel/whisper-small-1.2.1"
+export REEL_RECORDINGS="$HOME/Recordings/reel"
+rev=536b0662742c02347bc0e980a01041f333bce120
+mkdir -p "$REEL_WHISPER_HOME/$rev" "$REEL_RECORDINGS"
+uv venv --python 3.12 "$REEL_WHISPER_HOME/runtime"
+uv pip install --python "$REEL_WHISPER_HOME/runtime/bin/python" faster-whisper==1.2.1 av==16.1.0
+for file in config.json tokenizer.json vocabulary.txt model.bin; do
+  curl -fLSs "https://huggingface.co/Systran/faster-whisper-small/resolve/$rev/$file" \
+    -o "$REEL_WHISPER_HOME/$rev/$file" || break
+done
+```
+
+Keep both environment variables exported when running Reel. Read only the
+approved narration, omitting claim IDs and source notes. Convert the take to
+PCM WAV (at most 90 seconds) before hashing it. Keep this file outside Git
+and back it up: restoring a clone requires the same bytes.
+
+```sh
+ffmpeg -i take.m4a -vn -ac 1 -ar 48000 -c:a pcm_s16le take.wav
+digest=$(shasum -a 256 take.wav | cut -d ' ' -f 1)
+cp take.wav "$REEL_RECORDINGS/$digest.wav"
+echo "$digest"
+```
+
+In `videos/cold-glass/video.yaml`, keep the pipeline and set these parameters
+under a single `params` key. Use the printed lowercase digest. Never overwrite a
+take in place: copy a new recording under its own digest and update the parameter.
+
+```yaml
+params:
+  recording_sha256: "<digest>"
+  art_direction: ""
+```
+
+Run `reel tick cold-glass`, then `reel gate show cold-glass style`. Fix missing
+files or a wrong runtime before retrying: command failures use the retry budget.
+The gate lists the three stills. On macOS, open the matching take and full
+subtitles alongside them from the channel root:
+
+```sh
+open videos/cold-glass/artifacts/voice/voice.wav
+open -t videos/cold-glass/artifacts/plan/captions.srt
+```
+
+Under `videos/cold-glass/artifacts/`:
+
+- Listen to `voice/voice.wav` against the approved narration. Compare
+  `plan/captions.srt` with `plan/alignment.json`: `heard_ms` lists recognized
+  words and times, and `estimated_words` flags one-based positions in the
+  narration without exact timing anchors. Captions use G2 wording, not ASR
+  guesses. They are not evidence that the take matches G2.
+  For quantities, use an exact literal transcription or read a single digit
+  or a decimal with one digit on each side of the point in mL, for example
+  `0.5 mL` as `không phẩy năm mi li lít`. Check the recording and transcript
+  if the planner cannot match a complete quantity in context. It does not
+  convert units or guess missing values.
+- Check the ordered beats in `plan/scenes.json`. Codex draws three samples
+  from the script and `plan/beats.json` without receiving the recording.
+  Open `style/hook.svg`, `style/mechanism.svg` and `style/payoff.svg` in a
+  browser. Check the explanation, contrast and Vietnamese captions at phone size.
+  The style revision covers the take and full timing plan as well as these frames.
+- Reject the `style` revision with a note to record feedback. Before ticking
+  again, put illustration corrections in `art_direction`, or replace the take
+  and its digest for voice corrections. Rejection alone reruns the gated
+  compositor, not the upstream illustrator or recording import.
+  Production stops at `style`; this preview does not render scenes or a final.
+
 ## Media artifacts
 
 Set `media: true` on every artifact produced by a media stage. Keep scripts and

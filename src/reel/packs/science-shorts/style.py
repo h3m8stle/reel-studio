@@ -1,0 +1,116 @@
+"""Check drawing data before promotion and compose the three captioned stills."""
+
+import json
+import os
+import re
+import sys
+from hashlib import file_digest, sha256
+from html import escape
+from pathlib import Path
+
+from voice import verify_recording
+
+PALETTES = {
+    "hook": ("#2542bf", "#40d8ff"),
+    "mechanism": ("#391c90", "#dd64fa"),
+    "payoff": ("#006b85", "#54efc2"),
+}
+
+
+def checked_path(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 8192:
+        raise ValueError("Expected a closed path up to 8192 characters.")
+    tokens = value.split()
+    if len(tokens) < 7 or tokens[0] != "M" or tokens[-1] != "Z":
+        raise ValueError("Start each path with M and close with Z.")
+    i = 0
+    while i < len(tokens) - 1:
+        count = 2 if i == 0 else {"L": 2, "Q": 4, "C": 6}.get(tokens[i])
+        if not count or i + count >= len(tokens) - 1:
+            raise ValueError("Expected an explicit L, Q or C segment and all its coordinates.")
+        for coordinate in tokens[i + 1 : i + count + 1]:
+            if not re.fullmatch(r"[0-9]{1,3}|1000", coordinate):
+                raise ValueError("Expected integer coordinates in the range 0–1000.")
+        i += count + 1
+    return " ".join(tokens)
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate key {key!r} in art.json.")
+        result[key] = value
+    return result
+
+
+def drawings(contents: bytes) -> dict[str, str]:
+    art = json.loads(contents, object_pairs_hook=unique_object)
+    if not isinstance(art, dict) or art.keys() != PALETTES.keys():
+        raise ValueError("Art must contain exactly hook, mechanism and payoff.")
+    pictures = {}
+    for name, layers in art.items():
+        if not isinstance(layers, list) or not 1 <= len(layers) <= 160:
+            raise ValueError(f"Expected 1–160 paths for {name}.")
+        shapes = []
+        for layer in layers:
+            if not isinstance(layer, list) or len(layer) != 2:
+                raise ValueError(f"Expected [fill, path] in {name}.")
+            fill, path = layer
+            if not isinstance(fill, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", fill):
+                raise ValueError(f"Expected a literal #RRGGBB fill in {name}.")
+            shapes.append(f'<path fill="{fill}" d="{checked_path(path)}"/>')
+        pictures[name] = "\n".join(shapes)
+    return pictures
+
+
+def render() -> None:
+    inputs = {name: Path(path) for name, path in json.loads(os.environ["REEL_INPUTS"]).items()}
+    # Bind the exact bytes rendered, even if an input is replaced and restored.
+    art_bytes = inputs.pop("art").read_bytes()
+    beat_bytes = inputs.pop("beats").read_bytes()
+    pictures = drawings(art_bytes)
+    beats = json.loads(beat_bytes)
+    hashes = {"art": sha256(art_bytes).hexdigest(), "beats": sha256(beat_bytes).hexdigest()}
+    for name, path in inputs.items():
+        with path.open("rb") as stream:
+            hashes[name] = file_digest(stream, "sha256").hexdigest()
+    verify_recording(hashes["voice"])
+    metadata = json.dumps(hashes, sort_keys=True)
+    for name, (top, bottom) in PALETTES.items():
+        lines = beats[name].splitlines()
+        labels = []
+        size = min(68, 1280 // max(map(len, lines)))
+        for index, line in enumerate(lines):
+            y = 1520 + 82 * index - 41 * (len(lines) - 1)
+            labels.append(f'<text x="540" y="{y}" font-size="{size}">{escape(line)}</text>')
+        frame = f'''<svg xmlns="http://www.w3.org/2000/svg"
+  width="1080" height="1920" viewBox="0 0 1080 1920">
+<metadata>{metadata}</metadata>
+<defs><linearGradient id="sky" x2="0" y2="1">
+<stop stop-color="{top}"/><stop offset="1" stop-color="{bottom}"/>
+</linearGradient></defs>
+<rect width="1080" height="1920" fill="url(#sky)"/>
+<circle cx="540" cy="790" r="480" fill="white" opacity=".16"/>
+<g transform="translate(40 290)">{pictures[name]}</g>
+<rect x="60" y="1380" width="960" height="236" rx="48" fill="#171340" fill-opacity=".92"/>
+<g text-anchor="middle" fill="white" font-family="Arial, sans-serif" font-weight="bold">
+{"".join(labels)}
+</g>
+</svg>'''
+        Path(os.environ["REEL_STAGING"], f"{name}.svg").write_text(frame, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    checking = sys.argv[1:] == ["check"]
+    try:
+        if checking:
+            try:
+                drawings(Path(os.environ["REEL_ARTIFACT"]).read_bytes())
+            except IsADirectoryError:
+                sys.exit("Invalid art.json: expected a JSON file, not a directory.")
+        else:
+            render()
+    except (OSError, ValueError) as error:
+        print(f"Cannot prepare style board: {error}", file=sys.stderr)
+        sys.exit(2 if checking and isinstance(error, OSError) else 1)
