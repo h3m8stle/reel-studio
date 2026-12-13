@@ -1,18 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable
-from dataclasses import dataclass
+from collections.abc import Hashable, Iterable, Mapping
+from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
+from hashlib import file_digest, sha256
+from json import dumps
+from os import fstat
 from pathlib import Path
+from stat import S_ISREG
 from typing import Annotated, Literal, Self
 from unicodedata import category, normalize
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node
 
-from reel.channel import Name, ReelError, channel_path, validate_name
+from reel._dependency_setup import executable_error
+from reel.channel import Name, ReelError, StagePrerequisiteError, channel_path, validate_name
 
 
 class UniqueKeysLoader(yaml.SafeLoader):
@@ -117,10 +122,57 @@ type MediaCheck = Annotated[
 ]
 
 
+type DependencyVersion = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")]
+
+
+class PackDependency(StrictModel):
+    version: DependencyVersion
+    command: list[str] = Field(min_length=1)
+    uses: list[str] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ResolvedDependency:
+    name: str
+    version: str
+    command: tuple[str, ...]
+    uses: tuple[str, ...]
+    pack_dir: Path
+
+    _digest: str | None = field(default=None, init=False, repr=False, compare=False)
+
+    def read_setup_digest(self) -> str:
+        # One successful snapshot per declaration load, shared by hashing and execution.
+        if self._digest is not None:
+            return self._digest
+        if not self.command[0] or any("\x00" in argument for argument in self.command):
+            raise ReelError(f"Dependency {self.name!r} has an invalid command.")
+        digest = dependency_digest(self.pack_dir, self.name, self.version, self.command, self.uses)
+        program = Path(self.command[0])
+        if program.is_absolute():
+            self.validate_executable(program)
+        object.__setattr__(self, "_digest", digest)
+        return digest
+
+    def validate_executable(self, program: Path) -> None:
+        try:
+            message = executable_error(program, self.pack_dir, self.uses)
+        except OSError as error:
+            raise StagePrerequisiteError(
+                f"Dependency {self.name!r}: Cannot inspect executable {program}: {error}"
+            ) from error
+        if message:
+            raise ReelError(f"Dependency {self.name!r}: {message}")
+
+    def resolve_identity(self) -> tuple[str, str]:
+        return (self.version, self.read_setup_digest())
+
+
 class CommandCheck(StrictModel):
     artifact: Name
     command: list[str] = Field(min_length=1)
     uses: list[str] = Field(default_factory=list)
+    dependencies: list[Name] = Field(default_factory=list)
     blocking: bool = True
 
 
@@ -136,6 +188,13 @@ type Check = CommandCheck | BuiltinCheck
 class ChannelSettings(Config):
     checks: dict[Name, Check] = Field(default_factory=dict)
     max_retries: int = Field(default=2, ge=0)
+
+    @model_validator(mode="after")
+    def reject_pack_dependencies(self) -> Self:
+        for name, check in self.checks.items():
+            if "dependencies" in check.model_fields_set:
+                raise ValueError(f"Channel check {name!r} cannot declare dependencies.")
+        return self
 
 
 class Artifact(StrictModel):
@@ -154,6 +213,7 @@ class StageDefinition(StrictModel):
     # The review stage that must clear this stage's output before its gate opens (ADR-0017).
     review: Name | Annotated[list[Name], Field(min_length=2)] | None = None
     uses: list[str] = Field(default_factory=list)
+    dependencies: list[Name] = Field(default_factory=list)
     needs: list[Name] = Field(default_factory=list)
     needs_collections: list[Name] = Field(default_factory=list)
     foreach: Foreach | None = None
@@ -299,6 +359,8 @@ def validate_reviews(
             raise ReelError(f"Review stage {reviewer.id!r} must review exactly one other stage.")
         if reviewer.gate is not None or reviewer.review is not None:
             raise ReelError(f"Review stage {reviewer.id!r} cannot have its own gate or review.")
+        if reviewer.dependencies:
+            raise ReelError(f"Review stage {reviewer.id!r} cannot use pack dependencies.")
         if [artifact.path for artifact in reviewer.produces.values()] != [REVIEW_FILENAME]:
             raise ReelError(
                 f"Review stage {reviewer.id!r} must produce exactly one artifact at {REVIEW_FILENAME}."
@@ -386,7 +448,12 @@ def validate_video_review(
 class Pipeline(StrictModel):
     stages: list[Stage] = Field(min_length=1)
 
-    def resolve(self, pack_dir: Path) -> ResolvedPipeline:
+    def resolve(
+        self,
+        pack_dir: Path,
+        pack_dependencies: Mapping[str, ResolvedDependency] | None = None,
+    ) -> ResolvedPipeline:
+        available_dependencies = {} if pack_dependencies is None else dict(pack_dependencies)
         stages: dict[str, Stage] = {}
         agent_prompts: dict[str, str] = {}
         producers: dict[str, str] = {}
@@ -409,6 +476,7 @@ class Pipeline(StrictModel):
                 raise ReelError(f"Stage {stage.id!r} has an invalid command.")
             for name in stage.uses:
                 resolve_used_file(pack_dir, f"Stage {stage.id!r}", name)
+            select_dependencies(f"Stage {stage.id!r}", stage.dependencies, available_dependencies)
 
             if any(artifact.media for artifact in stage.produces.values()):
                 if isinstance(stage, AgentStage):
@@ -481,10 +549,11 @@ class Pipeline(StrictModel):
             if name not in participants:
                 ordered.append(stages[name])
                 ordered.extend(stages[step] for step in reviews.get(name, ()))
-        return ResolvedPipeline(pack_dir, tuple(ordered), agent_prompts)
+        return ResolvedPipeline(pack_dir, tuple(ordered), agent_prompts, dependencies=available_dependencies)
 
 
 class Pack(Config):
+    dependencies: dict[Name, PackDependency] = Field(default_factory=dict)
     pipelines: dict[Name, Pipeline] = Field(min_length=1)
     checks: dict[Name, Check] = Field(default_factory=dict)
 
@@ -497,12 +566,66 @@ class Pack(Config):
         }
 
 
+def dependency_digest(
+    pack_dir: Path, name: str, version: str, command: tuple[str, ...], uses: tuple[str, ...]
+) -> str:
+    used_hashes: dict[str, tuple[str, int]] = {}
+    for used_name in uses:
+        try:
+            used_path = resolve_used_file(pack_dir, f"Dependency {name!r}", used_name, prerequisite=True)
+            with used_path.open("rb") as stream:
+                executable = fstat(stream.fileno()).st_mode & 0o111
+                used_hashes[used_name] = (file_digest(stream, "sha256").hexdigest(), executable)
+        except OSError as error:
+            raise StagePrerequisiteError(
+                f"Cannot read dependency {name!r} input {used_name!r}: {error}"
+            ) from error
+    payload = [2, name, version, command, used_hashes]
+    return sha256(dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def resolve_pack_dependencies(
+    pack_dir: Path, definitions: Mapping[str, PackDependency], *, validate: bool = True
+) -> dict[str, ResolvedDependency]:
+    resolved: dict[str, ResolvedDependency] = {}
+    for name, definition in sorted(definitions.items()):
+        command = tuple(definition.command)
+        uses = tuple(sorted({str(Path(path)) for path in definition.uses}))
+        resolved[name] = ResolvedDependency(
+            name=name,
+            version=definition.version,
+            command=command,
+            uses=uses,
+            pack_dir=pack_dir,
+        )
+        if validate:
+            resolved[name].read_setup_digest()
+    return resolved
+
+
+def select_dependencies(
+    owner: str, names: Iterable[str], available: Mapping[str, ResolvedDependency]
+) -> dict[str, ResolvedDependency]:
+    seen: set[str] = set()
+    selected: dict[str, ResolvedDependency] = {}
+    for name in names:
+        if name in seen:
+            raise ReelError(f"{owner} lists duplicate dependency {name!r}.")
+        seen.add(name)
+        dependency = available.get(name)
+        if dependency is None:
+            raise ReelError(f"{owner} uses unknown dependency {name!r}.")
+        selected[name] = dependency
+    return selected
+
+
 @dataclass(frozen=True)
 class DeclaredCheck:
     owner: str
     name: str
     directory: Path
     definition: Check
+    available_dependencies: Mapping[str, ResolvedDependency] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
@@ -511,6 +634,13 @@ class DeclaredCheck:
     @property
     def key(self) -> str:
         return f"{self.label}/{self.definition.artifact}"
+
+    def resolved_dependencies(self) -> dict[str, ResolvedDependency]:
+        if isinstance(self.definition, BuiltinCheck):
+            return {}
+        return select_dependencies(
+            f"Check {self.label}", self.definition.dependencies, self.available_dependencies
+        )
 
     def used_files(self) -> tuple[tuple[str, Path], ...]:
         files = []
@@ -534,16 +664,32 @@ class DeclaredCheck:
     def validate(self) -> None:
         self.validate_command()
         self.used_files()
+        self.resolved_dependencies()
 
 
-def declared_checks(root: Path, owner: str, definitions: dict[str, Check]) -> tuple[DeclaredCheck, ...]:
+def declared_checks(
+    root: Path,
+    owner: str,
+    definitions: dict[str, Check],
+    available_dependencies: Mapping[str, ResolvedDependency] | None = None,
+) -> tuple[DeclaredCheck, ...]:
+    deps = {} if available_dependencies is None else dict(available_dependencies)
     return tuple(
-        DeclaredCheck(owner, name, root, definition) for name, definition in sorted(definitions.items())
+        DeclaredCheck(owner, name, root, definition, deps) for name, definition in sorted(definitions.items())
     )
 
 
-def pack_checks(pack_dir: Path, pack: Pack) -> tuple[DeclaredCheck, ...]:
-    return declared_checks(pack_dir, f"pack {pack_dir.name}", pack.checks)
+def pack_checks(
+    pack_dir: Path,
+    pack: Pack,
+    dependencies: Mapping[str, ResolvedDependency] | None = None,
+) -> tuple[DeclaredCheck, ...]:
+    deps = (
+        resolve_pack_dependencies(pack_dir, pack.dependencies, validate=False)
+        if dependencies is None
+        else dependencies
+    )
+    return declared_checks(pack_dir, f"pack {pack_dir.name}", pack.checks, deps)
 
 
 def validate_pack_checks(pack: Pack, checks: tuple[DeclaredCheck, ...]) -> None:
@@ -560,6 +706,7 @@ class ResolvedPipeline:
     stages: tuple[Stage, ...]
     agent_prompts: dict[str, str]
     checks: tuple[DeclaredCheck, ...] = ()
+    dependencies: dict[str, ResolvedDependency] = field(default_factory=dict)
 
 
 def relative_path(value: str) -> Path:
@@ -570,14 +717,24 @@ def relative_path(value: str) -> Path:
     return path
 
 
-def resolve_used_file(pack_dir: Path, owner: str, name: str) -> Path:
+def resolve_used_file(pack_dir: Path, owner: str, name: str, *, prerequisite: bool = False) -> Path:
     used_file = pack_dir / relative_path(name)
     message = f"{owner} uses missing or invalid file {name!r}."
     try:
         resolved = used_file.resolve()
     except RuntimeError as error:
         raise ReelError(message) from error
-    if not resolved.is_relative_to(pack_dir.resolve()) or not resolved.is_file():
+    if not resolved.is_relative_to(pack_dir.resolve()):
+        raise ReelError(message)
+    try:
+        regular = S_ISREG(resolved.stat().st_mode)
+    except FileNotFoundError as error:
+        if prerequisite:
+            raise StagePrerequisiteError(message) from error
+        raise ReelError(message) from error
+    except NotADirectoryError as error:
+        raise ReelError(message) from error
+    if not regular:
         raise ReelError(message)
     return resolved
 
@@ -599,9 +756,14 @@ def load_pack(pack_dir: Path) -> Pack:
     return Pack.read(manifest)
 
 
-def resolve_pipeline(pack_dir: Path, name: str, pipeline: Pipeline) -> ResolvedPipeline:
+def resolve_pipeline(
+    pack_dir: Path,
+    name: str,
+    pipeline: Pipeline,
+    dependencies: Mapping[str, ResolvedDependency] | None = None,
+) -> ResolvedPipeline:
     try:
-        return pipeline.resolve(pack_dir)
+        return pipeline.resolve(pack_dir, dependencies)
     except ReelError as error:
         raise ReelError(f"Pipeline {pack_dir.name}.{name}: {error}") from error
 
@@ -617,11 +779,13 @@ def load_pipeline(root: Path, qualified_name: str, *, validate_checks: bool = Tr
     pipeline = manifest.pipelines.get(name)
     if pipeline is None:
         raise ReelError(f"Unknown pipeline {qualified_name!r}.")
-    resolved = resolve_pipeline(pack_dir, name, pipeline)
-    checks = pack_checks(pack_dir, manifest)
+    # Runtime fingerprints read only their own inputs. Pack installation and check validate all.
+    dependencies = resolve_pack_dependencies(pack_dir, manifest.dependencies, validate=False)
+    resolved = resolve_pipeline(pack_dir, name, pipeline, dependencies)
+    checks = pack_checks(pack_dir, manifest, dependencies)
     if validate_checks:
         validate_pack_checks(manifest, checks)
-    return ResolvedPipeline(pack_dir, resolved.stages, resolved.agent_prompts, checks)
+    return ResolvedPipeline(pack_dir, resolved.stages, resolved.agent_prompts, checks, dependencies)
 
 
 def check_channel(root: Path) -> list[str]:
@@ -642,9 +806,10 @@ def check_channel(root: Path) -> list[str]:
     for pack_dir in pack_dirs:
         validate_name(pack_dir.name, "pack")
         pack = load_pack(pack_dir)
+        dependencies = resolve_pack_dependencies(pack_dir, pack.dependencies)
         for name, pipeline in pack.pipelines.items():
-            resolve_pipeline(pack_dir, name, pipeline)
-        validate_pack_checks(pack, pack_checks(pack_dir, pack))
+            resolve_pipeline(pack_dir, name, pipeline, dependencies)
+        validate_pack_checks(pack, pack_checks(pack_dir, pack, dependencies))
         artifacts.update(pack.artifact_names())
     return [
         f"Check {check.label} targets artifact {check.definition.artifact!r}, "

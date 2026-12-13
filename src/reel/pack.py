@@ -28,7 +28,13 @@ from reel.channel import (
     open_directory_nofollow,
     validate_name,
 )
-from reel.pipeline import load_pack, pack_checks, resolve_pipeline, validate_pack_checks
+from reel.pipeline import (
+    load_pack,
+    pack_checks,
+    resolve_pack_dependencies,
+    resolve_pipeline,
+    validate_pack_checks,
+)
 from reel.stage_environment import require_outside_stage
 from reel.storage import write_atomically
 from reel.video import hold_pack_video_locks
@@ -149,9 +155,10 @@ def stage_kit_pack(source: Path, destination: Path) -> tuple[dict[str, PackEntry
         copyfile(source / rel_posix, target)
         chmod(target, 0o755 if entry.kind == "executable" else 0o644)
     pack_config = load_pack(destination)
+    dependencies = resolve_pack_dependencies(destination, pack_config.dependencies)
     for pipeline_name, pipeline in pack_config.pipelines.items():
-        resolve_pipeline(destination, pipeline_name, pipeline)
-    validate_pack_checks(pack_config, pack_checks(destination, pack_config))
+        resolve_pipeline(destination, pipeline_name, pipeline, dependencies)
+    validate_pack_checks(pack_config, pack_checks(destination, pack_config, dependencies))
     return entries, compute_pack_digest(entries)
 
 

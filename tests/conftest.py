@@ -7,6 +7,11 @@ from click.testing import CliRunner
 from reel.cli import main
 
 
+@pytest.fixture(autouse=True)
+def isolated_dependency_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("REEL_CACHE_DIR", str(tmp_path / "reel-cache"))
+
+
 @pytest.fixture
 def channel(tmp_path, monkeypatch):
     root = tmp_path / "channel"

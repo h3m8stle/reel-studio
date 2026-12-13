@@ -1,25 +1,24 @@
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from json import dumps
-from os import environ, killpg
+from os import environ
 from pathlib import Path
-from signal import SIG_DFL, SIGKILL, SIGTERM, getsignal, signal
 from subprocess import DEVNULL, Popen, TimeoutExpired
 from tempfile import TemporaryFile
-from threading import current_thread, main_thread
-from types import FrameType
 from typing import Literal
 
 from pydantic import ValidationError
 
 from reel.artifacts import ArtifactHashes, verify_staged_artifacts
-from reel.channel import ReelError
+from reel.channel import ReelError, StagePrerequisiteError
+from reel.dependencies import prepare_dependencies
 from reel.media_checks import MediaProbe, media_check_failure, probe_command
 from reel.pipeline import (
     BuiltinCheck,
     ChannelSettings,
+    CommandCheck,
     DeclaredCheck,
     Stage,
     StrictModel,
@@ -27,7 +26,7 @@ from reel.pipeline import (
     load_pack,
     pack_checks,
 )
-from reel.stage_environment import IN_STAGE_ENV
+from reel.stage_environment import IN_STAGE_ENV, interrupt_on_termination, stop_process_group
 
 CHECK_TIMEOUT = 120
 MEDIA_CHECK_VERSION = 4
@@ -57,7 +56,15 @@ def definition_hash(check: DeclaredCheck) -> str:
     for name, path in check.used_files():
         with path.open("rb") as stream:
             files.append((name, file_digest(stream, "sha256").hexdigest()))
-    definition = check.definition.model_dump(exclude={"uses"})
+    resolved_deps = check.resolved_dependencies()
+    excluded = {"uses"}
+    if isinstance(check.definition, CommandCheck) and not check.definition.dependencies:
+        excluded.add("dependencies")
+    definition = check.definition.model_dump(exclude=excluded)
+    if resolved_deps:
+        definition["dependencies"] = {
+            name: list(dep.resolve_identity()) for name, dep in resolved_deps.items()
+        }
     identity = [1, check.label, definition, files]
     if isinstance(check.definition, BuiltinCheck):
         identity.append(MEDIA_CHECK_VERSION)
@@ -65,38 +72,23 @@ def definition_hash(check: DeclaredCheck) -> str:
     return sha256(payload).hexdigest()
 
 
-def stop_check(process: Popen[bytes]) -> None:
-    try:
-        killpg(process.pid, SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
-
-
-def interrupt_check(_signum: int, _frame: FrameType | None) -> None:
-    raise KeyboardInterrupt
-
-
-@contextmanager
-def interrupt_on_termination() -> Iterator[None]:
-    # The CLI owns the default SIGTERM handler. Leave embedded callers' handlers in place.
-    if current_thread() is not main_thread() or getsignal(SIGTERM) != SIG_DFL:
-        yield
-        return
-    signal(SIGTERM, interrupt_check)
-    try:
-        yield
-    finally:
-        signal(SIGTERM, SIG_DFL)
-
-
-def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOutcome:
+def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int, *, root: Path) -> CheckOutcome:
     definition = check.definition
+    dependency_paths = "{}"
     if isinstance(definition, BuiltinCheck):
         if not artifact.is_file():
             return CheckOutcome("rejected", "built-in media checks require a regular file")
         command = probe_command(artifact)
     else:
+        try:
+            resolved_deps = check.resolved_dependencies()
+            if resolved_deps:
+                prepared = prepare_dependencies(root, check.directory, resolved_deps)
+                dependency_paths = dumps({name: str(path) for name, path in prepared.items()})
+        except (ReelError, OSError) as error:
+            if definition.blocking and isinstance(error, StagePrerequisiteError):
+                raise
+            return CheckOutcome("error", str(error))
         command = definition.command
     # A checker may start child processes. A file also avoids waiting for inherited pipes.
     with (
@@ -109,7 +101,12 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
                     command,
                     shell=False,
                     cwd=check.directory,
-                    env={**environ, IN_STAGE_ENV: "1", "REEL_ARTIFACT": str(artifact)},
+                    env={
+                        **environ,
+                        "REEL_DEPENDENCIES": dependency_paths,
+                        IN_STAGE_ENV: "1",
+                        "REEL_ARTIFACT": str(artifact),
+                    },
                     stdin=DEVNULL,
                     stdout=output_file,
                     stderr=log,
@@ -121,13 +118,13 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int) -> CheckOu
                 try:
                     status = process.wait(timeout=CHECK_TIMEOUT)
                 except TimeoutExpired:
-                    stop_check(process)
+                    stop_process_group(process)
                     return CheckOutcome("error", f"timed out after {CHECK_TIMEOUT} seconds")
                 except KeyboardInterrupt:
-                    stop_check(process)
+                    stop_process_group(process)
                     raise
                 # A completed checker must not leave children writing into staging.
-                stop_check(process)
+                stop_process_group(process)
         except OSError as error:
             return CheckOutcome("error", f"could not run command: {error.strerror or error}")
 
@@ -229,7 +226,7 @@ class StageChecks:
                 outcomes[key] = CheckOutcome("passed" if cached.passed else "rejected", "cached result")
                 continue
             artifact = (directory / stage.produces[name].path).absolute()
-            outcome = execute_check(check, artifact, lock_fd)
+            outcome = execute_check(check, artifact, lock_fd, root=self.root)
             verify_candidate(directory, stage, hashes)
             changed.update(self.check_for_definition_changes(stage, declarations, definitions, warn, changed))
             ran_command = True
@@ -321,6 +318,8 @@ def snapshot(check: DeclaredCheck) -> tuple[str | None, str]:
     try:
         return definition_hash(check), ""
     except (ReelError, OSError) as error:
+        if check.definition.blocking and isinstance(error, StagePrerequisiteError):
+            raise
         return None, str(error)
 
 
