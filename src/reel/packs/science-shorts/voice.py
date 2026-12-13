@@ -10,13 +10,15 @@ from pathlib import Path
 from shutil import copyfileobj
 from stat import S_ISREG
 
+from video_format import VideoFormat, video_format
+
 
 def verify_recording(actual_digest: str) -> None:
     if actual_digest != json.loads(os.environ["REEL_PARAMS"])["recording_sha256"]:
         sys.exit("Recording SHA-256 mismatch. Restore the original or update recording_sha256.")
 
 
-def import_recording() -> None:
+def import_recording(profile: VideoFormat) -> None:
     digest = json.loads(os.environ["REEL_PARAMS"])["recording_sha256"]
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("Set recording_sha256 to the lowercase SHA-256 of the PCM WAV recording.")
@@ -36,7 +38,12 @@ def import_recording() -> None:
         verify_recording(file_digest(snapshot, "sha256").hexdigest())
     with wave.open(str(target), "rb") as audio:
         frames = audio.getnframes()
-        if not 0 < frames <= 90 * audio.getframerate():
+        rate = audio.getframerate()
+        if not frames or not profile.min_take_seconds * rate <= frames <= profile.max_take_seconds * rate:
+            if profile.name == "Long":
+                raise ValueError(
+                    f"A Long needs a WAV of {profile.min_take_seconds}–{profile.max_take_seconds} seconds."
+                )
             raise ValueError("A Short needs a nonempty WAV of at most 90 seconds.")
         audio.setpos(frames - 1)
         if len(audio.readframes(1)) != audio.getnchannels() * audio.getsampwidth():
@@ -45,6 +52,6 @@ def import_recording() -> None:
 
 if __name__ == "__main__":
     try:
-        import_recording()
+        import_recording(video_format(sys.argv[1:]))
     except (OSError, ValueError, EOFError, wave.Error) as error:
         sys.exit(f"Cannot import PCM WAV: {error}")

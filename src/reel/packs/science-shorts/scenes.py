@@ -102,7 +102,7 @@ def timeline(plan: bytes, subtitles: str) -> list[Scene]:
     return result
 
 
-def prepare(inputs: dict[str, str], staging: Path) -> None:
+def prepare(inputs: dict[str, str], staging: Path, format_args: list[str]) -> None:
     boards = {role: Path(inputs.pop(role)) for role in PALETTES}
     # Compare the exact board recipe, never import or execute an edited SVG.
     with TemporaryDirectory(dir=staging) as scratch:
@@ -117,7 +117,7 @@ def prepare(inputs: dict[str, str], staging: Path) -> None:
             snapshot.write_bytes(Path(inputs[name]).read_bytes())
             inputs[name] = str(snapshot)
         subprocess.run(
-            [sys.executable, "-B", "style.py"],
+            [sys.executable, "-B", "style.py", *format_args],
             cwd=Path.cwd(),
             env={**os.environ, "REEL_INPUTS": json.dumps(inputs), "REEL_STAGING": scratch},
             shell=False,
@@ -163,8 +163,14 @@ if __name__ == "__main__":
         if checking:
             drawing(Path(os.environ["REEL_ARTIFACT"]))
         else:
-            action = {"prepare": prepare, "collect": collect}[sys.argv[1]]
-            action(json.loads(os.environ["REEL_INPUTS"]), Path(os.environ["REEL_STAGING"]))
+            inputs = json.loads(os.environ["REEL_INPUTS"])
+            staging = Path(os.environ["REEL_STAGING"])
+            if sys.argv[1] == "prepare":
+                prepare(inputs, staging, sys.argv[2:])
+            elif sys.argv[1:] == ["collect"]:
+                collect(inputs, staging)
+            else:
+                raise ValueError("Expected prepare or collect.")
     except (KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.CalledProcessError) as error:
         print(f"Cannot prepare scenes: {error}", file=sys.stderr)
         sys.exit(

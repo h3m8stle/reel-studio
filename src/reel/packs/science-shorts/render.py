@@ -10,22 +10,23 @@ from unicodedata import category
 
 from scenes import checked_layers
 from style import PALETTES, unique_object
+from video_format import Layout, video_format
 
 
-def verify(directory: Path, frames: int) -> None:
+def verify(directory: Path, frames: int, canvas: Layout) -> None:
     probe = subprocess.check_output(
         ["ffprobe", "-v", "error", "-show_streams", "-of", "json", "clip.mp4"], cwd=directory, shell=False
     )
     (stream,) = json.loads(probe)["streams"]
     expected = {
         "codec_name": "h264",
-        "width": 1080,
-        "height": 1920,
+        "width": canvas.width,
+        "height": canvas.height,
         "pix_fmt": "yuv420p",
         "avg_frame_rate": "30/1",
     }
     if any(stream[key] != value for key, value in expected.items()):
-        raise ValueError("Expected a silent 1080×1920 H.264 clip at 30 fps.")
+        raise ValueError(f"Expected a silent {canvas.width}×{canvas.height} H.264 clip at 30 fps.")
     # Count decoded frames, not the container's declared sample count.
     progress = subprocess.check_output(
         [
@@ -55,7 +56,7 @@ def verify(directory: Path, frames: int) -> None:
         raise ValueError(f"Expected {frames} decoded frames.")
 
 
-def render() -> None:
+def render(canvas: Layout) -> None:
     scene = json.loads(Path(os.environ["REEL_ITEM"]).read_bytes(), object_pairs_hook=unique_object)["data"]
     caption = scene["caption"]
     if (
@@ -76,6 +77,7 @@ def render() -> None:
     with TemporaryDirectory(dir=staging) as scratch:
         directory = Path(scratch)
         scene["sky"] = PALETTES[scene["palette"]]
+        scene["layout"] = canvas._asdict()
         (directory / "scene.json").write_text(json.dumps(scene), encoding="utf-8")
         subprocess.run(
             ["osascript", "-l", "JavaScript", str(Path.cwd() / "raster.js")],
@@ -116,12 +118,12 @@ def render() -> None:
             shell=False,
             check=True,
         )
-        verify(directory, frames)
+        verify(directory, frames, canvas)
         (directory / "clip.mp4").replace(staging / "clip.mp4")
 
 
 if __name__ == "__main__":
     try:
-        render()
+        render(video_format(sys.argv[1:]).layout)
     except (KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.CalledProcessError) as error:
         sys.exit(f"Cannot render scene: {error}")
