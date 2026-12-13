@@ -263,8 +263,9 @@ After work starts, restore the pre-upgrade snapshot instead.
 Activate the Python 3.12 virtual environment with Reel installed: the pack's
 `python3` on `PATH` must be able to import `reel.video_evidence`. On macOS,
 install FFmpeg with libx264 and ffprobe. Prepare Codex and an isolated local speech
-runtime once per machine. The following commands explicitly download the
-multilingual `small` checkpoint, not `small.en`. The decoder pin avoids an
+runtime once per machine. Preview alignment uses multilingual `small`, not
+`small.en`. Final assembly and evidence extraction use `large-v3-turbo`
+(about 1.6 GB extra) in the same runtime. The decoder pin avoids an
 incompatible change in PyAV 19. `tick` never installs or downloads models.
 
 ```sh
@@ -278,6 +279,30 @@ for file in config.json tokenizer.json vocabulary.txt model.bin; do
   curl -fLSs "https://huggingface.co/Systran/faster-whisper-small/resolve/$rev/$file" \
     -o "$REEL_WHISPER_HOME/$rev/$file" || break
 done
+```
+
+Existing channels keep their own pack copy. Back up the channel and rehearse
+the update on a copy first. Review the `reel pack update science-shorts` diff:
+for a Short already in progress, carry over only the Turbo `recognize.py`,
+the spelling comparison changes in `final_speech.py` and the removal of
+`transcribe.py` from `final` and `extract` `uses`. On Short-only packs retain
+the existing decoder call and entry point; replacing the entire file would
+require the newer format tools. Keep earlier stages and their tools intact.
+Run `reel check` before continuing. An older `recognize.py` cannot check Turbo.
+
+If you already prepared `small`, keep it and its runtime. Add Turbo in a
+separate revision directory. From the installed `science-shorts` pack directory,
+check the runtime versions and SHA-256 of all five files before running a video.
+Extra files, links and incomplete downloads block verification.
+
+```sh
+rev=0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf
+mkdir -p "$REEL_WHISPER_HOME/$rev"
+for file in config.json preprocessor_config.json tokenizer.json vocabulary.json model.bin; do
+  curl -fLSs "https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo/resolve/$rev/$file" \
+    -o "$REEL_WHISPER_HOME/$rev/$file" || break
+done
+"$REEL_WHISPER_HOME/runtime/bin/python" -I -B -- recognize.py --check
 ```
 
 Keep both environment variables exported when running Reel. Read only the
@@ -349,6 +374,14 @@ speech decoded from the MP4 with G2 before promotion and again when extracting
 review evidence. Missing, uncertain or different words block the run even when
 the subtitles are correct. Check the reported word against the recording;
 the local recognizer can reject a correct take.
+
+Each check transcribes the decoded audio once, without script or caption hints.
+Evidence keeps the words as heard. Comparison allows only the same-tone open
+/i/ spellings in a small set of lowercase two-syllable expressions in prose
+(e.g. `kĩ thuật` and `kỹ thuật`), not a general `i`/`y` substitution. The
+second syllable must match. Names, quoted text and measurements are not
+spelling variants. See [VNU's examples](https://ussh.vnu.edu.vn/vi/news/nhan-vat-su-kien/van-de-phan-biet-viet-i-ngan-va-y-dai-9119.html)
+and the [dictionary discussion of descriptive usage](https://vhds.baothanhhoa.vn/li-ti-la-tu-han-viet-hay-thuan-viet-28413.htm).
 
 An independent reviewer checks the contact sheets, timed speech and captions
 before G3. A blocking drawing defect goes back to the matching scene. Run

@@ -112,7 +112,7 @@ pipelines:
         executor: command
         command: [python3, -B, assemble.py]
         uses: [assemble.py, final_audio.py, audio_snapshot.py, final_speech.py,
-               recognize.py, transcribe.py, plan.py, check_citations.py, voice.py, video_format.py]
+               recognize.py, plan.py, check_citations.py, voice.py, video_format.py]
         params: [recording_sha256]
         needs: [timing, voice, script, subtitles]
         needs_collections: [clip]
@@ -124,7 +124,7 @@ pipelines:
         executor: command
         command: [python3, -B, final_speech.py]
         uses: [final_audio.py, audio_snapshot.py, final_speech.py,
-               recognize.py, transcribe.py, plan.py, check_citations.py, voice.py, video_format.py]
+               recognize.py, plan.py, check_citations.py, voice.py, video_format.py]
         needs: [final, script, subtitles]
         produces:
           evidence: {path: evidence, media: true}
@@ -251,7 +251,7 @@ pipelines:
         executor: command
         command: [python3, -B, assemble.py, --long]
         uses: [assemble.py, final_audio.py, audio_snapshot.py, final_speech.py, long_format.py,
-               recognize.py, transcribe.py, plan.py, check_citations.py, voice.py, video_format.py]
+               recognize.py, plan.py, check_citations.py, voice.py, video_format.py]
         params: [recording_sha256]
         needs: [timing, voice, script, subtitles]
         needs_collections: [clip]
@@ -263,7 +263,7 @@ pipelines:
         executor: command
         command: [python3, -B, final_speech.py, --long]
         uses: [final_audio.py, audio_snapshot.py, final_speech.py, long_format.py,
-               recognize.py, transcribe.py, plan.py, check_citations.py, voice.py, video_format.py]
+               recognize.py, plan.py, check_citations.py, voice.py, video_format.py]
         needs: [long-final, script, subtitles]
         produces:
           evidence: {path: evidence, media: true}

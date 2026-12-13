@@ -11,11 +11,59 @@ from typing import TypedDict
 from audio_snapshot import snapshot
 from check_citations import CLAIM
 from final_audio import decode_final
-from plan import NUMBER_WORDS, PUNCTUATION, matching_tokens, quantity_matches
+from plan import ENCLOSURES, NUMBER_WORDS, PUNCTUATION, MatchingText, matching_tokens, quantity_matches
 from video_format import VideoFormat, video_format
 
 # Only protects the following unit's case. These are not new numeric equivalences.
 NUMBER_ENDINGS = NUMBER_WORDS | set("mốt tư lăm ngàn triệu tỷ tỉ vạn chục nửa rưỡi bẩy".split())
+PROTECTED_PREFIXES = NUMBER_ENDINGS | {"hải", "mi", "ml"}
+ENCLOSURE_MARKS = set(ENCLOSURES) | set(ENCLOSURES.values()) | set("「」『』‹›")
+
+# VNU's open /i/ examples (see README). Only the first syllable varies;
+# the second is a lexical anchor, not another opportunity to substitute.
+SPELLINGS = {
+    ("hi", "hy", "vọng"),
+    ("kĩ", "kỹ", "thuật"),
+    ("lí", "lý", "luận"),
+    ("mĩ", "mỹ", "thuật"),
+    ("sĩ", "sỹ", "quan"),
+    ("li", "ly", "ti"),
+    ("lí", "lý", "nhí"),
+    ("ti", "ty", "hí"),
+}
+
+
+def _prose_anchor(text: MatchingText, index: int) -> str | None:
+    # Require running prose. An isolated pair, a label, or part of a longer
+    # enclosure or measurement (including hải lý and mi li) is ambiguous.
+    if index == 0 or index + 1 >= len(text.tokens):
+        return None
+    previous = text.tokens[index - 1].removesuffix(",")
+    if not previous.isalpha() or previous.lower() in PROTECTED_PREFIXES:
+        return None
+    if any(start <= index + 1 and index < stop for start, stop in text.enclosures):
+        return None
+    # Unpaired or unparsed marks (e.g. a quote before a Unicode ellipsis)
+    # leave the scope of a quotation uncertain. Do not guess.
+    if any(not ENCLOSURE_MARKS.isdisjoint(token) for token in text.tokens):
+        return None
+    for pos in range(index - 1, -1, -1):
+        token = text.tokens[pos]
+        if token.lower().rstrip(PUNCTUATION) in {"tên", "nhãn", "hiệu"}:
+            return None
+        if token.endswith((".", "!", "?", ";")):
+            break
+    return text.tokens[index + 1].rstrip(PUNCTUATION)
+
+
+def _same_spelling_variant(
+    script: MatchingText, script_index: int, transcript: MatchingText, heard_index: int
+) -> bool:
+    written, heard = script.tokens[script_index], transcript.tokens[heard_index]
+    anchor = _prose_anchor(script, script_index)
+    if not anchor or anchor != _prose_anchor(transcript, heard_index):
+        return False
+    return (written, heard, anchor) in SPELLINGS or (heard, written, anchor) in SPELLINGS
 
 
 class Heard(TypedDict):
@@ -76,7 +124,9 @@ def compare(expected: list[str], heard: list[str]) -> None:
                 raise ValueError(f"Misplaced G2 quantity at word {i + 1}.")
             row = end
         else:
-            if prose(word, after_number) != prose(transcript.tokens[row], after_number):
+            if prose(word, after_number) != prose(transcript.tokens[row], after_number) and (
+                after_number or i + 1 in spans or not _same_spelling_variant(script, i, transcript, row)
+            ):
                 raise ValueError(
                     f"G2 word {i + 1}: expected {expected[i]!r}, heard {heard[row]!r} at word {row + 1}."
                 )
