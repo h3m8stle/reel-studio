@@ -47,7 +47,7 @@ SCENE_STAGES = """
       - id: render
         executor: command
         command: [python3, -B, render.py]
-        uses: [render.py, raster.js, style.py, voice.py]
+        uses: [render.py, raster.js, scenes.py, style.py, voice.py]
         foreach: {artifact: render-list, format: json}
         produces:
           clip: {path: clip.mp4, media: true}
@@ -152,6 +152,75 @@ def decode(path, *filters):
         shell=False,
         cwd=path.parent,
     )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("caption", "  ", "caption"),
+        ("caption", 42, "caption"),
+        ("caption", "Nước\n ", "caption"),
+        ("caption", "Nước\tđá", "caption"),
+        ("caption", "Nước\u0085đá", "caption"),
+        ("layers", [], "1–160"),
+        ("layers", [["#ff0000", "M 0 0 L 10 10 Z"]] * 161, "1–160"),
+        ("layers", [["#zzzzzz", "M 0 0 L 10 10 Z"]], "#RRGGBB"),
+        ("layers", [["#ff0000", "M 0 0 L 10 10"]], "close"),
+        ("layers", [["#ff0000", "M 0 0" + " L 1 1" * 700 + " Z"]], "4096"),
+        ("duplicate", None, "Duplicate key"),
+    ],
+)
+def test_invalid_render_item_never_reaches_raster(channel, tmp_path, monkeypatch, field, value, message):
+    invoke("pack", "add", "science-shorts")
+    pack = channel / "packs/science-shorts"
+    data = {
+        "caption": "Nước",
+        "palette": "hook",
+        "frames": 3,
+        "on": 0,
+        "off": 3,
+        "layers": [["#abcdef", "M 0 0 L 10 10 Z"]],
+    }
+    if field == "duplicate":
+        payload = '{"caption":"other",' + json.dumps(data)[1:]
+    else:
+        data[field] = value
+        payload = json.dumps(data)
+    item = tmp_path / "item.json"
+    item.write_text('{"id":"scene-001","data":' + payload + "}")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    raster = tmp_path / "osascript"
+    raster.write_text('#!/bin/sh\ntouch "$REEL_STAGING/raster-called"\nexit 1\n')
+    raster.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("REEL_ITEM", str(item))
+    monkeypatch.setenv("REEL_STAGING", str(staging))
+    result = subprocess.run(
+        [sys.executable, "-B", "render.py"], cwd=pack, shell=False, capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert not (staging / "raster-called").exists()
+    assert not (staging / "clip.mp4").exists()
+
+
+def test_invalid_collected_layer_fails_without_clip_promotion(scenes):
+    video, _, pack = scenes
+    # Simulate a faulty collector handing the renderer invalid data after the drawing check.
+    with (pack / "scenes.py").open("a") as script:
+        script.write(
+            "\nif __name__ == '__main__' and sys.argv[1:] == ['collect']:\n"
+            "    output = Path(os.environ['REEL_STAGING'], 'render.json')\n"
+            "    items = json.loads(output.read_bytes())\n"
+            "    items[0]['data']['layers'] = []\n"
+            "    output.write_bytes(compact(items))\n"
+        )
+    approve_style(video)
+    error = invoke("tick", video.name, success=False)
+    assert "render[scene-001]" in error
+    assert "1–160" in error
+    assert not clip(video, 1).exists()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")

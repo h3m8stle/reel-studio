@@ -6,8 +6,10 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unicodedata import category
 
-from style import PALETTES
+from scenes import checked_layers
+from style import PALETTES, unique_object
 
 
 def verify(directory: Path, frames: int) -> None:
@@ -54,7 +56,16 @@ def verify(directory: Path, frames: int) -> None:
 
 
 def render() -> None:
-    scene = json.loads(Path(os.environ["REEL_ITEM"]).read_bytes())["data"]
+    scene = json.loads(Path(os.environ["REEL_ITEM"]).read_bytes(), object_pairs_hook=unique_object)["data"]
+    caption = scene["caption"]
+    if (
+        not isinstance(caption, str)
+        or caption.count("\n") > 1
+        or not all(line.strip() for line in caption.split("\n"))
+        or any(category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in caption if char != "\n")
+    ):
+        raise ValueError("Expected one or two nonempty caption lines without control characters.")
+    scene["layers"] = checked_layers(scene["layers"])
     frames, start_frame, end_frame = scene["frames"], scene["on"], scene["off"]
     if (
         not all(type(n) is int for n in (frames, start_frame, end_frame))
@@ -109,5 +120,5 @@ def render() -> None:
 if __name__ == "__main__":
     try:
         render()
-    except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.CalledProcessError) as error:
         sys.exit(f"Cannot render scene: {error}")

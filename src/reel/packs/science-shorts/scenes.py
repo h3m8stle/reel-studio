@@ -33,7 +33,10 @@ def compact(value: object) -> bytes:
 
 
 def drawing(path: Path) -> list[list[str]]:
-    layers = json.loads(path.read_text(encoding="utf-8"))
+    return checked_layers(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object))
+
+
+def checked_layers(layers: object) -> list[list[str]]:
     if not isinstance(layers, list) or not 1 <= len(layers) <= 160:
         raise ValueError("Expected 1–160 layers in drawing.json.")
     if len(compact(layers)) > DRAWING_BYTES:
