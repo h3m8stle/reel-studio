@@ -12,6 +12,7 @@ from audio_snapshot import snapshot
 from check_citations import CLAIM
 from final_audio import decode_final
 from plan import NUMBER_WORDS, PUNCTUATION, matching_tokens, quantity_matches
+from video_format import VideoFormat, video_format
 
 # Only protects the following unit's case. These are not new numeric equivalences.
 NUMBER_ENDINGS = NUMBER_WORDS | set("mốt tư lăm ngàn triệu tỷ tỉ vạn chục nửa rưỡi bẩy".split())
@@ -130,11 +131,17 @@ def recognize(wav: Path) -> str:
     return result.stdout.decode("utf-8")
 
 
-def verify_final(final: Path, script: Path, *, evidence: tuple[Path, Path] | None = None) -> None:
+def verify_final(
+    final: Path,
+    script: Path,
+    *,
+    max_seconds: int = VideoFormat.decoder_seconds,
+    evidence: tuple[Path, Path] | None = None,
+) -> None:
     """Maker: verify before promotion. Extractor: verify again and supply (subtitles, destination)."""
     with TemporaryDirectory(dir=os.environ["REEL_STAGING"]) as work, snapshot(final, Path(work)) as private:
         wav = Path(work, "decoded.wav")
-        duration_ms = decode_final(private, wav)
+        duration_ms = decode_final(private, wav, max_seconds=max_seconds)
         cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav), duration_ms)
         if evidence is not None:
             from reel.video_evidence import extract_evidence
@@ -148,9 +155,11 @@ def verify_final(final: Path, script: Path, *, evidence: tuple[Path, Path] | Non
 if __name__ == "__main__":
     inputs = json.loads(os.environ["REEL_INPUTS"])
     try:
+        profile = video_format(sys.argv[1:])
         verify_final(
-            Path(inputs["final"]),
+            Path(inputs[profile.final_key]),
             Path(inputs["script"]),
+            max_seconds=profile.decoder_seconds,
             evidence=(Path(inputs["subtitles"]), Path(os.environ["REEL_STAGING"], "evidence")),
         )
     except (OSError, ValueError, RuntimeError) as error:

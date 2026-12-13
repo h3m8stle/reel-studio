@@ -977,7 +977,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.getcwd())
-target = Path(json.loads(os.environ["REEL_INPUTS"])[sys.argv[1]])
+target = Path(json.loads(os.environ["REEL_INPUTS"])[sys.argv.pop()])
 original = target.with_name("original")
 alternate = target.with_name("alternate")
 open_file = Path.open

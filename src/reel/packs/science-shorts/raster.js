@@ -7,12 +7,12 @@ function color(hex, alpha = 1) {
         (rgb >> 16) / 255, ((rgb >> 8) & 255) / 255, (rgb & 255) / 255, alpha);
 }
 
-function layer(fill, shape) {
+function layer(fill, shape, layout) {
     const tokens = shape.split(' ');
     let i = 1;
     // The style board has its origin at top left; AppKit's bitmap is y-up.
     function point() {
-        return $.NSMakePoint(40 + Number(tokens[i++]), 1920 - 290 - Number(tokens[i++]));
+        return $.NSMakePoint(layout.art_x + Number(tokens[i++]), layout.height - layout.art_y - Number(tokens[i++]));
     }
     function cubicControl(p, q) {
         return $.NSMakePoint((p.x + 2 * q.x) / 3, (p.y + 2 * q.y) / 3);
@@ -43,7 +43,7 @@ function layer(fill, shape) {
     path.fill;
 }
 
-function caption(text) {
+function fitCaption(text, layout) {
     const lines = text.split('\n');
     function labels(size) {
         const attrs = $.NSMutableDictionary.dictionary;
@@ -53,35 +53,54 @@ function caption(text) {
     }
     let size = 68;
     let rows = labels(size);
-    while (rows.some(row => row.size.width > 896 || row.size.height > 90)) {
+    while (rows.some(row => row.size.width > layout.card_width - 64 || row.size.height > 90)) {
         if (--size < 20) throw Error('Caption does not fit');
         rows = labels(size);
     }
+    return {size, rows};
+}
+
+function caption(text, layout) {
+    const rows = fitCaption(text, layout).rows;
     color('#171340', 0.92).setFill;
-    $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(60, 304, 960, 236), 48, 48).fill;
+    const bottom = layout.height - layout.card_y - layout.card_height;
+    const card = $.NSMakeRect(layout.card_x, bottom, layout.card_width, layout.card_height);
+    $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius(card, layout.radius, layout.radius).fill;
     rows.forEach((row, index) => {
-        const center = 422 + ((rows.length - 1) / 2 - index) * 90;
-        const origin = $.NSMakePoint(540 - row.size.width / 2, center - row.size.height / 2);
+        const center = bottom + layout.card_height / 2 + ((rows.length - 1) / 2 - index) * 90;
+        const x = layout.card_x + (layout.card_width - row.size.width) / 2;
+        const origin = $.NSMakePoint(x, center - row.size.height / 2);
         row.text.drawAtPointWithAttributes(origin, row.attrs);
     });
 }
 
 function raster(scene, showCaption) {
+    const layout = scene.layout;
     const bitmap = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
-        null, 1080, 1920, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0);
+        null, layout.width, layout.height, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0);
     $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(bitmap));
     const gradient = $.NSGradient.alloc.initWithStartingColorEndingColor(color(scene.sky[0]), color(scene.sky[1]));
-    gradient.drawInRectAngle($.NSMakeRect(0, 0, 1080, 1920), -90);
+    gradient.drawInRectAngle($.NSMakeRect(0, 0, layout.width, layout.height), -90);
     color('#ffffff', 0.16).setFill;
-    $.NSBezierPath.bezierPathWithOvalInRect($.NSMakeRect(60, 650, 960, 960)).fill;
-    scene.layers.forEach(pair => layer(pair[0], pair[1]));
-    if (showCaption) caption(scene.caption);
+    const halo = $.NSMakeRect(layout.art_x + 20, layout.height - layout.art_y - 980, 960, 960);
+    $.NSBezierPath.bezierPathWithOvalInRect(halo).fill;
+    scene.layers.forEach(pair => layer(pair[0], pair[1], layout));
+    if (showCaption) caption(scene.caption, layout);
     const file = showCaption ? 'on.png' : 'off.png';
     const png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
     if (!png.writeToFileAtomically(file, true)) throw Error('Cannot save ' + file);
 }
 
-function run() {
+function run(args) {
+    if (args[0] === 'measure') {
+        const request = JSON.parse(args[1]);
+        const result = {};
+        for (const name of Object.keys(request.beats)) {
+            const fit = fitCaption(request.beats[name], request.layout);
+            result[name] = [fit.size, fit.rows.map(row => row.size.width)];
+        }
+        return JSON.stringify(result);
+    }
     const scene = JSON.parse(ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(
         'scene.json', $.NSUTF8StringEncoding, null)));
     // AppKit may cache the encoded representation of a bitmap after its first save.

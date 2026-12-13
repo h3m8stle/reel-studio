@@ -474,6 +474,17 @@ def test_native_clips_show_vietnamese_only_during_each_absolute_cue(scenes):
     directory = video / "control"
     directory.mkdir()
     item["data"]["sky"] = ["#2542bf", "#40d8ff"]
+    item["data"]["layout"] = {
+        "width": 1080,
+        "height": 1920,
+        "art_x": 40,
+        "art_y": 290,
+        "card_x": 60,
+        "card_y": 1380,
+        "card_width": 960,
+        "card_height": 236,
+        "radius": 48,
+    }
     raster = video.parents[1] / "packs/science-shorts/raster.js"
     crop = ["-vf", "crop=800:110:140:1444,format=gray", "-frames:v", "1"]
     actual = decode(clip(video, 1), "-ss", "0.5", *crop)

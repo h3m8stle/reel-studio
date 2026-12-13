@@ -3,11 +3,13 @@
 import json
 import os
 import re
+import subprocess
 import sys
 from hashlib import file_digest, sha256
 from html import escape
 from pathlib import Path
 
+from video_format import Layout, video_format
 from voice import verify_recording
 
 PALETTES = {
@@ -64,7 +66,19 @@ def drawings(contents: bytes) -> dict[str, str]:
     return pictures
 
 
-def render() -> None:
+def measure(beats: dict[str, str], canvas: Layout) -> dict[str, tuple[int, list[float]]]:
+    # Use the same AppKit font and fitting loop as the clip, including wide Vietnamese glyphs.
+    payload = json.dumps({"layout": canvas._asdict(), "beats": beats})
+    output = subprocess.check_output(
+        ["osascript", "-l", "JavaScript", "raster.js", "measure", payload],
+        cwd=Path.cwd(),
+        shell=False,
+    )
+    measurements: dict[str, tuple[int, list[float]]] = json.loads(output)
+    return measurements
+
+
+def render(canvas: Layout) -> None:
     inputs = {name: Path(path) for name, path in json.loads(os.environ["REEL_INPUTS"]).items()}
     # Bind the exact bytes rendered, even if an input is replaced and restored.
     art_bytes = inputs.pop("art").read_bytes()
@@ -77,23 +91,31 @@ def render() -> None:
             hashes[name] = file_digest(stream, "sha256").hexdigest()
     verify_recording(hashes["voice"])
     metadata = json.dumps(hashes, sort_keys=True)
+    width, height, art_x, art_y, card_x, card_y, card_width, card_height, radius = canvas
+    measured = measure(beats, canvas) if width > height else {}
     for name, (top, bottom) in PALETTES.items():
         lines = beats[name].splitlines()
         labels = []
-        size = min(68, 1280 // max(map(len, lines)))
+        if measured:
+            size, widths = measured[name]
+        else:
+            size = min(68, 1280 // max(map(len, lines)))
+        x = card_x + card_width // 2
+        card = f'x="{card_x}" y="{card_y}" width="{card_width}" height="{card_height}" rx="{radius}"'
         for index, line in enumerate(lines):
-            y = 1520 + 82 * index - 41 * (len(lines) - 1)
-            labels.append(f'<text x="540" y="{y}" font-size="{size}">{escape(line)}</text>')
+            y = card_y + card_height // 2 + 22 + 82 * index - 41 * (len(lines) - 1)
+            fit = f' textLength="{widths[index]}" lengthAdjust="spacingAndGlyphs"' if measured else ""
+            labels.append(f'<text x="{x}" y="{y}" font-size="{size}"{fit}>{escape(line)}</text>')
         frame = f'''<svg xmlns="http://www.w3.org/2000/svg"
-  width="1080" height="1920" viewBox="0 0 1080 1920">
+  width="{width}" height="{height}" viewBox="0 0 {width} {height}">
 <metadata>{metadata}</metadata>
 <defs><linearGradient id="sky" x2="0" y2="1">
 <stop stop-color="{top}"/><stop offset="1" stop-color="{bottom}"/>
 </linearGradient></defs>
-<rect width="1080" height="1920" fill="url(#sky)"/>
-<circle cx="540" cy="790" r="480" fill="white" opacity=".16"/>
-<g transform="translate(40 290)">{pictures[name]}</g>
-<rect x="60" y="1380" width="960" height="236" rx="48" fill="#171340" fill-opacity=".92"/>
+<rect width="{width}" height="{height}" fill="url(#sky)"/>
+<circle cx="{art_x + 500}" cy="{art_y + 500}" r="480" fill="white" opacity=".16"/>
+<g transform="translate({art_x} {art_y})">{pictures[name]}</g>
+<rect {card} fill="#171340" fill-opacity=".92"/>
 <g text-anchor="middle" fill="white" font-family="Arial, sans-serif" font-weight="bold">
 {"".join(labels)}
 </g>
@@ -110,7 +132,7 @@ if __name__ == "__main__":
             except IsADirectoryError:
                 sys.exit("Invalid art.json: expected a JSON file, not a directory.")
         else:
-            render()
-    except (OSError, ValueError) as error:
+            render(video_format(sys.argv[1:]).layout)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Cannot prepare style board: {error}", file=sys.stderr)
         sys.exit(2 if checking and isinstance(error, OSError) else 1)

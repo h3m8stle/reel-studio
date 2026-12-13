@@ -356,6 +356,38 @@ before G3. A blocking drawing defect goes back to the matching scene. Run
 Watch and listen to `videos/cold-glass/artifacts/final/final.mp4` in full:
 the sheets are samples, not a substitute for owner review.
 
+## Run a separate science Long
+
+Use a fresh channel with approved Vietnamese positioning that includes `long`.
+For a new channel, start with `reel init --pack science-shorts trial`, enter
+`trial` and complete G1. If the channel already has a pack copy, adding a
+pipeline to the kit does not change that copy. Back up before updating:
+shared media tools changed, so updating can make post-G2 Short stages stale.
+Keep the accepted Short channel on its existing copy during a Long trial.
+
+```sh
+reel check
+reel new dew --pipeline science-shorts.long --brief long-brief.md
+reel tick dew
+reel gate show dew g2
+```
+
+Use a separate brief, not a second output from a Short. Follow the Short
+instructions above for G2, the pinned local speech runtime, `recording_sha256`
+and `art_direction`. For Long, aim for three minutes and supply a PCM WAV of
+**150–209 seconds**. The upper bound leaves room for encoding. Review the three
+landscape boards at `style`: art on the left, Vietnamese captions on the right.
+After approval, run `reel tick dew`. To retry an exhausted scene after fixing
+the cause, use `reel tick dew --retry-item 'render[scene-002]'`.
+
+Run `reel gate show dew g3` and watch `videos/dew/artifacts/final/final.mp4`.
+The Long is 1920×1080 at 30 fps. Its blocking checks require MP4, 16:9,
+150–210 seconds inclusive, audio and the same audio quality as Short. The
+same decoded speech comparison and independent review apply; inspect all
+numbered contact sheets, not just the first. Channel checks target artifact
+keys: use `artifact: long-final` for Long, not `artifact: final` (Short).
+Declare a check for each key if both formats need it.
+
 ## Media artifacts
 
 Set `media: true` on every artifact produced by a media stage. Keep scripts and

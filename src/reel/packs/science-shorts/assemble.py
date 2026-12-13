@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from audio_snapshot import snapshot
 from final_audio import normalize_voice
 from final_speech import verify_final
+from video_format import VideoFormat, video_format
 
 
 def prepare_clips(directory: Path, timing: Path, manifest: Path) -> int:
@@ -37,7 +38,7 @@ def prepare_clips(directory: Path, timing: Path, manifest: Path) -> int:
     return total
 
 
-def verify_frames(directory: Path, expected: int) -> None:
+def verify_frames(directory: Path, expected: int, profile: VideoFormat) -> None:
     # Decode every frame: neither a packet count nor an MP4 header proves playback.
     result = subprocess.run(
         [
@@ -48,7 +49,7 @@ def verify_frames(directory: Path, expected: int) -> None:
             "v:0",
             "-show_frames",
             "-show_entries",
-            "stream=time_base:frame=pts",
+            "stream=time_base,width,height:frame=pts,width,height",
             "-of",
             "json",
             "final.mp4",
@@ -60,6 +61,14 @@ def verify_frames(directory: Path, expected: int) -> None:
     )
     probe = json.loads(result.stdout)
     frames = probe["frames"]
+    if profile.name == "Long":
+        width, height = profile.layout.width, profile.layout.height
+
+        def wrong_size(data: dict[str, int]) -> bool:
+            return (data["width"], data["height"]) != (width, height)
+
+        if wrong_size(probe["streams"][0]) or any(map(wrong_size, frames)):
+            raise ValueError(f"Expected {width}×{height} throughout the final.")
     if (
         result.stderr
         or probe["streams"][0]["time_base"] != "1/30"
@@ -69,7 +78,7 @@ def verify_frames(directory: Path, expected: int) -> None:
         raise ValueError(f"Expected {expected} decoded frames at 30 fps without gaps.")
 
 
-def assemble() -> None:
+def assemble(profile: VideoFormat) -> None:
     inputs = json.loads(os.environ["REEL_INPUTS"])
     manifest = Path(json.loads(os.environ["REEL_COLLECTIONS"])["clip"])
     staging = Path(os.environ["REEL_STAGING"])
@@ -89,14 +98,15 @@ def assemble() -> None:
             shell=False,
             check=True,
         )
-        verify_frames(directory, frames)
+        verify_frames(directory, frames, profile)
         final = directory / "final.mp4"
-        verify_final(final, Path(inputs["script"]))
+        verify_final(final, Path(inputs["script"]), max_seconds=profile.decoder_seconds)
         final.replace(staging / "final.mp4")
 
 
 if __name__ == "__main__":
+    profile = video_format(sys.argv[1:])
     try:
-        assemble()
+        assemble(profile)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Cannot assemble Short: {error}")
+        sys.exit(f"Cannot assemble {profile.name}: {error}")

@@ -16,10 +16,10 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 from audio_snapshot import snapshot
+from video_format import VideoFormat, video_format
 from voice import verify_recording
 
 RATE = 48_000
-MAX_SECONDS = 91  # The pinned voice is at most 90 seconds; allow container and AAC padding.
 SILENCE = int(2**31 * 10 ** (-45 / 20))
 NORMALIZE = "loudnorm=I=-12:TP=-2:LRA=11:dual_mono=false"
 # Tame speech transients before both passes; never compress the MP4 being checked.
@@ -210,7 +210,7 @@ def _movie_duration(final: Path) -> float:
         return int(duration) / int(scale)
 
 
-def _presentation_samples(final: Path) -> tuple[int, int]:
+def _presentation_samples(final: Path, max_seconds: int) -> tuple[int, int]:
     movie_duration = _movie_duration(final)
     result = _run(
         [
@@ -248,8 +248,8 @@ def _presentation_samples(final: Path) -> tuple[int, int]:
     except (KeyError, TypeError, ValueError) as error:
         raise RuntimeError("FFprobe did not report the MP4 presentation timeline.") from error
     end = max(movie_duration, format_end, audio_end)
-    if not math.isfinite(format_end) or not 0 < audio_end <= end <= MAX_SECONDS:
-        raise ValueError("Expected a finite MP4 audio presentation of at most 91 seconds.")
+    if not math.isfinite(format_end) or not 0 < audio_end <= end <= max_seconds:
+        raise ValueError(f"Expected a finite MP4 audio presentation of at most {max_seconds} seconds.")
     return round(end * RATE), round(audio_end * RATE)
 
 
@@ -293,9 +293,9 @@ def _check_silence(wav: Path, samples: int) -> None:
         raise ValueError(f"Trailing silence lasts {run / RATE:.3f}s at -45 dBFS.")
 
 
-def _decode(final: Path, wav: Path) -> tuple[int, float, float]:
+def _decode(final: Path, wav: Path, max_seconds: int) -> tuple[int, float, float]:
     final, wav = final.absolute(), wav.absolute()
-    samples, audio_end = _presentation_samples(final)
+    samples, audio_end = _presentation_samples(final, max_seconds)
     if not audio_end:
         raise ValueError("No audio presentation in the MP4.")
     # Align decoded samples to the movie clock, trim codec padding, then fill the trailing gap.
@@ -337,9 +337,9 @@ def _decode(final: Path, wav: Path) -> tuple[int, float, float]:
     return round(samples * 1000 / RATE), loudness, peak
 
 
-def decode_final(final: Path, wav: Path) -> int:
+def decode_final(final: Path, wav: Path, *, max_seconds: int = VideoFormat.decoder_seconds) -> int:
     """Validate a private MP4 snapshot and write its presented PCM for recognition."""
-    duration_ms, _, _ = _decode(final, wav)
+    duration_ms, _, _ = _decode(final, wav, max_seconds)
     return duration_ms
 
 
@@ -348,7 +348,8 @@ def _main() -> int:
         with TemporaryDirectory() as scratch:
             directory = Path(scratch)
             with snapshot(Path(os.environ["REEL_ARTIFACT"]), directory) as private:
-                _, loudness, peak = _decode(private, directory / "decoded.wav")
+                limit = video_format(sys.argv[1:]).decoder_seconds
+                _, loudness, peak = _decode(private, directory / "decoded.wav", limit)
                 print(f"Final audio: {loudness:g} LUFS, {peak:g} dBTP.")
     except ValueError as error:
         print(f"Final audio rejected: {error}", file=sys.stderr)
