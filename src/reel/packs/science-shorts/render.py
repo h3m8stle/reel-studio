@@ -1,0 +1,110 @@
+"""Rasterize one checked drawing, encode its silent clip and verify the closed file."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from style import PALETTES
+
+
+def verify(directory: Path, frames: int) -> None:
+    probe = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", "clip.mp4"], cwd=directory, shell=False
+    )
+    (stream,) = json.loads(probe)["streams"]
+    expected = {
+        "codec_name": "h264",
+        "width": 1080,
+        "height": 1920,
+        "pix_fmt": "yuv420p",
+        "avg_frame_rate": "30/1",
+    }
+    if any(stream[key] != value for key, value in expected.items()):
+        raise ValueError("Expected a silent 1080×1920 H.264 clip at 30 fps.")
+    # Count decoded frames, not the container's declared sample count.
+    progress = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "explode",
+            "-i",
+            "clip.mp4",
+            "-progress",
+            "pipe:1",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "null",
+            "-",
+        ],
+        cwd=directory,
+        shell=False,
+        text=True,
+    )
+    counts = [line for line in progress.splitlines() if line.startswith("frame=")]
+    if not counts or counts[-1] != f"frame={frames}":
+        raise ValueError(f"Expected {frames} decoded frames.")
+
+
+def render() -> None:
+    scene = json.loads(Path(os.environ["REEL_ITEM"]).read_bytes())["data"]
+    frames, on, off = scene["frames"], scene["on"], scene["off"]
+    if not all(type(n) is int for n in (frames, on, off)) or not 0 <= on < off <= frames:
+        raise ValueError("Invalid frame interval.")
+    staging = Path(os.environ["REEL_STAGING"])
+    with TemporaryDirectory(dir=staging) as scratch:
+        directory = Path(scratch)
+        scene["sky"] = PALETTES[scene["palette"]]
+        (directory / "scene.json").write_text(json.dumps(scene), encoding="utf-8")
+        subprocess.run(
+            ["osascript", "-l", "JavaScript", str(Path.cwd() / "raster.js")],
+            cwd=directory,
+            shell=False,
+            check=True,
+        )
+        still = ["-loop", "1", "-framerate", "30", "-i"]
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                *still,
+                "off.png",
+                *still,
+                "on.png",
+                "-filter_complex",
+                f"overlay=enable='between(n,{on},{off - 1})'",
+                "-frames:v",
+                str(frames),
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "veryfast",
+                "-movflags",
+                "+faststart",
+                "clip.mp4",
+            ],
+            cwd=directory,
+            shell=False,
+            check=True,
+        )
+        verify(directory, frames)
+        (directory / "clip.mp4").replace(staging / "clip.mp4")
+
+
+if __name__ == "__main__":
+    try:
+        render()
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Cannot render scene: {error}")
