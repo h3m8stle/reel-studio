@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 import click
 from click.core import Context
@@ -9,9 +10,20 @@ from reel.cross_review import describe_cross_review
 from reel.gates import GateReview, gate_text_artifacts
 from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
-from reel.positioning import approve_g1, read_active_g1_revision, read_g1_draft
+from reel.positioning import read_active_g1_revision, read_g1_draft
 from reel.upgrade import upgrade_video
-from reel.video import decide_gate, new_video, show_gate, switch_video_g1, tick_video, video_status
+from reel.video import (
+    apply_channel_g1,
+    boundary_review_status,
+    decide_gate,
+    handoff_video,
+    new_video,
+    review_boundary_videos,
+    show_gate,
+    switch_video_g1,
+    tick_video,
+    video_status,
+)
 
 
 class ReelGroup(click.Group):
@@ -57,23 +69,74 @@ def show_g1() -> None:
 @g1.command("approve")
 @click.argument("revision")
 @click.option("--by", "owner", required=True, help="Name of the channel owner approving this revision.")
-def approve_positioning(revision: str, owner: str) -> None:
+@click.option("--tightens-boundary-from", help="Confirm a tightening against this active G1 revision.")
+def approve_positioning(revision: str, owner: str, tightens_boundary_from: str | None) -> None:
     """Approve the reviewed revision and apply it to new videos."""
-    approve_g1(find_channel(), revision, owner)
+    review = apply_channel_g1(find_channel(), revision, owner, tightens_from=tightens_boundary_from)
     click.echo(f"Approved and applied G1 revision {revision}.")
+    if review is not None:
+        click.echo(f"Boundary review {review.id}: {len(review.videos)} videos. Run reel g1 review.")
+        for name in review.videos.values():
+            click.echo(f"{name}: pending")
 
 
 @g1.command("switch")
 @click.argument("video")
 @click.argument("revision")
 @click.option("--return-to", help="Affected gate; defaults to the first gate before any approval.")
-def switch_positioning(video: str, revision: str, return_to: str | None) -> None:
+@click.option("--review", "review_id", help="Resolve a hold in this G1 boundary review.")
+def switch_positioning(video: str, revision: str, return_to: str | None, review_id: str | None) -> None:
     """Switch one video to another approved G1 revision."""
-    gate = switch_video_g1(find_channel(), video, revision, return_to)
+    gate = switch_video_g1(find_channel(), video, revision, return_to, review_id=review_id)
     if gate is None:
         click.echo(f"Video {video!r} already uses G1 revision {revision}.")
     else:
         click.echo(f"Switched {video!r} to G1 revision {revision}; returning to gate {gate!r}.")
+
+
+@g1.group("review", invoke_without_command=True)
+@click.pass_context
+def g1_review(ctx: Context) -> None:
+    """Show or decide the current tightening review."""
+    if ctx.invoked_subcommand is not None:
+        return
+    review, videos = boundary_review_status(find_channel())
+    if review is None:
+        click.echo("No G1 boundary review.")
+        return
+    click.echo(f"Boundary review: {review.id}")
+    click.echo(f"Tightening target: {review.target}")
+    for name, status in videos:
+        click.echo(f"{name}: {status}")
+
+
+def _review_videos(review: str, videos: tuple[str, ...], *, hold: bool) -> None:
+    decision: Literal["held", "continued"] = "held" if hold else "continued"
+    failed = False
+    for name, error in review_boundary_videos(find_channel(), review, videos, decision):
+        if error is not None:
+            show_warning(error)
+            failed = True
+        else:
+            click.echo(f"{name}: {decision}")
+    if failed:
+        raise ReelError("Some boundary review decisions could not be recorded.")
+
+
+@g1_review.command("continue")
+@click.argument("review")
+@click.argument("videos", nargs=-1, required=True)
+def continue_boundary(review: str, videos: tuple[str, ...]) -> None:
+    """Clear unaffected videos without changing their pinned G1."""
+    _review_videos(review, videos, hold=False)
+
+
+@g1_review.command("hold")
+@click.argument("review")
+@click.argument("videos", nargs=-1, required=True)
+def hold_boundary(review: str, videos: tuple[str, ...]) -> None:
+    """Keep affected videos blocked until they adopt the tightening."""
+    _review_videos(review, videos, hold=True)
 
 
 @main.group()
@@ -131,6 +194,14 @@ def new(video: str, pipeline: str, brief: Path) -> None:
     """Start a video by copying its brief into the channel."""
     new_video(find_channel(), video, pipeline, brief)
     click.echo(f"Created video {video!r} using {pipeline}.")
+
+
+@main.command()
+@click.argument("video")
+def handoff(video: str) -> None:
+    """Record the exact approved final for handoff."""
+    receipt = handoff_video(find_channel(), video)
+    click.echo(f"Handed off {video!r}: {receipt.path} (SHA-256 {receipt.sha256}).")
 
 
 @main.command()

@@ -40,14 +40,29 @@ trust model of [ADR-0002](0002-no-sandbox.md).
 Store the exact approved bytes in `g1/revisions/<revision>.yaml`. Store the
 approval in `g1/approvals/<revision>.json` with `revision`, `approved_by`, and
 `approved_at` with a UTC offset of zero (`Z` or `+00:00`). Save the snapshot and
-approval before atomically replacing `g1/active` with the 64-character lowercase
-hash and a newline. Reel owns this file. Keeping the pointer outside
-`channel.yaml` preserves settings saved by an editor during approval. Keep earlier
-snapshots and approvals. Repeating the same approval reuses its original record.
+approval before atomically replacing `g1/active`. Reel owns this file. Keeping the
+active record outside `channel.yaml` preserves settings saved by an editor
+during approval. Keep earlier snapshots and approvals. Repeating the same
+approval reuses its original record.
 
-`reel new` reads the active revision once, verifies its approval record and the
-snapshot's digest and schema, then writes `g1_revision` into the new video's
-`state.json` as part of the existing transactional creation. Failure leaves no
-video directory. Keep `schema_version: 1` because the new reader can load existing
-state without a migration. Treat a missing field as an unrecorded revision for
-pre-G1 videos. The current writer always records a revision for new videos.
+An application that tightens a mandatory boundary records the newly active
+revision and the existing unhanded videos in one replacement of `g1/active`.
+An ordinary application preserves that boundary review, and a second tightening
+cannot replace it until its present videos have been cleared or reopened at
+their affected gate. Reel also reads the original hash-only pointer for channels
+that have not recorded a boundary review.
+
+A video's name can be reused after archival. Match review membership by the
+video ID saved at creation, not by name. Assign older videos an ID under their
+video lock before first enrollment. For absent videos, retain the last cohort
+they joined. Each decision records both the review in which it was made and
+the cohort it covers. A restored video with an unanswered review or hold must
+resolve it against the latest tightening; a prior clearance covers only the
+cohort it settled. No decision or handoff transfers to a same-name replacement.
+
+`reel new` verifies the active revision's approval and the snapshot's digest and
+schema, then pins the revision active when the video directory is published.
+Failure leaves no video directory. Keep `schema_version: 1` because the new
+reader can load existing state without a migration. Treat a missing field as
+an unrecorded revision for pre-G1 videos. The current writer always records a
+revision for new videos.

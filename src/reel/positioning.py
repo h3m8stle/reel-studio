@@ -1,16 +1,18 @@
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from fcntl import LOCK_EX, flock
+from fcntl import LOCK_EX, LOCK_SH, flock
 from hashlib import sha256
 from json import loads
-from os import O_DIRECTORY, O_RDONLY, close
-from os import open as open_fd
+from os import close
 from pathlib import Path
 from typing import Annotated, Literal, Self
+from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
-from reel.channel import G1Revision, ReelError, channel_path, independent_file
+from reel.channel import G1Revision, Name, ReelError, channel_path, independent_file, open_directory_nofollow
 from reel.pipeline import Config, StrictModel
 from reel.stage_environment import require_outside_stage
 from reel.storage import write_atomically
@@ -74,6 +76,19 @@ class Approval(StrictModel):
     approved_at: AwareDatetime
 
 
+class BoundaryReview(StrictModel):
+    id: UUID
+    baseline: G1Revision
+    target: G1Revision
+    videos: dict[UUID, Name]
+    absent: dict[UUID, UUID]
+
+
+class ActiveG1(StrictModel):
+    revision: G1Revision
+    boundary_review: BoundaryReview | None = None
+
+
 @dataclass(frozen=True)
 class G1Draft:
     contents: bytes
@@ -104,16 +119,37 @@ def active_revision_path(root: Path) -> Path:
     return independent_file(directory / "active", "Active G1 revision")
 
 
-def read_active_g1_revision(root: Path) -> G1Revision | None:
+def read_active_g1(root: Path) -> ActiveG1 | None:
     path = active_revision_path(root)
     try:
         contents = path.read_bytes()
     except FileNotFoundError:
         return None
     try:
-        return G1_REVISION_ADAPTER.validate_python(contents.decode("ascii").removesuffix("\n"))
+        if contents.startswith(b"{"):
+            return ActiveG1.model_validate_json(contents)
+        revision = G1_REVISION_ADAPTER.validate_python(contents.decode("ascii").removesuffix("\n"))
+        return ActiveG1(revision=revision)
     except (UnicodeDecodeError, ValidationError) as error:
-        raise ReelError(f"Invalid active G1 revision in {path}. Expected a SHA-256 hash.") from error
+        raise ReelError(
+            f"Invalid active G1 revision in {path}. Expected a SHA-256 hash or G1 record."
+        ) from error
+
+
+def read_active_g1_revision(root: Path) -> G1Revision | None:
+    active = read_active_g1(root)
+    return active.revision if active else None
+
+
+@contextmanager
+def positioning_lock(root: Path, *, exclusive: bool = False) -> Iterator[None]:
+    """Order G1 applications against approvals, new videos, and handoff commits."""
+    fd = open_directory_nofollow(root, "Channel directory")
+    try:
+        flock(fd, LOCK_EX if exclusive else LOCK_SH)
+        yield
+    finally:
+        close(fd)
 
 
 def verify_approval(path: Path, revision: G1Revision) -> None:
@@ -161,7 +197,14 @@ def read_approved_positioning(root: Path, revision: G1Revision) -> str:
     return contents.decode("utf-8")
 
 
-def approve_g1(root: Path, revision: str, owner: str) -> None:
+def approve_g1(
+    root: Path,
+    revision: str,
+    owner: str,
+    *,
+    tightens_from: str | None,
+    review_cohort: Callable[[BoundaryReview | None], tuple[dict[UUID, Name], dict[UUID, UUID]]],
+) -> BoundaryReview | None:
     require_outside_stage("G1 cannot be approved")
     owner = owner.strip()
     if not owner:
@@ -170,32 +213,45 @@ def approve_g1(root: Path, revision: str, owner: str) -> None:
         raise ReelError("Enter the approving owner name without surrounding angle brackets (< and >).")
 
     positioning = channel_path(root, root / "g1")
-    # Lock the directory so concurrent approvals cannot replace each other's records.
-    try:
-        lock = open_fd(positioning, O_RDONLY | O_DIRECTORY)
-    except FileNotFoundError as error:
-        raise ReelError(MISSING_DRAFT) from error
-    try:
-        flock(lock, LOCK_EX)
+    with positioning_lock(root, exclusive=True):
         draft = read_g1_draft(root)
         if draft.revision != revision:
             raise ReelError("G1 draft does not match the requested revision. Run reel g1 show again.")
 
         active_path = active_revision_path(root)
+        active = read_active_g1(root)
+        previous_review = active.boundary_review if active else None
+        review = previous_review
+        if tightens_from is not None:
+            if active is None or active.revision != tightens_from:
+                raise ReelError(
+                    "The tightening baseline does not match the active G1. Run reel g1 show again."
+                )
+            if revision == active.revision:
+                raise ReelError("A tightening must apply a different G1 revision.")
         snapshot = snapshot_path(root, revision)
         approval_path = channel_path(root, positioning / "approvals" / f"{revision}.json")
+        has_snapshot = snapshot.exists()
+        has_approval = approval_path.exists()
+        if has_snapshot and snapshot.read_bytes() != draft.contents:
+            raise ReelError(f"G1 snapshot has been modified: {snapshot}.")
+        if has_approval:
+            verify_approval(approval_path, revision)
         snapshot.parent.mkdir(exist_ok=True)
         approval_path.parent.mkdir(exist_ok=True)
-        if snapshot.exists():
-            if snapshot.read_bytes() != draft.contents:
-                raise ReelError(f"G1 snapshot has been modified: {snapshot}.")
-        else:
+        if tightens_from is not None:
+            videos, absent = review_cohort(previous_review)
+            review = BoundaryReview(
+                id=uuid4(), baseline=tightens_from, target=revision, videos=videos, absent=absent
+            )
+        if not has_snapshot:
             write_atomically(snapshot, draft.contents)
-        if approval_path.exists():
-            verify_approval(approval_path, revision)
-        else:
+        if not has_approval:
             approval = Approval(revision=revision, approved_by=owner, approved_at=datetime.now(UTC))
             write_atomically(approval_path, (approval.model_dump_json(indent=2) + "\n").encode("utf-8"))
-        write_atomically(active_path, (revision + "\n").encode("ascii"))
-    finally:
-        close(lock)
+        if review is None:
+            contents = revision
+        else:
+            contents = ActiveG1(revision=revision, boundary_review=review).model_dump_json(indent=2)
+        write_atomically(active_path, (contents + "\n").encode("utf-8"))
+        return review if tightens_from is not None else None

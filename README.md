@@ -62,6 +62,40 @@ approvals and valid artifacts are unchanged; `reel tick` uses the new
 positioning for any work it needs to run. The video state retains the previous
 G1 pin and the approvals that were reopened.
 
+When applying a G1 revision that tightens a mandatory boundary, confirm the
+active baseline shown by `reel g1 show`:
+
+```bash
+reel g1 approve TARGET --by "Channel Owner" --tightens-boundary-from ACTIVE
+reel g1 review
+reel g1 review continue REVIEW_ID UNAFFECTED_VIDEO [OTHER_VIDEO ...]
+reel g1 review hold REVIEW_ID AFFECTED_VIDEO
+reel g1 switch AFFECTED_VIDEO TARGET --return-to GATE --review REVIEW_ID
+```
+
+Reel lists all videos that existed and had not been handed off, even if their
+G3 was already approved. Pending and held videos cannot receive another approval
+or handoff. Running stages can finish. Clearing a video keeps its pin and valid
+artifacts. A hold requires a recorded G1 pin and a gate that can be reopened.
+Use `--return-to g2` when the script needs changes or `--return-to g3` when
+only the final needs changes. The switch saves the decision
+and opens the selected gate for fresh approval. A batch saves each decision
+separately; retry the same batch if a video was busy. Finish one tightening
+review before opening another. A video moved out of the channel does not block
+a later tightening. On return, an undecided video needs a decision in the
+latest review and a held video still needs a switch against its target.
+Reusing a name does not transfer review decisions between videos.
+The target pin stays locked until the reopened gate is
+approved. If another hold requires a new switch first, Reel uses the newer
+target and reopens the earliest gate still required. Ordinary G1 applications
+do not clear an open review.
+
+Run `reel handoff VIDEO` after approving G3. The pipeline must declare `gate: g3`
+on its final production stage with one media file. Reel verifies the current
+G3 approval and the file's SHA-256 without rerunning checks. It records the
+handoff in the video's `state.json`; repeating handoff for the same final does
+not replace that receipt. Handoff does not upload or publish the file.
+
 Each pack declares named pipelines in `pack.yaml`. The CLI qualifies a pipeline
 name with its pack, as in `demo.text`. A `command` stage declares its argument list,
 any pack files it `uses`, the named artifacts it `needs` and the artifacts it

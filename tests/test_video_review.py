@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 from pipeline_helpers import approve_positioning, replacement_positioning, set_max_retries, start_video
+from test_boundary_review import tighten
 from test_cross_review import reviewer_stage, write_pack
 from test_media import approve, git, invoke
 
@@ -158,7 +159,9 @@ def test_invalid_video_defect_is_not_promoted(tmp_path, channel, video_review, b
     assert not (channel / "videos/rain/artifacts/check-script/review.json").exists()
 
 
-def test_video_review_repairs_only_targeted_scene(tmp_path, channel, video_review):
+def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
+    tmp_path, channel, video_review, monkeypatch
+):
     stages, adapter = video_review
     reviewer, maker, _ = stages
     reviewer["rubric"]["targets"] = ["scene", "final"]
@@ -218,6 +221,29 @@ def test_video_review_repairs_only_targeted_scene(tmp_path, channel, video_revie
     shown = runner.invoke(main, ["gate", "show", "rain", "g3"])
     assert "Review rounds: 1/4, reviews: 2/5, agent runs: 2/12" in shown.output
     assert "Cross-review: clear" in shown.output
+
+    approve(runner, "g3")
+    state = channel / "videos/rain/state.json"
+    approved = state.read_bytes()
+    replace = Path.replace
+
+    def interrupt(path, destination):
+        if destination == state:
+            raise KeyboardInterrupt
+        return replace(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        interrupted = runner.invoke(main, ["handoff", "rain"])
+        assert interrupted.exit_code == 1, interrupted.output
+        assert "Aborted!" in interrupted.output
+    assert state.read_bytes() == approved
+    invoke(runner, "handoff", "rain")
+    receipt = json.loads(state.read_bytes())["handoff"]
+    assert receipt["g3_revision"] == json.loads(approved)["gates"]["g3"]["approved_revision"]
+    assert receipt["path"] == "artifacts/final/final.mp4"
+    assert len(adapter.calls) == 2
+    assert count.read_text().splitlines() == ["one", "two", "two"]
 
 
 def test_g3_requires_a_new_approval_when_final_or_its_evidence_changes(tmp_path, channel, video_review):
@@ -451,8 +477,11 @@ def test_run_cap_stays_visible_if_foreach_repair_cannot_finish(tmp_path, channel
     assert len(adapter.calls) == 2
 
 
+@pytest.mark.parametrize("same_pin", [False, True])
 @pytest.mark.parametrize("foreach", [False, True])
-def test_g1_switch_returns_to_g2_before_a_stopped_g3_repair(tmp_path, channel, video_review, foreach):
+def test_g1_switch_returns_to_g2_before_a_stopped_g3_repair(
+    tmp_path, channel, video_review, foreach, same_pin
+):
     stages, adapter = video_review
     reviewer, final, _ = stages
     target = "scene[one]" if foreach else "scene"
@@ -527,8 +556,14 @@ def test_g1_switch_returns_to_g2_before_a_stopped_g3_repair(tmp_path, channel, v
     old_g3_ticket = g3.split("Revision: ", 1)[1].splitlines()[0]
 
     script_rubric.write_text("Review the script's accuracy.\n")
+    original = (channel / "g1/positioning.yaml").read_text()
     revision = approve_positioning(channel, runner, replacement_positioning(channel))
-    invoke(runner, "g1", "switch", "rain", revision, "--return-to", "g2")
+    if same_pin:
+        revision, review_id, _ = tighten(channel, runner, baseline=revision, dossier=original)
+        invoke(runner, "g1", "review", "hold", review_id, "rain")
+        invoke(runner, "g1", "switch", "rain", revision, "--return-to", "g2", "--review", review_id)
+    else:
+        invoke(runner, "g1", "switch", "rain", revision, "--return-to", "g2")
     assert "g2 (script): upcoming" in invoke(runner, "status", "rain")
     assert "g3 (final): upcoming" in invoke(runner, "gate", "show", "rain", "g3")
     refused = runner.invoke(
