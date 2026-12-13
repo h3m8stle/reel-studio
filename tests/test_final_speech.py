@@ -10,7 +10,6 @@ import yaml
 from click.testing import CliRunner
 from test_cross_review import reviewer_stage
 from test_science_shorts import ShortAdapter, seed_recording
-from test_video_review import VideoReviewer
 
 from reel.agents import AGENT_ADAPTERS
 from reel.cli import main
@@ -180,7 +179,7 @@ def audio_channel(channel, tmp_path, monkeypatch):
     stages = graph["pipelines"]["short"]["stages"]
     # Keep the real G2 and take import; substitute a tiny video maker for the rest.
     del stages[next(i for i, stage in enumerate(stages) if stage["id"] == "plan") :]
-    del graph["checks"]["art-shapes"]
+    graph["checks"] = {"script-citations": graph["checks"]["script-citations"]}
     (pack / "make.py").write_text(MAKER)
     (pack / "captions.srt").write_text("1\n00:00:00,000 --> 00:00:02,100\nRót 2 mL.\n")
     judge = reviewer_stage()
@@ -225,21 +224,18 @@ def audio_channel(channel, tmp_path, monkeypatch):
     )
     manifest.write_text(yaml.safe_dump(graph))
     adapter = ShortAdapter()
-    adapter.reads_images = True
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
     brief = tmp_path / "brief.md"
     brief.write_text("Measure water.")
     invoke("check")
     invoke("new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief))
     _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, "Rót 2 mL. [C1]")
-    judge_adapter = VideoReviewer()
-    monkeypatch.setitem(AGENT_ADAPTERS, "codex", judge_adapter)
     runtime = tmp_path / "runtime/bin/python"
     runtime.parent.mkdir(parents=True)
     runtime.write_text(RUNTIME)
     runtime.chmod(0o755)
     monkeypatch.setenv("REEL_WHISPER_HOME", str(tmp_path))
-    return video, judge_adapter, pack
+    return video, adapter.judge, pack
 
 
 def take(tmp_path, video, hz):

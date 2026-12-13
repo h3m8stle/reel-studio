@@ -253,11 +253,16 @@ At G2, read the narration and follow the links before deciding on the script.
 
 ### Preview Vietnamese narration and style after G2
 
-Use a **new** Short for this pipeline. Keep existing G2-only channels on
-their installed pack until the integrated scene pipeline is available:
-`reel upgrade` requires an appended `foreach` stage.
+For an approved G2-only Short, back up the channel and keep its original pack.
+Append the new stages, checks and files without replacing the original stage
+definitions, prompts or tools. Run `reel check` and `reel upgrade cold-glass`
+before adding the parameters below. To roll back before doing any new work,
+restore the original pack first, then run `reel upgrade cold-glass --rollback`.
+After work starts, restore the pre-upgrade snapshot instead.
 
-Prepare Python 3.12 on `PATH` as `python3`, Codex and an isolated local speech
+Activate the Python 3.12 virtual environment with Reel installed: the pack's
+`python3` on `PATH` must be able to import `reel.video_evidence`. On macOS,
+install FFmpeg with libx264 and ffprobe. Prepare Codex and an isolated local speech
 runtime once per machine. The following commands explicitly download the
 multilingual `small` checkpoint, not `small.en`. The decoder pin avoids an
 incompatible change in PyAV 19. `tick` never installs or downloads models.
@@ -328,7 +333,28 @@ Under `videos/cold-glass/artifacts/`:
   again, put illustration corrections in `art_direction`, or replace the take
   and its digest for voice corrections. Rejection alone reruns the gated
   compositor, not the upstream illustrator or recording import.
-  Production stops at `style`; this preview does not render scenes or a final.
+
+### Render the Short and inspect G3
+
+After the owner approves `style`, run `reel tick cold-glass`. If a sample
+was edited by hand, regenerate it from the declared artwork and review the
+new style revision. Codex draws each scene against the verified samples.
+AppKit and FFmpeg render silent 1080×1920 clips at 30 fps with burned-in
+Vietnamese captions. After an interruption, tick again. For an exhausted item,
+fix the cause and use `reel tick cold-glass --retry-item 'render[scene-002]'`.
+
+The final MP4 must be 9:16, at most 90 seconds, with one voice track at
+−12 ±1 LUFS, true peak at most −1 dBTP and no abnormal silence. Reel compares
+speech decoded from the MP4 with G2 before promotion and again when extracting
+review evidence. Missing, uncertain or different words block the run even when
+the subtitles are correct. Check the reported word against the recording;
+the local recognizer can reject a correct take.
+
+An independent reviewer checks the contact sheets, timed speech and captions
+before G3. A blocking drawing defect goes back to the matching scene. Run
+`reel gate show cold-glass g3` to inspect the review and any unresolved defects.
+Watch and listen to `videos/cold-glass/artifacts/final/final.mp4` in full:
+the sheets are samples, not a substitute for owner review.
 
 ## Media artifacts
 

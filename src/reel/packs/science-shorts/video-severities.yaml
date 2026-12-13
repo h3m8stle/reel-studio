@@ -1,0 +1,5 @@
+severities:
+  misleading-image: blocker
+  bad-frame: major
+  cosmetic: minor
+required: [visual-review]
