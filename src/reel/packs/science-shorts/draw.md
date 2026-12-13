@@ -1,6 +1,6 @@
 Draw one original flat-vector illustration for the current scene. Read the
 item's exact Vietnamese caption in the context of the approved script. Use all
-three drawings in `art` as style references (the item's `palette` selects the
+three verified drawings in `samples` as style references (the item's `palette` selects the
 background). Depict this caption's subject and action, not a rotation of the
 three samples. Follow the channel and art_direction. Add no new claims, text,
 logos, background, references to files, external assets or code.

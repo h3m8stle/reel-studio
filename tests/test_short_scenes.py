@@ -24,12 +24,14 @@ SCENE_STAGES = """
         produces:
           drawing-list: {path: briefs.json}
           timing: {path: timing.json}
+          samples: {path: samples.json}
+          scene-script: {path: context.md}
       - id: draw
         executor: agent
         agent: codex
         model: gpt-6.2-sol
         prompt: draw.md
-        needs: [art, script]
+        needs: [samples, scene-script]
         params: [art_direction]
         foreach: {artifact: drawing-list, format: json}
         produces:
@@ -69,7 +71,8 @@ class SceneAdapter(ShortAdapter):
         context = json.JSONDecoder().raw_decode(prompt.split("Stage context (JSON):\n", 1)[1])[0]
         if context["stage"] != "draw":
             return super().run(model, prompt, work, log, lock_fd)
-        assert json.loads(Path(context["inputs"]["art"]).read_bytes()) == self.art
+        assert json.loads(Path(context["inputs"]["samples"]).read_bytes()) == self.art
+        assert Path(context["inputs"]["scene-script"]).read_text() == self.script
         item = json.loads(Path(context["item"]).read_bytes())
         self.drawn.append(item["id"])
         color = {"Vì": "#ff0000", "Hơi": "#00ff00", "Nước": "#0000ff"}[item["data"]["caption"].split()[0]]
@@ -199,6 +202,25 @@ def test_approved_edited_svg_must_be_regenerated_before_drawing(scenes, tmp_path
     approve_style(video)
     invoke("tick", video.name)
     assert clip(video, 3).is_file()
+
+
+def test_draw_uses_verified_samples_if_original_changes_after_preparation(scenes, monkeypatch):
+    video, adapter, _ = scenes
+    approve_style(video)
+    install = Promotion.install
+    original = video / "artifacts/illustrate/art.json"
+
+    def replace_art(promotion, candidate):
+        install(promotion, candidate)
+        if promotion.stage_id == "prepare-scenes":
+            original.write_text(original.read_text().replace("#ffcc55", "#ffffff"))
+
+    monkeypatch.setattr(Promotion, "install", replace_art)
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    invoke("tick", video.name)
+    assert "#ffffff" in original.read_text()
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
 
 
 @pytest.fixture

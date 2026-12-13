@@ -64,7 +64,8 @@ def timeline(plan: bytes, subtitles: str) -> list[Scene]:
     cues = subtitles.removesuffix("\n").split("\n\n")
     if not isinstance(scenes, list) or len(scenes) < 3 or len(cues) != len(scenes):
         raise ValueError("Expected one SRT cue per planned scene and all three style samples.")
-    roles = dict(zip((1, (len(scenes) + 1) // 2, len(scenes)), PALETTES, strict=True))
+    # Match the frozen plan.py sample positions independently of palette iteration order.
+    roles = {1: "hook", (len(scenes) + 1) // 2: "mechanism", len(scenes): "payoff"}
     result: list[Scene] = []
     previous = 0
     for number, (scene, cue) in enumerate(zip(scenes, cues, strict=True), 1):
@@ -102,8 +103,14 @@ def prepare(inputs: dict[str, str], staging: Path) -> None:
     boards = {role: Path(inputs.pop(role)) for role in PALETTES}
     # Compare the exact board recipe, never import or execute an edited SVG.
     with TemporaryDirectory(dir=staging) as scratch:
-        for name in ("scene-list", "subtitles"):
-            snapshot = Path(scratch, name)
+        # Retain exactly the text the drawing agent will read, not paths back to mutable originals.
+        snapshots = {
+            "art": staging / "samples.json",
+            "script": staging / "context.md",
+            "scene-list": Path(scratch, "scene-list"),
+            "subtitles": Path(scratch, "subtitles"),
+        }
+        for name, snapshot in snapshots.items():
             snapshot.write_bytes(Path(inputs[name]).read_bytes())
             inputs[name] = str(snapshot)
         subprocess.run(
@@ -119,7 +126,9 @@ def prepare(inputs: dict[str, str], staging: Path) -> None:
                     f"{role}.svg differs from the style samples. Back up and move the edited SVG aside, "
                     "run reel tick to regenerate it, then inspect and approve the new style revision."
                 )
-        items = timeline(Path(scratch, "scene-list").read_bytes(), Path(scratch, "subtitles").read_text())
+        items = timeline(
+            snapshots["scene-list"].read_bytes(), snapshots["subtitles"].read_text(encoding="utf-8")
+        )
     metadata = compact(items)
     if len(metadata) + len(items) * (len(b',"layers":') + DRAWING_BYTES) > LIST_BYTES:
         raise ValueError("Scene list with 4096 bytes reserved per drawing exceeds 1 MiB. Use fewer scenes.")

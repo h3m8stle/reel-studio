@@ -55,8 +55,11 @@ def verify(directory: Path, frames: int) -> None:
 
 def render() -> None:
     scene = json.loads(Path(os.environ["REEL_ITEM"]).read_bytes())["data"]
-    frames, on, off = scene["frames"], scene["on"], scene["off"]
-    if not all(type(n) is int for n in (frames, on, off)) or not 0 <= on < off <= frames:
+    frames, start_frame, end_frame = scene["frames"], scene["on"], scene["off"]
+    if (
+        not all(type(n) is int for n in (frames, start_frame, end_frame))
+        or not 0 <= start_frame < end_frame <= frames
+    ):
         raise ValueError("Invalid frame interval.")
     staging = Path(os.environ["REEL_STAGING"])
     with TemporaryDirectory(dir=staging) as scratch:
@@ -81,7 +84,7 @@ def render() -> None:
                 *still,
                 "on.png",
                 "-filter_complex",
-                f"overlay=enable='between(n,{on},{off - 1})'",
+                f"overlay=enable='between(n,{start_frame},{end_frame - 1})'",
                 "-frames:v",
                 str(frames),
                 "-an",
