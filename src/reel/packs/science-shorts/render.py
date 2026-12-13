@@ -101,6 +101,9 @@ def render() -> None:
                 "-an",
                 "-c:v",
                 "libx264",
+                # A longer clip must not start with reordered DTS before a 1–2 frame predecessor.
+                "-bf",
+                "0",
                 "-pix_fmt",
                 "yuv420p",
                 "-preset",

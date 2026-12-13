@@ -321,6 +321,56 @@ def test_final_blocks_inconsistent_clip_collection(scenes, damage, reason):
     assert not adapter.judge.calls
 
 
+@pytest.mark.parametrize(
+    ("intervals", "expected"),
+    [
+        ([(2, 0, 2), (10, 0, 8)], 12),
+        ([(10, 0, 8), (1, 0, 1), (10, 0, 8)], 21),
+    ],
+)
+def test_short_clips_keep_every_frame_at_concat_boundaries(scenes, intervals, expected):
+    video, _, pack = scenes
+    approve_style(video)
+    # Feed the exact short intervals to the shipped render and assembly commands.
+    # The ordinary planner needs at least three scenes for the style preview.
+    with (pack / "scenes.py").open("a") as script:
+        script.write(
+            "\nif __name__ == '__main__' and sys.argv[1:] == ['prepare']:\n"
+            f"    intervals = {intervals!r}\n"
+            "    staging = Path(os.environ['REEL_STAGING'])\n"
+            "    for name in ('briefs.json', 'timing.json'):\n"
+            "        path = staging / name\n"
+            "        items = json.loads(path.read_bytes())[:len(intervals)]\n"
+            "        if name == 'timing.json':\n"
+            "            for item, (frames, on, off) in zip(items, intervals, strict=True):\n"
+            "                item['data'].update(frames=frames, on=on, off=off)\n"
+            "        path.write_bytes(compact(items))\n"
+        )
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    probe = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "stream=time_base:frame=pts",
+                "-of",
+                "json",
+                "final.mp4",
+            ],
+            cwd=video / "artifacts/final",
+            shell=False,
+        )
+    )
+    assert probe["streams"][0]["time_base"] == "1/30"
+    assert len(probe["frames"]) == expected
+    assert [frame["pts"] for frame in probe["frames"]] == list(range(expected))
+
+
 def clip(video, number):
     return video / f"artifacts/render/items/scene-{number:03}/clip.mp4"
 
