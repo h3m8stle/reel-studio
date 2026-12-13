@@ -91,6 +91,70 @@ def test_inexact_speech_blocks(compare, expected, heard):
         compare(script(expected), json.dumps(rows(heard)), 2000)
 
 
+@pytest.mark.parametrize(
+    ("expected", "heard"),
+    [
+        ("Tôi hi vọng", "Tôi hy vọng."),
+        ("Vì vậy, hi vọng ấy vẫn còn", "Vì vậy hy vọng ấy vẫn còn"),
+        ("Học kỹ thuật", "Học kĩ thuật"),
+        ("Về lí luận", "Về lý luận"),
+        ("Học mĩ thuật", "Học mỹ thuật"),
+        ("Các sĩ quan", "Các sỹ quan"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly ti!"),
+        ("Nói thật lí nhí", "Nói thật lý nhí"),
+        ("Đôi mắt ti hí", "Đôi mắt ty hí"),
+    ],
+)
+def test_spelling_variants_preserve_heard_words_and_times(compare, expected, heard):
+    words = rows(heard)
+    assert compare(script(expected), json.dumps(words), 2000) == [
+        dict(text=text, start_ms=start, end_ms=end) for text, start, end, _ in words
+    ]
+
+
+@pytest.mark.parametrize(
+    ("expected", "heard"),
+    [
+        ("Chữ nhỏ li ti", "Chữ nhỏ lý ti"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly tí"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly ty"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly, ti"),
+        ("Chữ nhỏ li, ti", "Chữ nhỏ ly ti"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly-ti"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly rất ti"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly ti ti"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly Ti"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ Ly ti"),
+        ("Chữ nhỏ Li ti", "Chữ nhỏ ly ti"),
+        ("Tên Mĩ Thuật", "Tên Mỹ Thuật"),
+        ("Bạn Vi", "Bạn Vy"),
+        ("Chữ nhỏ li ti quá", "Chữ “nhỏ ly ti quá”"),
+        ("Tên mĩ thuật", "Tên mỹ thuật"),
+        ("Tên là mĩ thuật", "Tên là mỹ thuật"),
+        ("Sản phẩm có tên là li ti", "Sản phẩm có tên là ly ti"),
+        ("Đọc “chữ nhỏ li ti thôi”…", "Đọc “chữ nhỏ ly ti thôi”…"),
+        ("Đọc 「chữ nhỏ li ti thôi」", "Đọc 「chữ nhỏ ly ti thôi」"),
+        ("Đọc (chữ nhỏ li ti thôi)", "Đọc chữ nhỏ ly ti thôi"),
+        ("Đọc “li” ti", "Đọc ly ti"),
+        ("Chữ nhỏ li ti", "Chữ nhỏ ly “ti”"),
+        ("li ti", "ly ti"),
+        ("Cái li", "Cái ly"),
+        ("Đôi tai", "Đôi tay"),
+        ("Hai li ti", "Hai ly ti"),
+        ("2 li ti", "2 ly ti"),
+        ("Một hải lí luận", "Một hải lý luận"),
+        ("Đo mi li lít", "Đo mi ly lít"),
+        ("Đo 2 mL thấy hạt li ti", "Đo 2 ML thấy hạt ly ti"),
+        ("Không thấy hạt li ti", "Thấy hạt ly ti"),
+        ("Thấy hạt li ti", "Không thấy hạt ly ti"),
+        ("Hạt li ti trong chất lỏng", "Hạt ly ti trong chất lòng"),
+    ],
+)
+def test_spelling_never_repairs_ambiguous_or_changed_speech(compare, expected, heard):
+    with pytest.raises(ValueError, match="G2"):
+        compare(script(expected), json.dumps(rows(heard)), 3000)
+
+
 @pytest.mark.parametrize("bad", ["Nước", "## Narration\nNước", "Nước\n## Sources\n", script("")])
 def test_missing_g2_boundaries_block(compare, bad):
     with pytest.raises(ValueError, match="G2"):
@@ -122,7 +186,6 @@ TOOLS = [
     "audio_snapshot.py",
     "final_speech.py",
     "recognize.py",
-    "transcribe.py",
     "plan.py",
     "check_citations.py",
     "voice.py",

@@ -5,13 +5,15 @@ import sysconfig
 import wave
 from hashlib import sha256
 from pathlib import Path
-from shutil import copyfile
+from runpy import run_path
 from subprocess import CompletedProcess, run
 from venv import EnvBuilder
 
 import pytest
 
 PACK = Path(__file__).resolve().parents[1] / "src/reel/packs/science-shorts"
+PINS = run_path(str(PACK / "recognize.py"))
+TURBO = PINS["REVISION"]
 RUNTIME = """\
 import os
 import wave
@@ -20,11 +22,12 @@ from types import SimpleNamespace
 
 class WhisperModel:
     def __init__(self, path, *, device, compute_type, local_files_only):
-        assert Path(path, 'model.bin').read_bytes() == b'tiny'
+        assert Path(path, 'model.bin').read_bytes() == b'model.bin'
         assert os.environ['HF_HUB_OFFLINE'] == '1' and local_files_only
         assert (device, compute_type) == ('cpu', 'int8')
 
-    def transcribe(self, audio, *, language, word_timestamps, condition_on_previous_text):
+    def transcribe(self, audio, *, language, word_timestamps, condition_on_previous_text, temperature):
+        assert temperature == 0.0
         assert language == 'vi' and word_timestamps and not condition_on_previous_text
         with wave.open(audio, 'rb') as wav:
             sample = int.from_bytes(wav.readframes(1), 'little')
@@ -40,13 +43,15 @@ class WhisperModel:
 
 @pytest.fixture
 def runtime(tmp_path: Path) -> tuple[Path, Path]:
-    copyfile(PACK / "recognize.py", tmp_path / "recognize.py")
-    checkpoint = tmp_path / "revision"
+    # Substitute only file digests so the isolated runner can use tiny local resources.
+    runner = PACK / "recognize.py"
+    source = runner.read_text()
+    checkpoint = tmp_path / TURBO
     checkpoint.mkdir()
-    (checkpoint / "model.bin").write_bytes(b"tiny")
-    (tmp_path / "transcribe.py").write_text(
-        f"REVISION = 'revision'\nFILES = {{'model.bin': '{sha256(b'tiny').hexdigest()}'}}\n"
-    )
+    for name, digest in PINS["FILES"].items():
+        (checkpoint / name).write_bytes(name.encode())
+        source = source.replace(digest, sha256(name.encode()).hexdigest())
+    (tmp_path / "recognize.py").write_text(source)
     venv = tmp_path / "runtime"
     EnvBuilder().create(venv)
     site = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": str(venv)}))
@@ -94,7 +99,32 @@ def test_runner_rejects_unpinned_inputs(runtime: tuple[Path, Path], version_pin:
     if version_pin:
         (site / f"{version_pin}.dist-info/METADATA").write_text("Version: 0\n")
     else:
-        (pack / "revision/model.bin").write_bytes(b"tampered")
+        (pack / TURBO / "model.bin").write_bytes(b"tampered")
     result = recognize(pack, 49)
     assert (result.returncode, result.stdout) == (2, b"")
     assert (b"Prepare faster-whisper==" if version_pin else b"Wrong SHA-256") in result.stderr
+
+
+@pytest.mark.parametrize("change", ["extra", "missing", "symlink", "hardlink", "directory", "preview"])
+def test_runner_requires_only_the_five_pinned_regular_files(runtime, change):
+    pack, _ = runtime
+    checkpoint = pack / TURBO
+    token = checkpoint / "tokenizer.json"
+    if change == "extra":
+        (checkpoint / "vocabulary.txt").write_text("unverified")
+    elif change == "missing":
+        token.unlink()
+    elif change == "directory":
+        checkpoint.rename(pack / "elsewhere")
+        checkpoint.symlink_to(pack / "elsewhere")
+    elif change == "preview":
+        checkpoint.rename(pack / "536b0662742c02347bc0e980a01041f333bce120")
+    else:
+        original = token.rename(pack / "token")
+        if change == "symlink":
+            token.symlink_to(original)
+        else:
+            token.hardlink_to(original)
+    result = recognize(pack, 50)
+    assert (result.returncode, result.stdout) == (2, b"")
+    assert b"checkpoint" in result.stderr
