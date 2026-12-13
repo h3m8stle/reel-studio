@@ -7,6 +7,7 @@ from subprocess import run
 
 import pytest
 from click.testing import CliRunner
+from test_video_review import VideoReviewer
 
 from reel import gates
 from reel.agents import AGENT_ADAPTERS
@@ -320,7 +321,10 @@ A cold glass can collect water from the air. [C1]
 
 
 class ShortAdapter:
+    reads_images = True
+
     def __init__(self):
+        self.judge = VideoReviewer()
         self.calls = []
         self.script = SCRIPT
         self.art_directory = False
@@ -330,7 +334,9 @@ class ShortAdapter:
             for name, height in (("hook", 700), ("mechanism", 800), ("payoff", 900))
         }
 
-    def run(self, model, prompt, work, log, lock_fd):
+    def run(self, model, prompt, work, log, lock_fd, *, images=()):
+        if images:
+            return self.judge.run(model, prompt, work, log, lock_fd, images=images)
         context = json.JSONDecoder().raw_decode(prompt.split("Stage context (JSON):\n", 1)[1])[0]
         stage = context["stage"]
         self.calls.append((stage, model))

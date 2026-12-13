@@ -72,6 +72,72 @@ pipelines:
           hook: {path: hook.svg, media: true}
           mechanism: {path: mechanism.svg, media: true}
           payoff: {path: payoff.svg, media: true}
+      - id: prepare-scenes
+        executor: command
+        command: [python3, -B, scenes.py, prepare]
+        uses: [scenes.py, style.py, voice.py]
+        params: [recording_sha256]
+        needs: [hook, mechanism, payoff, art, beats, voice, subtitles, scene-list, alignment, script]
+        produces:
+          drawing-list: {path: briefs.json}
+          timing: {path: timing.json}
+          samples: {path: samples.json}
+          scene-script: {path: context.md}
+      - id: draw
+        executor: agent
+        agent: codex
+        model: gpt-6.2-sol
+        prompt: draw.md
+        needs: [samples, scene-script]
+        params: [art_direction]
+        foreach: {artifact: drawing-list, format: json}
+        produces:
+          drawing: {path: drawing.json}
+      - id: collect-scenes
+        executor: command
+        command: [python3, -B, scenes.py, collect]
+        uses: [scenes.py, style.py, voice.py]
+        needs: [timing]
+        needs_collections: [drawing]
+        produces:
+          render-list: {path: render.json}
+      - id: render
+        executor: command
+        command: [python3, -B, render.py]
+        uses: [render.py, raster.js, scenes.py, style.py, voice.py]
+        foreach: {artifact: render-list, format: json}
+        produces:
+          clip: {path: clip.mp4, media: true}
+      - id: final
+        executor: command
+        command: [python3, -B, assemble.py]
+        uses: [assemble.py, final_audio.py, audio_snapshot.py, final_speech.py,
+               recognize.py, transcribe.py, plan.py, check_citations.py, voice.py]
+        params: [recording_sha256]
+        needs: [timing, voice, script, subtitles]
+        needs_collections: [clip]
+        gate: g3
+        review: [extract, judge]
+        produces:
+          final: {path: final.mp4, media: true}
+      - id: extract
+        executor: command
+        command: [python3, -B, final_speech.py]
+        uses: [final_audio.py, audio_snapshot.py, final_speech.py,
+               recognize.py, transcribe.py, plan.py, check_citations.py, voice.py]
+        needs: [final, script, subtitles]
+        produces:
+          evidence: {path: evidence, media: true}
+      - id: judge
+        executor: agent
+        agent: codex
+        model: gpt-6.2-astra
+        prompt: review-video.md
+        uses: [video-rubric.md, video-severities.yaml]
+        rubric: {criteria: video-rubric.md, severities: video-severities.yaml, targets: [draw]}
+        needs: [evidence]
+        produces:
+          video-review: {path: review.json}
 
 checks:
   script-citations:
@@ -82,3 +148,23 @@ checks:
     artifact: art
     command: [python3, -B, style.py, check]
     uses: [style.py, voice.py]
+  scene-drawing:
+    artifact: drawing
+    command: [python3, -B, scenes.py, check]
+    uses: [scenes.py, style.py, voice.py]
+  final-format:
+    artifact: final
+    builtin: {kind: format, format: mp4}
+  final-frame:
+    artifact: final
+    builtin: {kind: aspect_ratio, width: 9, height: 16}
+  final-duration:
+    artifact: final
+    builtin: {kind: duration, max_seconds: 90}
+  final-audio:
+    artifact: final
+    builtin: {kind: audio_present}
+  final-quality:
+    artifact: final
+    command: [python3, -B, final_audio.py]
+    uses: [final_audio.py, audio_snapshot.py, voice.py]

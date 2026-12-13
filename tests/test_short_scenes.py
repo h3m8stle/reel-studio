@@ -3,61 +3,19 @@ import os
 import shutil
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
-from test_science_shorts import NARRATION, ShortAdapter, add_take, seed_recording, stub_word_times
+from test_final_speech import ffmpeg
+from test_science_shorts import NARRATION, ShortAdapter, make_short, seed_recording, video_snapshot
+from test_video_review import defect
 
 from reel.agents import AGENT_ADAPTERS
 from reel.artifacts import Promotion
 from reel.cli import main
 from reel.video import show_gate
-
-SCENE_STAGES = """
-      - id: prepare-scenes
-        executor: command
-        command: [python3, -B, scenes.py, prepare]
-        uses: [scenes.py, style.py, voice.py]
-        params: [recording_sha256]
-        needs: [hook, mechanism, payoff, art, beats, voice, subtitles, scene-list, alignment, script]
-        produces:
-          drawing-list: {path: briefs.json}
-          timing: {path: timing.json}
-          samples: {path: samples.json}
-          scene-script: {path: context.md}
-      - id: draw
-        executor: agent
-        agent: codex
-        model: gpt-6.2-sol
-        prompt: draw.md
-        needs: [samples, scene-script]
-        params: [art_direction]
-        foreach: {artifact: drawing-list, format: json}
-        produces:
-          drawing: {path: drawing.json}
-      - id: collect-scenes
-        executor: command
-        command: [python3, -B, scenes.py, collect]
-        uses: [scenes.py, style.py, voice.py]
-        needs: [timing]
-        needs_collections: [drawing]
-        produces:
-          render-list: {path: render.json}
-      - id: render
-        executor: command
-        command: [python3, -B, render.py]
-        uses: [render.py, raster.js, scenes.py, style.py, voice.py]
-        foreach: {artifact: render-list, format: json}
-        produces:
-          clip: {path: clip.mp4, media: true}
-"""
-DRAW_CHECK = """
-  scene-drawing:
-    artifact: drawing
-    command: [python3, -B, scenes.py, check]
-    uses: [scenes.py, style.py, voice.py]
-"""
 
 
 class SceneAdapter(ShortAdapter):
@@ -67,15 +25,21 @@ class SceneAdapter(ShortAdapter):
         super().__init__()
         self.drawn = []
 
-    def run(self, model, prompt, work, log, lock_fd):
+    def run(self, model, prompt, work, log, lock_fd, *, images=()):
         context = json.JSONDecoder().raw_decode(prompt.split("Stage context (JSON):\n", 1)[1])[0]
+        if context["stage"] == "judge":
+            assert model == "gpt-6.2-astra"
         if context["stage"] != "draw":
-            return super().run(model, prompt, work, log, lock_fd)
+            return super().run(model, prompt, work, log, lock_fd, images=images)
         assert json.loads(Path(context["inputs"]["samples"]).read_bytes()) == self.art
         assert Path(context["inputs"]["scene-script"]).read_text() == self.script
         item = json.loads(Path(context["item"]).read_bytes())
+        assert model == "gpt-6.2-sol"
         self.drawn.append(item["id"])
         color = {"Vì": "#ff0000", "Hơi": "#00ff00", "Nước": "#0000ff"}[item["data"]["caption"].split()[0]]
+        if "Use a blue image." in prompt:
+            assert item["id"] == "scene-002"
+            color = "#0088ff"
         layers = [[color, "M 100 100 Q 500 0 900 100 L 900 900 C 700 950 300 950 100 900 Z"]]
         if item["id"] == "scene-002" and self.bad_drawing:
             layers = self.bad_drawing
@@ -89,6 +53,94 @@ def invoke(*args, success=True):
     return result.output
 
 
+def voiced_take(video, tmp_path, monkeypatch):
+    ffmpeg(tmp_path, "-f", "lavfi", "-i", "sine=f=440:d=6:r=48000", "take.wav")
+    wav = tmp_path / "take.wav"
+    digest = sha256(wav.read_bytes()).hexdigest()
+    wav.rename(tmp_path / f"{digest}.wav")
+    (video / "video.yaml").write_text(
+        f'pipeline: science-shorts.short\nparams:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
+    )
+    words = [[word, 105 + i * 301, 300 + i * 301] for i, word in enumerate(NARRATION.split())]
+    runtime = tmp_path / "runtime/bin/python"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text(
+        f"""#!{sys.executable}
+import array, json, sys, wave
+words = {words!r}
+if sys.argv[-1] == 'recognize.py':
+    with wave.open(sys.stdin.buffer, 'rb') as stream:
+        pcm = array.array('i', stream.readframes(stream.getframerate()))
+    hz = sum(a < 0 <= b for a, b in zip(pcm, pcm[1:]))
+    assert 420 < hz < 460 or 860 < hz < 900, hz
+    if hz > 600:
+        words[0][0] = 'Không'
+    words = [[*row, 0.95] for row in words]
+print(json.dumps(words))
+"""
+    )
+    runtime.chmod(0o755)
+    monkeypatch.setenv("REEL_WHISPER_HOME", str(tmp_path))
+
+
+def test_upgrade_g2_only_short_rollback_then_add_recording_without_reopening_g2(
+    channel, tmp_path, monkeypatch
+):
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=True)
+    pack = channel / "packs/science-shorts"
+    original = tmp_path / "g2-only"
+    original.mkdir()
+    # Frozen G2 pack from the #26 rehearsal (71764a0), including the exact prompts and check.
+    names = (
+        "check_citations.py",
+        "pack.yaml",
+        "research.md",
+        "review.md",
+        "rubric.md",
+        "script-format.md",
+        "script.md",
+        "severities.yaml",
+    )
+    for name in names:
+        shutil.copyfile(pack / name, original / name)
+    digest = sha256(b"".join((original / name).read_bytes() for name in names))
+    assert digest.hexdigest() == "f561025c1408014ed40af420fe83d594541ee62927cbb79c3427300bff696e5c"
+    extended = tmp_path / "extended"
+    pack.rename(extended)
+    shutil.copyfile(
+        Path(__file__).parents[1] / "src/reel/packs/science-shorts/pack.yaml", extended / "pack.yaml"
+    )
+    original.rename(pack)
+    video = channel / "videos/cold-glass"
+    (video / "video.yaml").write_text("pipeline: science-shorts.short\n")
+    _, _, _, before = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{NARRATION} [C1]")
+    assert before["schema_version"] == 1
+    baseline = video_snapshot(video)
+    (channel / "g1/active").unlink()
+    pack.rename(original)
+    extended.rename(pack)
+    invoke("upgrade", video.name)
+    pack.rename(extended)
+    original.rename(pack)
+    invoke("upgrade", video.name, "--rollback")
+    assert video_snapshot(video) == baseline
+    assert "g2 (script): approved" in invoke("status", video.name)
+    pack.rename(original)
+    extended.rename(pack)
+    invoke("check")
+    invoke("upgrade", video.name)
+    voiced_take(video, tmp_path, monkeypatch)
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    after = json.loads((video / "state.json").read_bytes())
+    assert after["schema_version"] == 2
+    assert after["g1_revision"] == before["g1_revision"]
+    assert after["gates"]["g2"] == before["gates"]["g2"]
+    assert {name: after["stages"][name] for name in before["stages"]} == before["stages"]
+    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script", "illustrate"]
+    assert "g2 (script): approved" in invoke("status", video.name)
+    assert not (video / "artifacts/draw").exists()
+
+
 @pytest.fixture
 def scenes(channel, tmp_path, monkeypatch):
     adapter = SceneAdapter()
@@ -100,22 +152,18 @@ def scenes(channel, tmp_path, monkeypatch):
         raster = tmp_path / "osascript"
         raster.write_text(
             "#!/bin/sh\nset -e\n"
-            "ffmpeg -v error -f lavfi -i color=blue:s=1080x1920 -frames:v 1 -threads 1 off.png\n"
+            "color=$(grep -o '#[[:xdigit:]]\\{6\\}' scene.json | head -1)\n"
+            'ffmpeg -v error -f lavfi -i "color=$color:s=1080x1920" -frames:v 1 -threads 1 off.png\n'
             "cp off.png on.png\n"
         )
         raster.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-    manifest = pack / "pack.yaml"
-    prefix, checks = manifest.read_text().split("\nchecks:\n")
-    manifest.write_text(prefix + SCENE_STAGES + "\nchecks:\n" + checks + DRAW_CHECK)
     brief = tmp_path / "brief.md"
     brief.write_text("Why is the glass wet?")
     invoke("check")
     invoke("new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief))
     _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{NARRATION} [C1]")
-    add_take(video, tmp_path)
-    words = [[word, 105 + i * 301, 300 + i * 301] for i, word in enumerate(NARRATION.split())]
-    stub_word_times(tmp_path, monkeypatch, words)
+    voiced_take(video, tmp_path, monkeypatch)
     assert "Waiting for gate 'style'" in invoke("tick", video.name)
     assert not adapter.drawn
     assert not (video / "artifacts/prepare-scenes").exists()
@@ -140,6 +188,137 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
     items = json.loads((video / "artifacts/collect-scenes/render.json").read_bytes())
     assert [item["data"]["layers"][0][0] for item in items] == ["#ff0000", "#00ff00", "#0000ff"]
     assert sum(item["data"]["frames"] for item in items) == 180
+
+
+def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_srt(scenes, tmp_path):
+    video, adapter, _ = scenes
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert "Cross-review: clear" in invoke("gate", "show", video.name, "g3")
+    artifacts = video / "artifacts"
+    final = artifacts / "final/final.mp4"
+    pixels = decode(final, "-vf", "crop=2:2:540:790")
+    assert len(pixels) == 180 * 12
+    for start, end, channel in [(0, 58, 0), (58, 121, 1), (121, 180, 2)]:
+        assert min(pixels[start * 12 + channel : end * 12 : 3]) > 230
+        assert max(pixels[start * 12 + (channel + 1) % 3 : end * 12 : 3]) < 25
+    evidence = artifacts / "extract/evidence"
+    heard = evidence / "narration.json"
+    original = heard.read_bytes()
+    assert json.loads(original)[0]["text"] == "Vì"
+    subtitles = (evidence / "subtitles.srt").read_bytes()
+    assert len(adapter.judge.calls) == 1
+    ffmpeg(
+        tmp_path,
+        "-i",
+        str(final),
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=880:d=6:r=48000",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:v",
+        "copy",
+        "-af",
+        "loudnorm=I=-12:TP=-2",
+        "-ar",
+        "48000",
+        "-c:a",
+        "aac",
+        "changed.mp4",
+    )
+    (tmp_path / "changed.mp4").replace(final)
+    failed = invoke("tick", video.name, success=False)
+    assert "extract" in failed
+    assert "G2 word 1" in failed
+    assert (artifacts / "plan/captions.srt").read_bytes() == subtitles
+    assert heard.read_bytes() == original
+    assert len(adapter.judge.calls) == 1
+
+
+@pytest.mark.parametrize("code", ["bad-frame", "misleading-image"])
+def test_cross_review_repairs_only_the_second_drawing_and_clip(scenes, attempts, code):
+    video, adapter, _ = scenes
+    approve_style(video)
+    problem = defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")
+    problem["code"] = code
+    adapter.judge.defects = lambda number: [dict(problem, status="open" if number == 1 else "resolved")]
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003", "scene-002"]
+    assert attempts.read_text().splitlines() == ["#ff0000", "#00ff00", "#0000ff", "#0088ff"]
+    assert len(adapter.judge.calls) == 2
+    shown = invoke("gate", "show", video.name, "g3")
+    assert "Cross-review: clear" in shown
+    assert "Review rounds: 1/4, reviews: 2/5" in shown
+
+
+def test_unresolved_blocker_prevents_ordinary_g3_approval(scenes):
+    video, adapter, _ = scenes
+    approve_style(video)
+    problem = defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")
+    adapter.judge.defects = lambda number: [dict(problem, code="misleading-image")]
+    invoke("tick", video.name)
+    shown = invoke("gate", "show", video.name, "g3")
+    assert "Blocking defect: [blocker] misleading-image" in shown
+    assert "no_progress" in shown
+    revision = show_gate(video.parents[1], video.name, "g3").revision
+    assert "--accept-defects" in invoke("approve", video.name, "g3", revision, success=False)
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        (["-f", "mov"], "expected mp4 content"),
+        (["-aspect", "16:9"], "display aspect ratio is 16:9"),
+        (["-an"], "no audio stream"),
+        (["-stream_loop", "15"], "exceeds 90"),
+    ],
+)
+def test_builtin_rejects_damaged_staged_final_before_review(scenes, options, reason):
+    video, adapter, pack = scenes
+    approve_style(video)
+    # Simulate a muxer regression after speech verification but before promotion.
+    args = ["ffmpeg", "-v", "error"]
+    if options[0] == "-stream_loop":
+        args += options
+        options = ["-t", "90.5"]
+    args += ["-i", "final.mp4", "-c", "copy", *options, "damaged.mp4"]
+    with (pack / "assemble.py").open("a") as script:
+        script.write(
+            "\nstaging = Path(os.environ['REEL_STAGING'])\n"
+            f"subprocess.run({args!r}, cwd=staging, shell=False, check=True)\n"
+            "(staging / 'damaged.mp4').replace(staging / 'final.mp4')\n"
+        )
+    failed = invoke("tick", video.name, success=False)
+    assert reason in failed
+    assert not (video / "artifacts/final/final.mp4").exists()
+    assert not adapter.judge.calls
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("items.reverse()", "does not match the timed scene order"),
+        ("items[-1]['data']['frames'] += 1", "Expected 180 decoded frames"),
+    ],
+)
+def test_final_blocks_inconsistent_clip_collection(scenes, damage, reason):
+    video, adapter, pack = scenes
+    approve_style(video)
+    with (pack / "scenes.py").open("a") as script:
+        script.write(
+            "\nif __name__ == '__main__' and sys.argv[1:] == ['collect']:\n"
+            "    output = Path(os.environ['REEL_STAGING'], 'render.json')\n"
+            "    items = json.loads(output.read_bytes())\n"
+            f"    {damage}\n"
+            "    output.write_bytes(compact(items))\n"
+        )
+    assert reason in invoke("tick", video.name, success=False)
+    assert not (video / "artifacts/final/final.mp4").exists()
+    assert not adapter.judge.calls
 
 
 def clip(video, number):
@@ -345,7 +524,7 @@ def test_second_clip_recovers_without_repeating_first(scenes, attempts, fault, m
     first = clip(video, 1).read_bytes()
     assert not clip(video, 2).exists()
     assert not clip(video, 3).exists()
-    invoke("tick", video.name, *retry)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name, *retry)
     assert clip(video, 1).read_bytes() == first
     assert clip(video, 2).is_file()
     assert clip(video, 3).is_file()
