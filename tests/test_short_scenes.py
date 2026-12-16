@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
@@ -37,6 +38,9 @@ class SceneAdapter(ShortAdapter):
         assert model == "gpt-6.2-sol"
         self.drawn.append(item["id"])
         color = {"Vì": "#ff0000", "Hơi": "#00ff00", "Nước": "#0000ff"}[item["data"]["caption"].split()[0]]
+        if "Use a yellow image." in prompt:
+            assert item["id"] == "scene-001"
+            color = "#ffff00"
         if "Use a blue image." in prompt:
             assert item["id"] == "scene-002"
             color = "#0088ff"
@@ -253,6 +257,51 @@ def test_cross_review_repairs_only_the_second_drawing_and_clip(scenes, attempts,
     shown = invoke("gate", "show", video.name, "g3")
     assert "Cross-review: clear" in shown
     assert "Review rounds: 1/4, reviews: 2/5" in shown
+
+
+def test_two_scene_repairs_preserve_earlier_approvals_and_freeze_reviewed_short(scenes, attempts, muxes):
+    video, adapter, _ = scenes
+    approve_style(video)
+    state = video / "state.json"
+    before = json.loads(state.read_bytes())["gates"]
+    first = defect(target="draw[scene-001]")
+    first["suggestion"] = "Use a yellow image."
+    second = defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")
+
+    def review(number):
+        status = "open" if number == 1 else "resolved"
+        return [dict(first, status=status), dict(second, status=status)]
+
+    adapter.judge.defects = review
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    shown = invoke("gate", "show", video.name, "g3")
+    assert "Cross-review: clear" in shown
+    assert "Review rounds: 1/4, reviews: 2/5, agent runs: 4/12" in shown
+    revision = shown.split("Revision: ")[1].splitlines()[0]
+    final = video / "artifacts/final/final.mp4"
+    pixels = decode(final, "-vf", "crop=2:2:540:790")
+    # Sample each scene's center; allow for RGB conversion through the encoded video.
+    rgb_bytes = 3
+    frame_bytes = 2 * 2 * rgb_bytes
+    for frame, color in [(30, (255, 255, 0)), (90, (0, 136, 255)), (150, (0, 0, 255))]:
+        start = frame * frame_bytes
+        assert tuple(pixels[start : start + rgb_bytes]) == pytest.approx(color, abs=40)
+    reviewed = sha256(final.read_bytes()).digest()
+
+    invoke("approve", video.name, "g3", revision)
+    assert "is complete" in invoke("tick", video.name)
+    after = json.loads(state.read_bytes())["gates"]
+    for gate in ("g2", "style"):
+        assert after[gate]["approved_revision"] == before[gate]["approved_revision"]
+    assert after["g3"]["approved_revision"] == revision
+    assert f"Revision: {revision}" in invoke("gate", "show", video.name, "g3")
+    assert sha256(final.read_bytes()).digest() == reviewed
+    assert Counter(adapter.drawn) == {"scene-001": 2, "scene-002": 2, "scene-003": 1}
+    assert Counter(attempts.read_text().splitlines()) == Counter(
+        ["#ff0000", "#00ff00", "#0000ff", "#ffff00", "#0088ff"]
+    )
+    assert muxes.read_text().splitlines() == ["final.mp4", "final.mp4"]
+    assert len(adapter.judge.calls) == 2
 
 
 def test_unresolved_blocker_prevents_ordinary_g3_approval(scenes):
@@ -533,7 +582,12 @@ def test_draw_uses_verified_samples_if_original_changes_after_preparation(scenes
 
 
 @pytest.fixture
-def attempts(tmp_path, monkeypatch):
+def muxes(tmp_path):
+    return tmp_path / "muxes"
+
+
+@pytest.fixture
+def attempts(tmp_path, monkeypatch, muxes):
     ffmpeg = shutil.which("ffmpeg")
     wrapper = tmp_path / "ffmpeg"
     log = tmp_path / "encodes"
@@ -542,6 +596,8 @@ def attempts(tmp_path, monkeypatch):
         "import json, os, subprocess, sys\n"
         "from pathlib import Path\n"
         f"args = [{ffmpeg!r}, *sys.argv[1:]]\n"
+        "if args[-1] == 'final.mp4':\n"
+        f"    with Path({str(muxes)!r}).open('a') as stream: print(args[-1], file=stream)\n"
         "if args[-1] != 'clip.mp4': os.execv(args[0], args)\n"
         "color = json.loads(Path('scene.json').read_bytes())['layers'][0][0]\n"
         f"with Path({str(log)!r}).open('a') as stream: print(color, file=stream)\n"
