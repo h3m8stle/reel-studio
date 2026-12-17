@@ -84,6 +84,21 @@ def test_long_import_checks_pcm_before_planning(long_video, tmp_path, monkeypatc
         assert not voice.exists()
 
 
+def assert_voice_promoted(video, take):
+    stopped = invoke("tick", video.name, success=False)
+    assert "Stage 'plan' failed" in stopped
+    assert "REEL_WHISPER_HOME" in stopped
+    voice = video / "artifacts/voice/voice.wav"
+    assert sha256(voice.read_bytes()).hexdigest() == take.stem
+    assert "voice: complete" in invoke("status", video.name)
+
+
+def approved_g2_revision(video):
+    gate = invoke("gate", "show", video.name, "g2", "--no-content")
+    assert "g2 (script): approved" in gate
+    return gate.split("Revision: ")[1].splitlines()[0]
+
+
 def test_long_and_short_isolate_voice_import_and_staleness(long_video, tmp_path, monkeypatch):
     long, _ = long_video
     short = long.with_name("cold-glass")
@@ -101,18 +116,10 @@ def test_long_and_short_isolate_voice_import_and_staleness(long_video, tmp_path,
     assert "A Long needs a WAV of 150–209 seconds" in rejected
     assert not (long / "artifacts/voice/voice.wav").exists()
 
+    assert_voice_promoted(short, short_take)
     long_take = pin_test_recording(long, tmp_path, 150)
-    revisions = {}
-    for video, take in ((short, short_take), (long, long_take)):
-        stopped = invoke("tick", video.name, success=False)
-        assert "Stage 'plan' failed" in stopped
-        assert "REEL_WHISPER_HOME" in stopped
-        voice = video / "artifacts/voice/voice.wav"
-        assert sha256(voice.read_bytes()).hexdigest() == take.stem
-        assert "voice: complete" in invoke("status", video.name)
-        gate = invoke("gate", "show", video.name, "g2", "--no-content")
-        assert "g2 (script): approved" in gate
-        revisions[video] = gate.split("Revision: ")[1].splitlines()[0]
+    assert_voice_promoted(long, long_take)
+    revisions = {video: approved_g2_revision(video) for video in (short, long)}
 
     profile = long.parents[1] / "packs/science-shorts/long_format.py"
     with profile.open("a") as stream:
@@ -122,9 +129,7 @@ def test_long_and_short_isolate_voice_import_and_staleness(long_video, tmp_path,
         status = invoke("status", video.name)
         assert "Cannot inspect" not in status
         assert f"voice: {expected}" in status
-        gate = invoke("gate", "show", video.name, "g2", "--no-content")
-        assert "g2 (script): approved" in gate
-        assert f"Revision: {revisions[video]}" in gate
+        assert approved_g2_revision(video) == revisions[video]
 
 
 class LongAdapter(SceneAdapter):
