@@ -1,6 +1,6 @@
 [project]
 name = "reel"
-version = "0.1.0"
+version = "1.0.0"
 description = "Orchestrates AI production pipelines for short and long videos."
 readme = "README.md"
 requires-python = ">=3.12"

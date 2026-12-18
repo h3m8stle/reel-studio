@@ -2,15 +2,49 @@
 
 `reel` is a command-line shell that orchestrates AI video production.
 A channel declares *what* to make (artifacts, stages, checks, gates); `reel`
-runs the stages, checks every artifact, keeps spend in budget and
-stops at human gates. The core never knows what a video is about.
+runs the stages, checks artifacts and stops at human gates. The core never
+knows what a video is about.
 
-> Status: early development. See the open issues and pull requests for progress.
+[Reel 1.0.0 release notes and acceptance evidence](docs/release-1.0.0.md)
 
 ## Requirements
 
 - Python 3.12 and [uv](https://docs.astral.sh/uv/)
 - `git`; `ffmpeg`/`ffprobe` for media checks
+
+## Getting started from the wheel
+
+On macOS, start in an empty directory outside the checkout. Put only the
+Reel wheel there (from source, run `uv build --wheel` in the repository
+and copy the wheel from `dist/`). No agent sign-in,
+recording or speech model is needed for this check.
+
+```sh
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+uv pip install ./reel-*.whl
+reel --version
+reel init --pack science-shorts trial
+cd trial
+reel check
+```
+
+Expect the version in the wheel filename and a valid channel. The channel's
+`packs/science-shorts/pack.yaml` declares both `short` and `long`.
+`reel check` validates declarations; it does not run stages or approve G1.
+Only run packs you trust: their commands run on your machine without a sandbox.
+
+Before approving G1, check that the pack fits your channel. Both bundled
+science pipelines use Vietnamese speech recognition for production. Choose
+a different pack if you need another narration language. Fill in
+`g1/positioning.yaml` with your actual positioning, including language and
+formats. Run `reel g1 show`, review the draft and use
+`reel g1 approve REVISION_FROM_SHOW --by "Your name"` with the displayed
+revision. Keep the environment active, [sign in to Codex](#run-an-agent-stage)
+and write a brief with the topic and what the viewer should learn. Follow
+[Short](#run-a-science-short-to-g2) or [Long](#run-a-separate-science-long)
+with a separate brief for each. The Vietnamese media stages need a recording,
+FFmpeg and the [local speech runtime](#prepare-the-local-speech-runtime).
 
 ## Run the demo pipeline
 
@@ -235,10 +269,11 @@ Run `reel check` to validate declarations without executing commands.
 
 ## Run a science Short to G2
 
-In a channel with an approved G1 that supports sourced science explainers:
+In a channel with an approved G1 that supports sourced science explainers,
+save your brief as `brief.md`. Run `reel pack add science-shorts` only if
+you did not already install the pack at initialization.
 
 ```sh
-reel pack add science-shorts
 reel check
 reel new cold-glass --pipeline science-shorts.short --brief brief.md
 reel tick cold-glass
@@ -253,12 +288,16 @@ At G2, read the narration and follow the links before deciding on the script.
 
 ### Preview Vietnamese narration and style after G2
 
-For an approved G2-only Short, back up the channel and keep its original pack.
+**Legacy migration only:** Skip this paragraph for videos created with the
+bundled 1.0.0 pack. For a schema-v1 Short approved on an older G2-only pack,
+back up the channel and keep its original pack.
 Append the new stages, checks and files without replacing the original stage
 definitions, prompts or tools. Run `reel check` and `reel upgrade cold-glass`
 before adding the parameters below. To roll back before doing any new work,
 restore the original pack first, then run `reel upgrade cold-glass --rollback`.
 After work starts, restore the pre-upgrade snapshot instead.
+
+#### Prepare the local speech runtime
 
 Activate the Python 3.12 virtual environment with Reel installed: the pack's
 `python3` on `PATH` must be able to import `reel.video_evidence`. On macOS,
