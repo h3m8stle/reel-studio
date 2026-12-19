@@ -15,11 +15,21 @@
    - `feat/<issue>-<short-slug>`, for example `feat/3-audit-log`
    - `fix/<issue>-<short-slug>`
    - likewise `chore/`, `docs/`, `refactor/`, `test/`
-3. Open a **pull request** into `main` from the template and write `Closes #<issue>` to link it.
+3. Open a **draft pull request** into `main` from the template and write `Closes #<issue>` to link it.
    Pull requests are merged with a merge commit (`Merge pull request #N from ...`), so every commit
    on the branch lands on `main` as written; keep each one meaningful and fold fixes in before review.
    `git log --first-parent main` shows one line per merged pull request.
-4. CI (commit checks, lint, type check, wheel smoke-test, and pytest on Linux and macOS) must pass. The repository owner reviews and merges.
+4. Push fixes while the PR is a draft. Once an independent reviewer records Standards and Spec OK
+   for the current base and head, the coordinator runs
+   `bash scripts/review-ci.sh ready <pr> <reviewed-base-sha> <reviewed-head-sha>`.
+   This publishes a review status for those refs and moves the draft to Ready, triggering full CI.
+   Use the authenticated coordinator CLI; the Ready button alone does not record a review verdict.
+   If more changes are needed, run `gh pr ready <pr> --undo` before pushing, then repeat review
+   and Ready. Returning to Draft invalidates the prior review status even if the head stays
+   unchanged. If only `main` advanced, the old base still needs rechecking.
+   For fork PRs, use a fresh branch update/Ready from a trusted maintainer and follow GitHub's
+   normal workflow approval rules; do not use a privileged workflow to run PR code.
+   The `CI result` check must pass; the repository owner reviews and merges.
 5. One concern per pull request; each one passes its tests on its own and does not depend on an unmerged pull request.
 
 ## Commits

@@ -5,6 +5,8 @@ permissions:
 
 on:
   pull_request:
+    types: [ready_for_review]
+    branches: [main]
   push:
     branches: [main]
 
@@ -13,7 +15,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  review:
+    name: Review gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the Ready revision
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          READY_ACTOR: ${{ github.event.sender.id }}
+        run: bash scripts/review-ci.sh verify "$PR" "$BASE" "$HEAD" "$READY_ACTOR" "$GITHUB_SHA"
+
   commits:
+    needs: review
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -59,6 +86,7 @@ jobs:
           PY
 
   lint:
+    needs: review
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -72,6 +100,7 @@ jobs:
       - run: uv run --no-sync mypy
 
   build:
+    needs: review
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -104,6 +133,7 @@ jobs:
           uv run --isolated --no-project --with dist/*.whl reel --version
 
   test:
+    needs: review
     strategy:
       fail-fast: false
       matrix:
@@ -131,3 +161,48 @@ jobs:
           fi
       - run: uv sync --locked
       - run: uv run --no-sync pytest -q --cov --cov-report=term
+
+  result:
+    name: CI result
+    if: ${{ always() }}
+    needs: [review, commits, lint, build, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - name: Require all applicable checks to pass
+        env:
+          REVIEW: ${{ needs.review.result }}
+          COMMITS: ${{ needs.commits.result }}
+          LINT: ${{ needs.lint.result }}
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+        shell: bash
+        run: |
+          printf 'review=%s commits=%s lint=%s build=%s test=%s\n' \
+            "$REVIEW" "$COMMITS" "$LINT" "$BUILD" "$TEST"
+          if [[ $REVIEW != success || $LINT != success || $BUILD != success || $TEST != success ]]; then
+            exit 1
+          fi
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) [[ $COMMITS == success ]] ;;
+            push) [[ $COMMITS == skipped ]] ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Recheck the Ready revision before reporting success
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          READY_ACTOR: ${{ github.event.sender.id }}
+        run: bash scripts/review-ci.sh verify "$PR" "$BASE" "$HEAD" "$READY_ACTOR" "$GITHUB_SHA"
