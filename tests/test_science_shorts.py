@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import wave
 from hashlib import sha256
@@ -670,6 +671,7 @@ def test_g2_shows_material_audience_mismatch(channel, tmp_path, monkeypatch):
 
 
 NARRATION = "Vì sao ly lạnh bị ướt? Hơi nước trong không khí gặp lạnh. Nước ngưng tụ thành giọt."
+WIDE = NARRATION.replace("Vì sao ly lạnh bị ướt?", "WWWWWWWWWWWWWWWWWWWWWWW?")
 
 
 @pytest.fixture
@@ -1221,6 +1223,25 @@ def test_style_binds_three_captioned_frames_to_the_exact_take(recorded_short, tm
             assert state["stages"][name] == before["stages"][name]
     assert revisions[0] != revisions[1]
     assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script", "illustrate"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires AppKit text measurements")
+def test_wide_caption_fits_the_approved_portrait_card(channel, short_video, tmp_path, monkeypatch):
+    runner, adapter = short_video
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{WIDE} [C1]")
+    stub_whisper(tmp_path, monkeypatch, WIDE)
+    add_take(video, tmp_path)
+
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    board = (video / "artifacts/style/hook.svg").read_text()
+    caption = next(line for line in board.splitlines() if WIDE.split()[0] in line)
+    assert 'font-size="40"' in caption
+    width = re.search(r'textLength="([0-9.]+)"', caption)
+    assert width
+    # The renderer fits this row to the 896px available inside the 960px card.
+    assert float(width[1]) == pytest.approx(893, abs=2)
 
 
 @pytest.mark.parametrize("changed", ["art", "beats"])

@@ -114,7 +114,8 @@ def render(canvas: Layout) -> None:
     verify_recording(hashes["voice"])
     metadata = json.dumps(hashes, sort_keys=True)
     width, height, art_x, art_y, card_x, card_y, card_width, card_height, radius = canvas
-    measured = measure(beats, canvas) if width > height else {}
+    # Keep the portable Short preview on hosts without the AppKit renderer.
+    measured = measure(beats, canvas) if sys.platform == "darwin" or width > height else {}
     for name, (top, bottom) in PALETTES.items():
         lines = beats[name].splitlines()
         labels = []
