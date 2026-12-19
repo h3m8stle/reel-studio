@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 from test_final_speech import ffmpeg
 from test_science_shorts import NARRATION, ShortAdapter, make_short, seed_recording, video_snapshot
@@ -146,11 +147,20 @@ def test_upgrade_g2_only_short_rollback_then_add_recording_without_reopening_g2(
 
 
 @pytest.fixture
-def scenes(channel, tmp_path, monkeypatch):
+def scenes(channel, tmp_path, monkeypatch, request):
     adapter = SceneAdapter()
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
     invoke("pack", "add", "science-shorts")
     pack = channel / "packs/science-shorts"
+    if getattr(request, "param", None) == "concat-only":
+        # Exercise rendering and concat independently of the presentation checks and G3.
+        manifest = pack / "pack.yaml"
+        config = yaml.safe_load(manifest.read_text())
+        stages = config["pipelines"]["short"]["stages"]
+        final_index = next(i for i, stage in enumerate(stages) if stage["id"] == "final")
+        del stages[final_index + 1 :]
+        del stages[final_index]["review"], stages[final_index]["gate"], config["checks"]["final-quality"]
+        manifest.write_text(yaml.safe_dump(config))
     if sys.platform != "darwin":
         # Replace only the AppKit process; encode and verify real H.264 on Linux too.
         raster = tmp_path / "osascript"
@@ -377,6 +387,7 @@ def test_final_blocks_inconsistent_clip_collection(scenes, damage, reason):
         ([(10, 0, 8), (1, 0, 1), (10, 0, 8)], 21),
     ],
 )
+@pytest.mark.parametrize("scenes", ["concat-only"], indirect=True)
 def test_short_clips_keep_every_frame_at_concat_boundaries(scenes, intervals, expected):
     video, _, pack = scenes
     approve_style(video)
@@ -395,7 +406,7 @@ def test_short_clips_keep_every_frame_at_concat_boundaries(scenes, intervals, ex
             "                item['data'].update(frames=frames, on=on, off=off)\n"
             "        path.write_bytes(compact(items))\n"
         )
-    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert "is complete" in invoke("tick", video.name)
     probe = json.loads(
         subprocess.check_output(
             [

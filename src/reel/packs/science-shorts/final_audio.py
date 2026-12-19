@@ -1,4 +1,4 @@
-"""Normalize the pinned voice and check the audio actually presented by the final."""
+"""Normalize the pinned voice and check the final's audio and picture coverage."""
 
 import json
 import math
@@ -9,6 +9,7 @@ import sys
 import wave
 from array import array
 from collections.abc import Iterator
+from fractions import Fraction
 from hashlib import file_digest
 from itertools import batched
 from pathlib import Path
@@ -28,13 +29,13 @@ FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-xerror", "-y"]
 MOV = ["-f", "mov", "-enable_drefs", "0", "-protocol_whitelist", "file"]
 
 
-def _run(args: list[str], cwd: Path, *, media: bool = False) -> subprocess.CompletedProcess[str]:
+def _run(args: list[str], cwd: Path, *, media: str | None = None) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, shell=False, check=False)
     except OSError as error:
         raise RuntimeError(f"Cannot run {args[0]}: {error}") from error
-    if result.returncode:
-        detail = result.stderr.strip()
+    detail = result.stderr.strip()
+    if result.returncode or (media == "picture" and detail):
         if media and any(
             marker in detail.lower()
             for marker in (
@@ -46,8 +47,9 @@ def _run(args: list[str], cwd: Path, *, media: bool = False) -> subprocess.Compl
                 "invalid nal unit",
             )
         ):
-            raise ValueError(f"Invalid MP4 audio: {detail}")
-        raise RuntimeError(f"{args[0]} failed ({result.returncode}): {detail}")
+            raise ValueError(f"Invalid MP4 {media}: {detail}")
+        failure = f"failed ({result.returncode})" if result.returncode else "reported errors"
+        raise RuntimeError(f"{args[0]} {failure}: {detail}")
     return result
 
 
@@ -168,7 +170,7 @@ def _check_edits(stream: BinaryIO, start: int, end: int) -> None:
         raise ValueError("Cannot verify complex MP4 edit list.")
 
 
-def _movie_duration(final: Path) -> float:
+def _movie_duration(final: Path) -> tuple[float, int]:
     # Enforce self-contained tracks even when FFmpeg would ignore an external reference.
     with final.open("rb") as stream:
         end = os.fstat(stream.fileno()).st_size
@@ -207,11 +209,11 @@ def _movie_duration(final: Path) -> float:
             raise ValueError("Invalid MP4 movie header.")
         if not scale:
             raise ValueError("Invalid MP4 timescale.")
-        return int(duration) / int(scale)
+        return int(duration) / int(scale), int(scale)
 
 
-def _presentation_samples(final: Path, max_seconds: int) -> tuple[int, int]:
-    movie_duration = _movie_duration(final)
+def _presentation_samples(final: Path, max_seconds: int) -> tuple[int, int, int]:
+    movie_duration, movie_timescale = _movie_duration(final)
     result = _run(
         [
             *"ffprobe -v error".split(),
@@ -222,24 +224,33 @@ def _presentation_samples(final: Path, max_seconds: int) -> tuple[int, int]:
             str(final),
         ],
         final.parent,
-        media=True,
+        media="audio",
     )
     try:
-        probe = json.loads(result.stdout)
-        streams = probe.get("streams")
-        if not isinstance(streams, list) or not all(isinstance(s.get("codec_type"), str) for s in streams):
-            raise ValueError("Invalid stream list.")
-        tracks = [stream for stream in streams if stream.get("codec_type") == "audio"]
-        video = any(
-            stream.get("codec_type") == "video" and not stream.get("disposition", {}).get("attached_pic")
-            for stream in streams
-        )
-    except (AttributeError, TypeError, ValueError) as error:
+        probe: object = json.loads(result.stdout)
+    except ValueError as error:
         raise RuntimeError("FFprobe did not report MP4 streams.") from error
+    if not isinstance(probe, dict) or not isinstance(streams := probe.get("streams"), list):
+        raise RuntimeError("FFprobe did not report MP4 streams.")
+    tracks = []
+    pictures = 0
+    for stream in streams:
+        if not isinstance(stream, dict) or not isinstance(kind := stream.get("codec_type"), str):
+            raise RuntimeError("FFprobe reported an invalid MP4 stream.")
+        if kind == "audio":
+            tracks.append(stream)
+        elif kind == "video":
+            disposition = stream.get("disposition")
+            if not isinstance(disposition, dict):
+                raise RuntimeError("FFprobe did not report the picture track disposition.")
+            attached = disposition.get("attached_pic")
+            if type(attached) is not int or attached not in (0, 1):
+                raise RuntimeError("FFprobe reported an invalid picture track disposition.")
+            pictures += attached == 0
     if len(tracks) != 1:
         raise ValueError("Expected exactly one MP4 audio track.")
-    if not video:
-        raise ValueError("Expected an MP4 video track, not audio alone or a cover image.")
+    if pictures != 1:
+        raise ValueError("Expected exactly one MP4 video track, excluding cover images.")
     try:
         audio, presentation = tracks[0], probe["format"]
         audio_end, format_end = (
@@ -250,7 +261,85 @@ def _presentation_samples(final: Path, max_seconds: int) -> tuple[int, int]:
     end = max(movie_duration, format_end, audio_end)
     if not math.isfinite(format_end) or not 0 < audio_end <= end <= max_seconds:
         raise ValueError(f"Expected a finite MP4 audio presentation of at most {max_seconds} seconds.")
-    return round(end * RATE), round(audio_end * RATE)
+    return round(end * RATE), round(audio_end * RATE), movie_timescale
+
+
+def _check_picture(final: Path, samples: int, movie_timescale: int) -> None:
+    result = _run(
+        [
+            *"ffprobe -v error -err_detect explode".split(),
+            *MOV,
+            *"-select_streams V:0 -show_frames -show_entries".split(),
+            "stream=time_base,r_frame_rate,start_pts,duration_ts:frame=pts,duration,pkt_duration",
+            *"-of json -i".split(),
+            str(final),
+        ],
+        final.parent,
+        media="picture",
+    )
+    try:
+        probe: object = json.loads(result.stdout)
+    except ValueError as error:
+        raise RuntimeError("FFprobe did not report the final picture timeline.") from error
+    match probe:
+        case {"streams": [dict(stream)], "frames": list(frames)}:
+            pass
+        case _:
+            raise RuntimeError("FFprobe did not report the final picture timeline.")
+    if not frames:
+        raise ValueError("No decodable picture in the MP4.")
+    match stream:
+        case {
+            "time_base": str(time_base),
+            "r_frame_rate": str(frame_rate),
+            "start_pts": int(start),
+            "duration_ts": int(duration_ticks),
+        } if type(start) is int and type(duration_ticks) is int:
+            try:
+                tick = Fraction(time_base)
+                cadence = Fraction(1) / Fraction(frame_rate)
+            except (ValueError, ZeroDivisionError) as error:
+                raise RuntimeError("FFprobe reported an invalid picture time base or frame rate.") from error
+        case _:
+            raise RuntimeError("FFprobe did not report the picture timing fields.")
+    if tick <= 0 or cadence <= 0:
+        raise RuntimeError("FFprobe reported an invalid picture time base or frame rate.")
+    end = start + duration_ticks
+
+    # The stream bounds can trim decoded frames (MP4 edits), but cannot prove
+    # coverage. A long sample duration cannot replace missing decoded frames.
+    frame_ticks = math.ceil(cadence / tick)
+    tolerance = Fraction(1, 30)  # one frame at the pack's render rate
+    covered_until = None
+    for frame in frames:
+        if not isinstance(frame, dict):
+            raise RuntimeError("FFprobe reported an invalid decoded picture frame.")
+        pts = frame.get("pts")
+        duration = frame.get("duration", frame.get("pkt_duration"))
+        if type(pts) is not int or type(duration) is not int or duration <= 0:
+            raise RuntimeError("FFprobe did not report a usable decoded frame's presentation interval.")
+        left = max(pts, start, 0)
+        right = min(pts + min(duration, frame_ticks), end)
+        if right <= left:
+            continue
+        if covered_until is None:
+            if left * tick > tolerance:
+                raise ValueError(f"Picture coverage starts late at {float(left * tick):.3f}s.")
+        elif left > covered_until:
+            raise ValueError(f"Picture coverage has a gap at {float(covered_until * tick):.3f}s.")
+        covered_until = right if covered_until is None else max(right, covered_until)
+    if covered_until is None:
+        raise ValueError("No decodable picture in the MP4.")
+    presentation = Fraction(samples, RATE)
+    picture_end = covered_until * tick
+    # The movie header and edit lists can round the presentation end up by
+    # one movie tick. Don't let a coarser custom clock widen the tolerance.
+    rounding = Fraction(1, max(movie_timescale, 1000))
+    if presentation - picture_end > tolerance + rounding:
+        raise ValueError(
+            f"Picture coverage ends at {float(picture_end):.3f}s, "
+            f"before the {float(presentation):.3f}s presentation."
+        )
 
 
 def _check_silence(wav: Path, samples: int) -> None:
@@ -293,9 +382,9 @@ def _check_silence(wav: Path, samples: int) -> None:
         raise ValueError(f"Trailing silence lasts {run / RATE:.3f}s at -45 dBFS.")
 
 
-def _decode(final: Path, wav: Path, max_seconds: int) -> tuple[int, float, float]:
+def _decode(final: Path, wav: Path, max_seconds: int, *, check_picture: bool) -> tuple[int, float, float]:
     final, wav = final.absolute(), wav.absolute()
-    samples, audio_end = _presentation_samples(final, max_seconds)
+    samples, audio_end, movie_timescale = _presentation_samples(final, max_seconds)
     if not audio_end:
         raise ValueError("No audio presentation in the MP4.")
     # Align decoded samples to the movie clock, trim codec padding, then fill the trailing gap.
@@ -313,7 +402,7 @@ def _decode(final: Path, wav: Path, max_seconds: int) -> tuple[int, float, float
             str(wav),
         ],
         final.parent,
-        media=True,
+        media="audio",
     )
     _check_silence(wav, samples)
     measurements = _measure(wav)
@@ -334,12 +423,16 @@ def _decode(final: Path, wav: Path, max_seconds: int) -> tuple[int, float, float
         raise ValueError(f"Expected -13 to -11 LUFS, measured {loudness:g} LUFS.")
     if not math.isfinite(peak) or peak > -1:
         raise ValueError(f"Expected true peak at most -1 dBTP, measured {peak:g} dBTP.")
+    if check_picture:
+        _check_picture(final, samples, movie_timescale)
     return round(samples * 1000 / RATE), loudness, peak
 
 
-def decode_final(final: Path, wav: Path, *, max_seconds: int = VideoFormat.decoder_seconds) -> int:
+def decode_final(
+    final: Path, wav: Path, *, max_seconds: int = VideoFormat.decoder_seconds, check_picture: bool = False
+) -> int:
     """Validate a private MP4 snapshot and write its presented PCM for recognition."""
-    duration_ms, _, _ = _decode(final, wav, max_seconds)
+    duration_ms, _, _ = _decode(final, wav, max_seconds, check_picture=check_picture)
     return duration_ms
 
 
@@ -349,13 +442,13 @@ def _main() -> int:
             directory = Path(scratch)
             with snapshot(Path(os.environ["REEL_ARTIFACT"]), directory) as private:
                 limit = video_format(sys.argv[1:]).decoder_seconds
-                _, loudness, peak = _decode(private, directory / "decoded.wav", limit)
+                _, loudness, peak = _decode(private, directory / "decoded.wav", limit, check_picture=True)
                 print(f"Final audio: {loudness:g} LUFS, {peak:g} dBTP.")
     except ValueError as error:
-        print(f"Final audio rejected: {error}", file=sys.stderr)
+        print(f"Final quality rejected: {error}", file=sys.stderr)
         return 1
     except (KeyError, OSError, RuntimeError) as error:
-        print(f"Cannot check final audio: {error}", file=sys.stderr)
+        print(f"Cannot check final quality: {error}", file=sys.stderr)
         return 2
     return 0
 

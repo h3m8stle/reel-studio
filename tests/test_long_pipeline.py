@@ -345,3 +345,45 @@ def test_long_checks_guard_staged_mp4(channel, tmp_path, seconds, size, failure)
         assert not promoted.exists()
     else:
         assert promoted.is_file()
+
+
+@pytest.mark.parametrize(("pipeline", "frames", "size"), [("short", 182, "90x160"), ("long", 4502, "160x90")])
+@pytest.mark.parametrize("missing_frames", [60, 2, 1])
+def test_final_requires_picture_through_the_voice(channel, tmp_path, pipeline, frames, size, missing_frames):
+    # Use the actual pack checks and G3 with a fast stand-in for the stage that muxes
+    # the final: full-length, level-checked audio, but a shorter decoded picture.
+    invoke("pack", "add", "science-shorts")
+    manifest = channel / "packs/science-shorts/pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    stages = pack["pipelines"][pipeline]["stages"]
+    final = next(stage for stage in stages if stage["id"] == "final")
+    stages[:] = [
+        dict(
+            id="final",
+            executor="command",
+            command=[
+                "sh",
+                "-c",
+                'ffmpeg -v error -f lavfi -i "$1" -f lavfi -i "$2" '
+                '-c:v libx264 -c:a aac -movie_timescale 1000 "$REEL_STAGING/final.mp4"',
+                "--",
+                f"color=s={size}:r=30:d={frames // 30 + 1},trim=end_frame={frames - missing_frames}",
+                f"sine=r=48000:d={frames // 30 + 1},atrim=end_sample={frames * 1600},volume=9.5dB",
+            ],
+            gate=final["gate"],
+            produces=final["produces"],
+        )
+    ]
+    manifest.write_text(yaml.safe_dump(pack))
+    brief = tmp_path / "brief.md"
+    brief.write_text(f"Check picture coverage for a staged {pipeline}.")
+    invoke("new", "coverage", "--pipeline", f"science-shorts.{pipeline}", "--brief", str(brief))
+    accepted = missing_frames == 1
+    output = invoke("tick", "coverage", success=accepted)
+    promoted = channel / "videos/coverage/artifacts/final/final.mp4"
+    if accepted:
+        assert "Waiting for gate 'g3'" in output
+        assert promoted.is_file()
+    else:
+        assert "Picture coverage" in output
+        assert not promoted.exists()

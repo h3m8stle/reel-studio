@@ -334,6 +334,39 @@ def test_replaced_audio_with_same_srt_cannot_reuse_evidence(audio_channel, tmp_p
     assert len(judge.calls) == 1
 
 
+def test_replaced_picture_cannot_produce_fresh_evidence(audio_channel, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(PACK))
+    from final_speech import verify_final
+
+    video, _, _ = audio_channel
+    take(tmp_path, video, 440)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    artifacts = video / "artifacts"
+    final = artifacts / "final/final.mp4"
+    ffmpeg(
+        tmp_path,
+        "-i",
+        str(final),
+        "-vf",
+        "trim=duration=2",
+        "-c:v",
+        "mpeg4",
+        "-c:a",
+        "copy",
+        "truncated.mp4",
+    )
+    (tmp_path / "truncated.mp4").replace(final)
+    monkeypatch.setenv("REEL_STAGING", str(tmp_path))
+    destination = tmp_path / "evidence"
+    with pytest.raises(ValueError, match="Picture coverage ends"):
+        verify_final(
+            final,
+            artifacts / "script/script.md",
+            evidence=(artifacts / "captions/captions.srt", destination),
+        )
+    assert not destination.exists()
+
+
 def test_wrong_spoken_quantity_never_promotes(audio_channel, tmp_path):
     video, judge, _ = audio_channel
     take(tmp_path, video, 880)
