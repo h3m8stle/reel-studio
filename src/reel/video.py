@@ -869,19 +869,27 @@ def runs_per_round(pipeline: ResolvedPipeline, review: Review) -> int:
 
 
 def review_settled(
-    video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage, *, reviewer_current: bool
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    maker: Stage,
+    *,
+    reviewer_current: bool,
+    reviewer_fingerprint: str | None,
 ) -> bool:
-    """Whether the review lets the maker's gate open: clear, or escalated to the owner.
-
-    Without a current review the gate opens only when the reviewer failed past its
-    retries or could not run within the run cap.
-    """
+    """Whether the review lets the maker's gate open: clear, or escalated to the owner."""
     record = gate_record(state, maker) or CrossReviewState()
+    reviewer = review_stage_of(pipeline, maker)
+    if record.escalation == "reviewer_failed":
+        # Exhausted retries only permit approval of the inputs that were attempted.
+        return (
+            reviewer_fingerprint is not None
+            and state.stages[reviewer.id].attempt_fingerprint == reviewer_fingerprint
+        )
     if not reviewer_current:
-        return record.escalation in {"reviewer_failed", "run_cap", "round_cap"}
+        return record.escalation in {"run_cap", "round_cap"}
     if record.escalation is not None:
         return True
-    reviewer = review_stage_of(pipeline, maker)
     review, severities = official_review(video, pipeline.pack_dir, state, reviewer, record.accepted)
     return decide_review(record, review, severities, runs_per_round(pipeline, review)) == "clear"
 
@@ -903,9 +911,14 @@ def cross_review_summary(
     *,
     reviewer_current: bool,
     frozen: bool,
+    show_failed_attempt: bool,
 ) -> CrossReviewSummary:
     """Summarise the review for status output; a review that cannot be read is reported, not fatal."""
     record = gate_record(state, maker)
+    if record is not None and record.escalation == "reviewer_failed" and not show_failed_attempt:
+        # The failed attempt no longer applies; don't read findings for the old inputs.
+        summary = summarize_cross_review(record, None, None)
+        return replace(summary, verdict="not_reviewed", escalation=None)
     reviewer = review_stage_of(pipeline, maker)
     review = severities = None
     # A capped video repair can still show previously identified defects.
@@ -1408,6 +1421,7 @@ def inspect_pipeline(
             continue
         progress = state.stages[stage.id]
         current = True
+        fingerprint = None
         declared_inputs = {*stage.needs, *stage.needs_collections}
         if stage.foreach:
             declared_inputs.add(stage.foreach.artifact)
@@ -1450,11 +1464,16 @@ def inspect_pipeline(
                     f"{name} ({grouping[name]})" if grouping.get(name) else name for name in waiting_on
                 )
                 reports[stage.id] = StageReport("waiting", f"Inputs pending: {detail}.")
-        elif progress.status == "complete" or progress.fingerprint is not None:
+        elif (
+            progress.status == "complete"
+            or progress.fingerprint is not None
+            or (stage.id in held_gates and progress.attempt_fingerprint is not None)
+        ):
             current = False
             try:
                 inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
-                current = progress.fingerprint == inputs.fingerprint
+                fingerprint = inputs.fingerprint
+                current = progress.fingerprint == fingerprint
                 if progress.status == "complete":
                     reports[stage.id] = completed_stage_report(video, stage, progress, current=current)
             except (ReelError, OSError) as error:
@@ -1505,7 +1524,12 @@ def inspect_pipeline(
                 review_clear = False
                 try:
                     review_clear = review_settled(
-                        video, pipeline, state, maker, reviewer_current=reports[stage.id].status == "complete"
+                        video,
+                        pipeline,
+                        state,
+                        maker,
+                        reviewer_current=reports[stage.id].status == "complete",
+                        reviewer_fingerprint=fingerprint,
                     )
                 except (ReelError, OSError) as error:
                     reports[stage.id] = StageReport("blocked", str(error))
@@ -1544,6 +1568,8 @@ def inspect_pipeline(
                 gated,
                 reviewer_current=reports[stage.id].status == "complete",
                 frozen=review.status == "approved",
+                # A rejection-only gate can still show the failed review's diagnostics.
+                show_failed_attempt=review_clear or review.status != "upcoming",
             )
             review = replace(review, cross_review=summary)
         if review is not None:
@@ -2501,7 +2527,13 @@ def run_pipeline_pass(
                     if review.status != "approved" and review_clear:
                         review = stage_gate_review(video, pipeline, state, index, current=current)
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
-        if progress.attempt_fingerprint not in (None, inputs.fingerprint):
+        attempt_fingerprint = progress.attempt_fingerprint
+        # A reviewer needs a fresh attempt if it inherited a legacy failure with no known inputs.
+        if (
+            progress.failures
+            and attempt_fingerprint != inputs.fingerprint
+            and (attempt_fingerprint is not None or maker is not None)
+        ):
             progress.failures = 0
         # A review file changed since its promotion no longer matches the gate's revision.
         review_changed = (
@@ -2665,7 +2697,12 @@ def run_pipeline_pass(
             ):
                 return ROUND_STARTED
             settled = frozen or review_settled(
-                video, pipeline, state, maker, reviewer_current=reviewer_current
+                video,
+                pipeline,
+                state,
+                maker,
+                reviewer_current=reviewer_current,
+                reviewer_fingerprint=inputs.fingerprint,
             )
             review = stage_gate_review(video, pipeline, state, gate_index, review_clear=settled)
             if review is not None and review.status == "upcoming":

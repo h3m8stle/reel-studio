@@ -871,6 +871,99 @@ def test_a_gate_without_a_usable_review_needs_accept_defects(
     assert "is complete" in finished.output, finished.output
 
 
+def test_reviewer_failure_only_allows_approval_of_the_attempted_script(
+    channel, tmp_path, review_pack, adapter
+):
+    set_max_retries(channel, 0)
+    adapter.mode = "exit"
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    waiting = runner.invoke(main, ["tick", "rain"])
+    assert waiting.exit_code == 0, waiting.output
+    assert "Waiting for gate 'script-review'" in waiting.output
+
+    revision_a = shown_revision(runner)
+    approval = ["approve", "rain", "script-review"]
+    waiver = ["--accept-defects", "--reason", "Checked by hand."]
+    plain = runner.invoke(main, [*approval, revision_a])
+    assert plain.exit_code == 1, plain.output
+    assert "has open review issues: reviewer_failed" in plain.output
+
+    script = channel / "videos/rain/artifacts/write/script.md"
+    script_b = "A different script about sunshine.\n"
+    script.write_text(script_b)
+    shown = runner.invoke(main, ["gate", "show", "rain", "script-review", "--no-content"])
+    assert shown.exit_code == 0, shown.output
+    # Try any new revision the CLI offers; otherwise try the last offered one.
+    offered = next(
+        (
+            line.removeprefix("Revision: ")
+            for line in shown.output.splitlines()
+            if line.startswith("Revision: ")
+        ),
+        None,
+    )
+    refused = runner.invoke(main, [*approval, offered or revision_a, *waiver])
+    assert refused.exit_code == 1, refused.output
+    assert "is not the gate waiting for review" in refused.output
+    assert "script-review (write): upcoming" in shown.output
+    assert "Cross-review: not reviewed yet" in shown.output
+    assert offered is None
+
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    assert [review.copies["inputs/script/script.md"] for review in adapter.reviews] == [
+        "A script about rain.\n",
+        script_b,
+    ]
+    waiting = runner.invoke(main, ["tick", "rain"])
+    assert waiting.exit_code == 0, waiting.output
+    assert "Waiting for gate 'script-review'" in waiting.output
+    revision_b = shown_revision(runner)
+    assert revision_b != revision_a
+    accepted = runner.invoke(main, [*approval, revision_b, *waiver])
+    assert accepted.exit_code == 0, accepted.output
+
+
+def test_new_reviewer_gets_a_fresh_attempt_after_a_legacy_checker_failed(
+    channel, tmp_path, review_pack, adapter
+):
+    set_max_retries(channel, 0)
+    writer = maker_stage()
+    del writer["gate"], writer["review"]
+    checker = {
+        "id": "check-script",
+        "executor": "command",
+        "command": ["false"],
+        "needs": ["script"],
+        "produces": {"review": {"path": "review.json"}},
+    }
+    write_pack(channel, [writer, checker, finish_stage()])
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "Stage 'check-script' failed — retries exhausted" in failed.output
+
+    # Persist the checker's failure as an older kit did, without an attempt fingerprint.
+    state_file = channel / "videos/rain/state.json"
+    legacy_state = json.loads(state_file.read_text())
+    del legacy_state["stages"]["check-script"]["attempt_fingerprint"]
+    state_file.write_text(json.dumps(legacy_state))
+    write_pack(channel, [maker_stage(), reviewer_stage(), finish_stage()])
+
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert "Waiting for gate 'script-review'" in resumed.output
+    assert "Cross-review: clear" in gate_output(runner)
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+
 def test_accept_defects_is_refused_for_a_clear_review(channel, tmp_path, review_pack, adapter):
     runner = CliRunner()
     start_video(tmp_path, runner)
