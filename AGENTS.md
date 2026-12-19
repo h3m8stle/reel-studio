@@ -66,9 +66,8 @@ types, commit format, and labels. Key rules for agents:
 
 ## Boundaries
 
-- **Never**: merge a pull request, push to `main`, commit secrets, edit
-  `uv.lock` by hand, skip or weaken a check (`--no-verify`, `# type: ignore`,
-  `noqa`) to get green.
+- **Never**: push directly to `main`, commit secrets, edit `uv.lock` by hand,
+  skip or weaken a check (`--no-verify`, `# type: ignore`, `noqa`) to get green.
 - **Ask first**: add or upgrade a dependency, change CI, change a channel file
   format.
 - **PR review mode**: when asked to review a pull request, stay read-only—read
@@ -96,7 +95,8 @@ Codex, call them with `$` (`$to-spec`). Per-tool setup is in
 2. `/to-spec`: publish the agreed plan as a spec issue.
 3. `/to-tickets`: split the spec into one issue per vertical slice.
 4. `/implement #<issue>`: once per issue, on its own branch, then one PR.
-5. The owner reviews and merges the PR.
+5. The owner approves the PR. Agents may merge only under the
+   [merge rules in CONTRIBUTING.md](CONTRIBUTING.md#workflow).
 
 Do not use `/implement-spec`: it builds a whole spec on one integration branch,
 breaking one issue, one PR.

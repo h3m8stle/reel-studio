@@ -29,7 +29,10 @@
    unchanged. If only `main` advanced, the old base still needs rechecking.
    For fork PRs, use a fresh branch update/Ready from a trusted maintainer and follow GitHub's
    normal workflow approval rules; do not use a privileged workflow to run PR code.
-   The `CI result` check must pass; the repository owner reviews and merges.
+   Before merging, the repository owner must approve the PR, `CI result` must
+   pass, and all branch protection requirements must be met. The owner may merge
+   or explicitly ask an agent to merge on their behalf. Agents must not bypass
+   branch protection.
 5. One concern per pull request; each one passes its tests on its own and does not depend on an unmerged pull request.
 
 ## Commits
