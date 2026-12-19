@@ -25,7 +25,8 @@
    This publishes a review status for those refs and moves the draft to Ready, triggering full CI.
    Use the authenticated coordinator CLI; the Ready button alone does not record a review verdict.
    If more changes are needed, run `gh pr ready <pr> --undo` before pushing, then repeat review
-   and Ready on the new revision. If only `main` advanced, the old base still needs rechecking.
+   and Ready. Returning to Draft invalidates the prior review status even if the head stays
+   unchanged. If only `main` advanced, the old base still needs rechecking.
    For fork PRs, use a fresh branch update/Ready from a trusted maintainer and follow GitHub's
    normal workflow approval rules; do not use a privileged workflow to run PR code.
    The `CI result` check must pass; the repository owner reviews and merges.
