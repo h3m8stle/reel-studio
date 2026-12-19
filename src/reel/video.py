@@ -704,7 +704,7 @@ def stage_gate_review(
         approval_block = (
             f"The cap of agent runs was reached before stage {stage.id!r} made anything to review"
         )
-    return review_gate(
+    review = review_gate(
         video,
         stage,
         state.gates.get(stage.gate, GateState()),
@@ -715,6 +715,27 @@ def stage_gate_review(
         reviewed=reviewed,
         approval_block=approval_block,
     )
+    if (
+        stage.gate == "g3"
+        and review.status == "approved"
+        and reviewed is not None
+        and reviewed.file is not None
+    ):
+        reviewer = review_stage_of(pipeline, stage)
+        if review_file_changed(video, state, reviewer):
+            relative = next(iter(official_paths(reviewer).values()))
+            return GateReview(
+                review.id,
+                review.stage,
+                "blocked",
+                review.paths,
+                note=review.note,
+                error=(
+                    f"Restore the approved G3 review file at {relative} "
+                    "as a regular file with its original bytes."
+                ),
+            )
+    return review
 
 
 def run_capped(state: VideoState, stage: Stage, *, current: bool) -> bool:
@@ -894,13 +915,14 @@ def review_settled(
     return decide_review(record, review, runs_per_round(pipeline, review)) == "clear"
 
 
-def gate_is_approved(video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage) -> bool:
+def recorded_gate_review(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage
+) -> GateReview | None:
+    """Recheck a recorded approval independently of the reviewer's current fingerprint."""
     gate = state.gates.get(maker.gate) if maker.gate is not None else None
     if gate is None or gate.approved_revision is None:
-        return False
-    index = pipeline.stages.index(maker)
-    review = stage_gate_review(video, pipeline, state, index)
-    return review is not None and review.status == "approved"
+        return None
+    return stage_gate_review(video, pipeline, state, pipeline.stages.index(maker))
 
 
 def cross_review_summary(
@@ -1506,7 +1528,8 @@ def inspect_pipeline(
         if stage.id in held_gates:
             gate_index, gate_current = held_gates.pop(stage.id)
             maker = pipeline.stages[gate_index]
-            frozen = gate_is_approved(video, pipeline, state, maker)
+            candidate = recorded_gate_review(video, pipeline, state, maker)
+            frozen = candidate is not None and candidate.status == "approved"
             if (
                 not frozen
                 and reports[stage.id].status == "complete"
@@ -1774,7 +1797,8 @@ def handoff_video(root: Path, name: str) -> Handoff:
         status = inspect_pipeline(video, pipeline, state, settings.params)
         approved = next((review for review in status.gates if review.id == "g3"), None)
         if approved is None or approved.revision is None or approved.status != "approved":
-            raise ReelError("Handoff requires a current approved G3 revision.")
+            detail = f" {approved.error}" if approved is not None and approved.error else ""
+            raise ReelError(f"Handoff requires a current approved G3 revision.{detail}")
         digest = approved.artifact_hashes[artifact].official
         if digest != state.stages[g3.id].artifacts.get(artifact):
             raise ReelError("Final media does not match the approved G3 artifact hash.")
@@ -2526,6 +2550,9 @@ def run_pipeline_pass(
                     state.save(video)
                     if review.status != "approved" and review_clear:
                         review = stage_gate_review(video, pipeline, state, index, current=current)
+        candidate = recorded_gate_review(video, pipeline, state, maker) if maker is not None else None
+        if candidate is not None and candidate.id == "g3" and candidate.status == "blocked":
+            raise ReelError(f"Gate {candidate.id!r} is blocked. {candidate.error}")
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
         attempt_fingerprint = progress.attempt_fingerprint
         # A reviewer needs a fresh attempt if it inherited a legacy failure with no known inputs.
@@ -2542,7 +2569,7 @@ def run_pipeline_pass(
         action: Literal["skip", "run", "exhausted", "capped"] = stage_action(
             progress, max_retries, stale=not current or bool(missing) or review_changed
         )
-        frozen = maker is not None and gate_is_approved(video, pipeline, state, maker)
+        frozen = candidate is not None and candidate.status == "approved"
         if frozen:
             # An approved gate freezes its review: a changed rubric, agent or model
             # does not run the review stage again, and a failed one is not escalated
