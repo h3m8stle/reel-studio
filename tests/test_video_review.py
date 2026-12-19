@@ -225,6 +225,10 @@ def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
     approve(runner, "g3")
     state = channel / "videos/rain/state.json"
     approved = state.read_bytes()
+    # The intact review stays valid even after changing its rubric and model.
+    (channel / "packs/demo/rubric.md").write_text("Use a new rubric.\n")
+    reviewer["model"] = "new-reviewer"
+    write_pack(channel, [*stages, scene, scenes])
     replace = Path.replace
 
     def interrupt(path, destination):
@@ -244,6 +248,68 @@ def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
     assert receipt["path"] == "artifacts/final/final.mp4"
     assert len(adapter.calls) == 2
     assert count.read_text().splitlines() == ["one", "two", "two"]
+
+
+@pytest.mark.parametrize(
+    ("change", "accept_defects"), [("delete", False), ("edit", False), ("edit", True), ("symlink", False)]
+)
+def test_g3_requires_restoring_its_bound_review(tmp_path, channel, video_review, change, accept_defects):
+    _, adapter = video_review
+    if accept_defects:
+        adapter.defects = lambda number: [defect()]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    invoke(runner, "tick", "rain")
+    if accept_defects:
+        shown = invoke(runner, "gate", "show", "rain", "g3")
+        revision = next(
+            line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+        )
+        invoke(runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Frame checked.")
+    else:
+        approve(runner, "g3")
+
+    video = channel / "videos/rain"
+    review = video / "artifacts/check-script/review.json"
+    original = review.read_bytes()
+    changed = None
+    if change == "edit":
+        # The same verdict from different bytes is not the approved file.
+        changed = original + b"\n"
+        review.write_bytes(changed)
+    else:
+        review.unlink()
+        if change == "symlink":
+            changed = original
+            backup = review.with_name("backup.json")
+            backup.write_bytes(original)
+            review.symlink_to(backup.name)
+    state = video / "state.json"
+    before = state.read_bytes()
+    approved = json.loads(before)["gates"]["g3"]["approved_revision"]
+    calls = len(adapter.calls)
+
+    status = invoke(runner, "status", "rain")
+    assert "check-script: complete" not in status
+    assert "g3 (final): blocked" in status
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "g3 (final): blocked" in shown
+    assert "Restore the approved G3 review file" in shown
+    for command in ("tick", "handoff"):
+        result = runner.invoke(main, [command, "rain"])
+        assert result.exit_code == 1, result.output
+        assert "Restore the approved G3 review file" in result.output
+    assert state.read_bytes() == before
+    assert review.is_symlink() == (change == "symlink")
+    assert (review.read_bytes() if review.exists() else None) == changed
+
+    review.unlink(missing_ok=True)
+    review.write_bytes(original)
+    assert "g3 (final): approved" in invoke(runner, "status", "rain")
+    assert "is complete" in invoke(runner, "tick", "rain")
+    invoke(runner, "handoff", "rain")
+    assert json.loads(state.read_bytes())["handoff"]["g3_revision"] == approved
+    assert len(adapter.calls) == calls
 
 
 def test_g3_requires_a_new_approval_when_final_or_its_evidence_changes(tmp_path, channel, video_review):
@@ -275,6 +341,49 @@ def test_g3_requires_a_new_approval_when_final_or_its_evidence_changes(tmp_path,
     (evidence / "subtitles.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nRain falls.\n\n")
     assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
     assert len(adapter.calls) == 3
+
+
+def test_changed_final_gets_fresh_review_after_accepting_a_stopped_repair(tmp_path, channel, video_review):
+    stages, adapter = video_review
+    _, maker, _ = stages
+    maker["command"][2] = (
+        "import os\nif 'REEL_REVIEW_DEFECTS' in os.environ:\n    raise SystemExit(7)\n" + maker["command"][2]
+    )
+    set_max_retries(channel, 0)
+    write_pack(channel, stages)
+    adapter.defects = lambda number: [defect()] if number == 1 else []
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "exited with status 7" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "repair_failed" in shown
+    revision = next(
+        line.removeprefix("Revision: ") for line in shown.splitlines() if line.startswith("Revision: ")
+    )
+    invoke(runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Frame checked.")
+    assert "is complete" in invoke(runner, "tick", "rain")
+    assert len(adapter.calls) == 1
+    approved = invoke(runner, "gate", "show", "rain", "g3")
+    assert "Accepted by owner: bad-frame '00:00.000' at tile:1:1 (target: final) (Frame checked.)" in approved
+    approved_revision = next(
+        line.removeprefix("Revision: ") for line in approved.splitlines() if line.startswith("Revision: ")
+    )
+
+    final = channel / "videos/rain/artifacts/final/final.mp4"
+    with final.open("ab") as media:
+        media.write(b"\0\0\0\x08free")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert len(adapter.calls) == 2
+    assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    stale = runner.invoke(main, ["approve", "rain", "g3", approved_revision])
+    assert stale.exit_code == 1, stale.output
+    assert "does not match the requested revision" in stale.output
+    approve(runner, "g3")
+    invoke(runner, "handoff", "rain")
 
 
 def test_clone_rebuilds_evidence_without_launching_the_reviewer(tmp_path, channel, monkeypatch, video_review):
@@ -1003,6 +1112,12 @@ def test_waiving_a_failed_review_does_not_accept_defects_from_previous_media(tmp
     waived = invoke(runner, "gate", "show", "rain", "g3")
     assert "Accepted by owner: reviewer_failed (Reviewer unavailable.)" in waived
     assert "bad-frame" not in waived
+
+    # The previous media's review is not part of the new, waived revision.
+    video = channel / "videos/rain"
+    (video / "artifacts/check-script/review.json").unlink()
+    invoke(runner, "handoff", "rain")
+    assert json.loads((video / "state.json").read_bytes())["handoff"]["g3_revision"] == revision
 
     with subtitles.open("a") as stream:
         stream.write("\n")
