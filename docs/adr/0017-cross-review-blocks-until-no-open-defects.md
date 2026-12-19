@@ -50,9 +50,9 @@ raise a severity, never lower it. Blocker and major defects block; minor ones ar
 `reel gate show` and are not sent back. An excerpt must occur in the artifact after
 whitespace is normalised, and a video defect must point at a tile or timestamp of the
 contact sheet or a span of the narration; a defect that does not is an invalid file. An
-item the reviewer cannot judge is recorded as such and is never guessed. If the item is
-required by the rubric it goes straight to the owner, because the reviewer could
-otherwise mark everything "cannot judge" to pass.
+item the reviewer cannot judge is recorded with its reason and goes straight to the
+owner. The rubric does not declare optional items, so unknown item codes also go to
+the owner, even when the code matches a defect code.
 
 ## The loop and its limits
 
@@ -147,7 +147,12 @@ clone; the approval of G3 is void in that case already.
   Narration is a UTF-8 JSON array of `{start_ms, end_ms, text}` cues and subtitles are
   UTF-8 SRT. The command writes `index.json`, `narration.json`, `subtitles.srt` and
   numbered PNG contact sheets. Each sheet has three rows and columns, with roughly
-  one sample every two seconds and a timestamp printed below each populated tile.
+  one sample every two seconds starting at the first decoded picture on the final
+  timeline, and a timestamp printed below each populated tile. An empty opening on the
+  MP4 movie timeline, an audio-only lead-in, and an undecodable opening packet do not
+  supply earlier picture evidence.
+  Extraction fails if it cannot establish the first decoded picture's timestamp or
+  if a picture format change resets sampling.
 - A video reviewer's `rubric.targets` lists the stage IDs allowed to receive repairs.
   A defect's `target` is one of these IDs, with `[item-id]` required for a foreach
   stage. Targets can include the final maker and stages it depends on. Stages whose
@@ -173,6 +178,88 @@ clone; the approval of G3 is void in that case already.
   The promoted review file stays bound to the media it judged. If the owner waives a
   failed review of other media, the waiver records the reason without carrying over
   defects from the earlier review.
+
+### Checking visual meaning at G3
+
+A pack can declare the claims its final pictures must convey independently of whether
+the narration and subtitles are correct. Give each critical visual claim a bounded
+interval (`start_ms` inclusive, `end_ms` exclusive on the final timeline), an `id`
+unique in the video, the `intended` meaning and a `reference` the reviewer can use.
+Give `scene` only when the pack knows the scene ID; do not infer it from a subtitle
+cue or the nearest frame. Multiple claims can overlap or belong to the same scene.
+Declare a check for each critical moment; a sample from one moment does not stand
+for the rest of the scene. A reference can describe an authoritative source, excerpt
+or diagram supplied in an existing reviewer `uses` file or in the rubric itself.
+The harness does not resolve references or determine whether a claim is true.
+
+For example, a pack can put the following in `claims.json` and list it in its
+extraction stage's `uses`. For per-video claims, make the same JSON array an
+upstream text artifact and pass the path from the extractor's existing `needs`.
+
+```json
+[
+  {
+    "id": "opening-comparison",
+    "start_ms": 1800,
+    "end_ms": 2700,
+    "scene": "side-by-side",
+    "intended": "The indicator is on the left of the divider.",
+    "reference": "review-layout.md, opening diagram"
+  }
+]
+```
+
+The command calls `extract_evidence(final, narration, subtitles, destination,
+visual_checks=claims)`, where `claims` is that file's path. The helper adds
+`visual_checks` to `index.json`; no new pipeline field or reviewer input is needed.
+The reviewer still reads the pack's Markdown rubric through `uses`. A rubric could
+say: “The divider must be visible at the same time as the indicator. An indicator
+clearly to the right contradicts the explanation. An indicator overlapping the
+divider might be misleading. If the divider is off-screen or obscured, ask for
+evidence that shows both rather than judging from the captions.”
+
+The review file adds a `visual_meaning` array; approximate times or reproduced
+captions are not frame anchors. For example:
+
+```json
+{
+  "defects": [],
+  "visual_meaning": [
+    {
+      "id": "opening-comparison",
+      "result": "misleading",
+      "frames_ms": [2000],
+      "seen": "The indicator straddles the divider and may be read as right of it.",
+      "correction": "Place the indicator fully to the left with a visible gap."
+    }
+  ]
+}
+```
+
+- `supported`: the cited frames positively depict the declared meaning; the
+  reviewer describes what is visible in `seen`. Clean samples alone do not prove
+  that an action or critical detail not shown is correct.
+- `contradiction`: the cited frame depicts a claim incompatible with the explanation.
+- `misleading`: the cited frame plausibly suggests a materially wrong interpretation
+  without plainly contradicting the explanation.
+- `insufficient_evidence`: the frame is absent, illegible or fails to establish a
+  critical detail. `seen` describes what was missing and `correction` asks for the
+  needed evidence rather than guessing a drawing change. If the interval contains no
+  frame, the harness records this outcome even when the reviewer omits the check.
+
+An observable check needs exactly one assessment. Except for `insufficient_evidence`,
+each assessment must cite at least one indexed frame inside the declared interval.
+All non-supported results have a `correction`. `reel gate show` reports the span,
+cited timestamps, scene or unknown, visible and intended meanings, reference and
+correction alongside the G3 revision and the SHA-256 of the exact reviewed final.
+
+These findings go to the owner using the existing `cannot_judge` escalation and
+explicit acceptance or rejection; they never route automatic repairs. Other anchored
+defects keep their existing repair contract. The pack declaration and frame evidence
+are bound to the review file and the normal G3 revision checks; using a changed final
+or evidence requires a new review. This is sampled, in-scene evidence, not approval
+or evidence of continuous playback. Evidence without `visual_checks` keeps its
+previous contract.
 
 ## Considered Options
 

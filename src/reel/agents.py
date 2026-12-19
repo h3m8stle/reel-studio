@@ -297,6 +297,7 @@ class ReviewTask:
     # The owner's rejection note of this gate cycle, which outranks the rubric.
     owner_note: str | None = None
     video_targets: dict[str, tuple[str, ...] | None] | None = None
+    visual_meaning: bool = False
 
 
 def agent_prompt(
@@ -354,6 +355,22 @@ def agent_prompt(
                 "For timed text use narration:START-END or subtitle:START-END in milliseconds "
                 "and quote text from the corresponding cue. "
                 "Preserve the old location for resolved defects.\n\n"
+            )
+        if review_task.visual_meaning:
+            review += (
+                "For each visual_checks entry in index.json, compare the actual sampled frames in its "
+                "half-open interval [start_ms, end_ms) with the narration, captions, intended meaning "
+                "and pack reference. Write a `visual_meaning` array with one entry per check, with `id`, "
+                "`result` (supported, contradiction, misleading or insufficient_evidence), `frames_ms` "
+                "(the exact indexed times you relied on), and `seen` (what the image suggests or what was "
+                "not observable). For any result other than supported, give `correction`: the visual "
+                "change or the evidence needed. A contradiction depicts an incompatible claim; a "
+                "misleading picture plausibly suggests a wrong reading without plainly contradicting "
+                "the explanation. Mark supported only when the frames positively show the declared "
+                "meaning. Captions alone, clean samples outside the check or unobserved critical "
+                "details cannot establish it; mark insufficient_evidence and identify what is missing. "
+                "The scene comes from visual_checks; do not add a `scene` field or guess a repair target. "
+                "The harness shows these findings to the owner; do not duplicate them as repair defects.\n\n"
             )
         if review_task.owner_note is not None:
             review += (

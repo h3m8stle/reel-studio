@@ -1,15 +1,19 @@
 """Generate and read the reproducible evidence bundle for a video review."""
 
+from fractions import Fraction
 from hashlib import file_digest
+from math import ceil
 from pathlib import Path
-from re import fullmatch, split
+from re import fullmatch, match, split
 from struct import pack
-from subprocess import DEVNULL, PIPE, Popen
+from subprocess import DEVNULL, PIPE, CalledProcessError, Popen, check_output
+from tempfile import NamedTemporaryFile
+from typing import Annotated, Self
 from zlib import compress, crc32
 
-from pydantic import Field, TypeAdapter
+from pydantic import AfterValidator, Field, StringConstraints, TypeAdapter, model_validator
 
-from reel.channel import ReelError, Sha256Hex
+from reel.channel import Name, ReelError, Sha256Hex
 from reel.pipeline import StrictModel
 
 WIDTH = 320
@@ -46,9 +50,45 @@ class Frame(StrictModel):
 
     @property
     def timestamp(self) -> str:
-        minutes, fraction = divmod(self.time_ms, 60_000)
-        seconds, milliseconds = divmod(fraction, 1000)
-        return f"{minutes:02}:{seconds:02}.{milliseconds:03}"
+        return timestamp(self.time_ms)
+
+
+def timestamp(time_ms: int) -> str:
+    minutes, fraction = divmod(time_ms, 60_000)
+    seconds, milliseconds = divmod(fraction, 1000)
+    return f"{minutes:02}:{seconds:02}.{milliseconds:03}"
+
+
+type MeaningText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class VisualCheck(StrictModel):
+    """One pack-declared visual claim that must be judged on the finished video."""
+
+    id: Name
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+    intended: MeaningText
+    reference: MeaningText
+    scene: Name | None = None
+
+    @model_validator(mode="after")
+    def check_interval(self) -> Self:
+        if self.end_ms <= self.start_ms:
+            raise ValueError("A visual check must end after its start.")
+        return self
+
+
+def _validate_visual_check_ids(checks: list[VisualCheck]) -> list[VisualCheck]:
+    if len({check.id for check in checks}) != len(checks):
+        raise ValueError("Visual check IDs must be unique.")
+    return checks
+
+
+type VisualChecks = Annotated[
+    list[VisualCheck], Field(min_length=1), AfterValidator(_validate_visual_check_ids)
+]
+VISUAL_CHECKS = TypeAdapter(VisualChecks)
 
 
 class Evidence(StrictModel):
@@ -56,6 +96,7 @@ class Evidence(StrictModel):
     frames: list[Frame] = Field(min_length=1)
     narration: list[Cue]
     subtitles: list[Cue]
+    visual_checks: VisualChecks | None = None
 
     @classmethod
     def read(cls, directory: Path) -> "Evidence":
@@ -66,11 +107,12 @@ class Evidence(StrictModel):
             evidence = cls.model_validate_json(index_path.read_bytes())
             if any(cue.end_ms <= cue.start_ms for cue in (*evidence.narration, *evidence.subtitles)):
                 raise ValueError("A cue ends before or at its start.")
+            start_ms = evidence.frames[0].time_ms
             for index, frame in enumerate(evidence.frames):
                 if (frame.sheet, frame.tile, frame.time_ms) != (
                     index // TILE_COUNT + 1,
                     index % TILE_COUNT + 1,
-                    index * INTERVAL_MS,
+                    start_ms + index * INTERVAL_MS,
                 ):
                     raise ValueError("Frame index does not match the contact sheet sequence.")
             images = evidence.images(directory)
@@ -155,58 +197,125 @@ def write_sheet(destination: Path, tiles: list[tuple[Frame, bytes]]) -> None:
     )
 
 
-def extract_evidence(final: Path, narration: Path, subtitles: Path, destination: Path) -> None:
-    """Pack command helper. Narration uses millisecond cues and subtitles use SRT."""
+def _picture_time_base(final: Path) -> Fraction:
+    """Return the selected video stream's time base on the MP4 movie timeline."""
+    command = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-format_whitelist",
+        "mov",
+        "-select_streams",
+        "V:0",
+        "-show_entries",
+        "stream=time_base",
+        "-of",
+        "default=nw=1:nk=1",
+        "--",
+        str(final),
+    ]
+    try:
+        (time_base,) = check_output(
+            command, cwd=final.parent, stdin=DEVNULL, text=True, shell=False
+        ).splitlines()
+        return Fraction(time_base)
+    except (ArithmeticError, OSError, ValueError, CalledProcessError) as error:
+        raise ReelError("FFprobe could not determine the final's picture clock.") from error
+
+
+def extract_evidence(
+    final: Path, narration: Path, subtitles: Path, destination: Path, *, visual_checks: Path | None = None
+) -> None:
+    """Pack command helper. Read timed text and optional visual checks, then index actual MP4 frames."""
     cues = CUES.validate_json(narration.read_bytes())
+    checks = VISUAL_CHECKS.validate_json(visual_checks.read_bytes()) if visual_checks is not None else None
     subtitle_text = subtitles.read_text(encoding="utf-8-sig")
     with final.open("rb") as source:
         final_digest = file_digest(source, "sha256").hexdigest()
+    final = final.resolve()
+    time_base = _picture_time_base(final)
     destination.mkdir()
     frames: list[Frame] = []
     tiles: list[tuple[Frame, bytes]] = []
     frame_bytes = WIDTH * HEIGHT * 3
-    command = [
-        "ffmpeg",
-        "-v",
-        "error",
-        "-nostdin",
-        "-i",
-        str(final.resolve()),
-        "-an",
-        "-vf",
-        f"fps=1/2:start_time=0:round=up,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
-        f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2",
-        "-pix_fmt",
-        "rgb24",
-        "-threads",
-        "1",
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ]
-    with Popen(command, cwd=destination, stdin=DEVNULL, stdout=PIPE, shell=False) as process:
-        if process.stdout is None:
-            raise ReelError("FFmpeg did not open its frame pipe.")
-        while rgb := process.stdout.read(frame_bytes):
-            if len(rgb) != frame_bytes:
-                raise ReelError("FFmpeg returned an incomplete video frame.")
-            index = len(frames)
-            frame = Frame(
-                sheet=index // TILE_COUNT + 1, tile=index % TILE_COUNT + 1, time_ms=index * INTERVAL_MS
-            )
-            frames.append(frame)
-            tiles.append((frame, rgb))
-            if len(tiles) == TILE_COUNT:
-                write_sheet(destination / f"sheet-{frame.sheet}.png", tiles)
-                tiles.clear()
-        if process.wait() != 0 or not frames:
-            raise ReelError("FFmpeg could not extract video frames.")
+    with (
+        NamedTemporaryFile(mode="r", encoding="ascii") as timing,
+        Path(timing.name).open("ab") as timing_output,
+    ):
+        # Each filter graph flushes its first decoded picture's PTS before sampling.
+        # An inherited append-only descriptor preserves it if FFmpeg rebuilds the graph.
+        clock_fd = timing_output.fileno()
+        clock_filter = (
+            "metadata=mode=add:key=reel_picture_start:value=1:enable='eq(n,0)',"
+            f"metadata=mode=print:key=reel_picture_start:file='pipe\\:{clock_fd}':direct=1"
+        )
+        command = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            # Keep the MOV demuxer's edit-list-adjusted PTS on the movie clock.
+            # The earliest stream start can be later than movie zero.
+            "-copyts",
+            "-i",
+            str(final),
+            "-map",
+            "0:V:0",
+            "-an",
+            "-vf",
+            # Sample from the first real picture so fps cannot pad a leading gap.
+            f"{clock_filter},setpts=PTS-STARTPTS,fps=1/2:round=up,"
+            f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2",
+            "-pix_fmt",
+            "rgb24",
+            "-threads",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]
+        with Popen(
+            command, cwd=destination, stdin=DEVNULL, stdout=PIPE, pass_fds=(clock_fd,), shell=False
+        ) as process:
+            if process.stdout is None:
+                raise ReelError("FFmpeg did not open its frame pipe.")
+            start_ms = 0
+            while rgb := process.stdout.read(frame_bytes):
+                if len(rgb) != frame_bytes:
+                    raise ReelError("FFmpeg returned an incomplete video frame.")
+                index = len(frames)
+                if index == 0:
+                    first = match(r"frame:0\s+pts:\s*(-?\d+)\s", timing.readline())
+                    if first is None or timing.readline() != "reel_picture_start=1\n":
+                        raise ReelError("FFmpeg did not report the first decoded picture's timestamp.")
+                    start_ms = ceil(int(first[1]) * time_base * 1000)
+                frame = Frame(
+                    sheet=index // TILE_COUNT + 1,
+                    tile=index % TILE_COUNT + 1,
+                    time_ms=start_ms + index * INTERVAL_MS,
+                )
+                frames.append(frame)
+                tiles.append((frame, rgb))
+                if len(tiles) == TILE_COUNT:
+                    write_sheet(destination / f"sheet-{frame.sheet}.png", tiles)
+                    tiles.clear()
+            if process.wait() != 0 or not frames:
+                raise ReelError("FFmpeg could not extract video frames.")
+            if timing.read(1):
+                raise ReelError("The final's picture format changed while sampling video evidence.")
     if tiles:
         write_sheet(destination / f"sheet-{frames[-1].sheet}.png", tiles)
     evidence = Evidence(
-        final_sha256=final_digest, frames=frames, narration=cues, subtitles=subtitle_cues(subtitle_text)
+        final_sha256=final_digest,
+        frames=frames,
+        narration=cues,
+        subtitles=subtitle_cues(subtitle_text),
+        visual_checks=checks,
     )
-    (destination / "index.json").write_text(evidence.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    (destination / "index.json").write_text(
+        evidence.model_dump_json(indent=2, exclude_none=True) + "\n", encoding="utf-8"
+    )
     (destination / "narration.json").write_text(
         CUES.dump_json(cues, indent=2).decode() + "\n", encoding="utf-8"
     )

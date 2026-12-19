@@ -70,10 +70,10 @@ from reel.cross_review import (
     copy_reviewer_inputs,
     decide_review,
     defects_json,
+    freeze_review,
     parse_review,
     summarize_cross_review,
     validate_review,
-    with_effective_severities,
 )
 from reel.dependencies import prepare_dependencies
 from reel.fingerprint import VideoParam, digest_payload, stage_fingerprint, stage_params
@@ -869,7 +869,8 @@ def official_review(
     if not isinstance(reviewer, AgentStage):
         raise ReelError(f"Review stage {reviewer.id!r} must be an agent stage.")
     severities = review_severities(pack_dir, reviewer)
-    review = parse_review(promoted_review_bytes(video, state, reviewer), severities, frozen=frozen)
+    contents = promoted_review_bytes(video, state, reviewer)
+    review = parse_review(contents, severities, frozen=frozen, promoted=True)
     return replace(
         review, accepted=accepted, video=bool(reviewer.rubric and reviewer.rubric.targets)
     ), severities
@@ -930,9 +931,9 @@ def cross_review_summary(
     pipeline: ResolvedPipeline,
     state: VideoState,
     maker: Stage,
+    gate: GateReview,
     *,
     reviewer_current: bool,
-    frozen: bool,
     show_failed_attempt: bool,
 ) -> CrossReviewSummary:
     """Summarise the review for status output; a review that cannot be read is reported, not fatal."""
@@ -942,17 +943,25 @@ def cross_review_summary(
         summary = summarize_cross_review(record, None, None)
         return replace(summary, verdict="not_reviewed", escalation=None)
     reviewer = review_stage_of(pipeline, maker)
+    frozen = gate.status == "approved"
+    reviewable_revision = frozen or (gate.status == "waiting" and not gate.nothing_to_approve)
     review = severities = None
     # A capped video repair can still show previously identified defects.
     escalated_video = isinstance(maker.review, list) and record is not None and record.escalation is not None
     reviewed = recorded_review(state, maker)
-    readable = reviewed is not None and reviewed.file is not None and (reviewer_current or escalated_video)
     try:
-        if readable:
+        if reviewed is not None and reviewed.file is not None and (reviewer_current or escalated_video):
             accepted = record.accepted if record is not None else ()
             review, severities = official_review(
                 video, pipeline.pack_dir, state, reviewer, accepted, frozen=frozen or escalated_video
             )
+            unsettled = reviewer_current and not escalated_video and review.needs_owner
+            if review.visual_binding is not None and not (reviewable_revision or unsettled):
+                if record is not None and record.escalation == "cannot_judge":
+                    # The escalation belongs to the old review, not the newly upcoming revision.
+                    return summarize_cross_review(record.model_copy(update={"escalation": None}), None, None)
+                # A stopped repair may still explain its old defects on a reject-only gate.
+                review = replace(review, visual_binding=None, visual_meaning=())
     except (ReelError, OSError) as error:
         summary = summarize_cross_review(record, None, None)
         return replace(summary, error=str(error))
@@ -1589,8 +1598,8 @@ def inspect_pipeline(
                 pipeline,
                 state,
                 gated,
+                review,
                 reviewer_current=reports[stage.id].status == "complete",
-                frozen=review.status == "approved",
                 # A rejection-only gate can still show the failed review's diagnostics.
                 show_failed_attempt=review_clear or review.status != "upcoming",
             )
@@ -2983,6 +2992,7 @@ def run_stage(
                         previous_defects,
                         review_task.owner_note,
                         review_task.video_targets,
+                        bool(evidence and evidence.visual_checks),
                     )
                 prompt = agent_prompt(
                     stage,
@@ -3085,7 +3095,7 @@ def run_stage(
                 if evidence is None
                 else []
             )
-            validate_review(
+            review = validate_review(
                 review,
                 target=review_task.target,
                 artifact_texts=reviewed_texts,
@@ -3093,9 +3103,8 @@ def run_stage(
                 evidence=evidence,
                 video_targets=review_task.video_targets,
             )
-            # Record each severity as judged now, so a later rubric edit cannot
-            # change what an approved review showed (ADR-0017).
-            review_path.write_bytes(with_effective_severities(contents, review))
+            # Freeze the effective severities and evidence, not the later pack files.
+            review_path.write_bytes(freeze_review(contents, review))
         hashes = inspect_artifacts(candidate, stage.produces)
 
         checks.run(stage, candidate, hashes, lock_fd, warn)

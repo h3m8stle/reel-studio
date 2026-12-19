@@ -11,8 +11,9 @@ validates the file, computes the verdict and decides whether the maker runs
 again or the gate opens with a reason.
 """
 
+from bisect import bisect_left
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import JSONDecodeError, dumps, loads
 from pathlib import Path
@@ -21,12 +22,12 @@ from typing import Literal
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
-from pydantic import Field
+from pydantic import Field, TypeAdapter, ValidationError
 
-from reel.channel import ReelError, Sha256Hex
+from reel.channel import Name, ReelError, Sha256Hex
 from reel.integrity import ArtifactCopy, DirectoryCopy, read_copy, write_copy
 from reel.pipeline import BLOCKED_FILENAME, RubricSeverities, Severity, StrictModel, relative_path
-from reel.video_evidence import Evidence
+from reel.video_evidence import Evidence, MeaningText, VisualChecks, timestamp
 
 # Defaults to tune on real Shorts; making them channel settings needs the owner's approval.
 MAX_REVIEWS = 5
@@ -60,6 +61,7 @@ REVIEW_SCHEMA: dict[str, object] = {
                 },
             },
         },
+        "visual_meaning": {"type": "array"},
         "cannot_judge": {
             "type": "array",
             "items": {
@@ -240,6 +242,24 @@ class CrossReviewState(StrictModel):
         self.repair_promoted = False
 
 
+class VisualAssessment(StrictModel):
+    id: Name
+    result: Literal["supported", "contradiction", "misleading", "insufficient_evidence"]
+    frames_ms: list[int]
+    seen: MeaningText
+    correction: MeaningText | None = None
+
+
+VISUAL_ASSESSMENTS = TypeAdapter(list[VisualAssessment])
+
+
+class VisualBinding(StrictModel):
+    """Evidence context recorded by the harness, never asserted by the reviewer."""
+
+    final_sha256: Sha256Hex
+    checks: VisualChecks
+
+
 @dataclass(frozen=True)
 class UnjudgedItem:
     item: str
@@ -253,6 +273,13 @@ class Review:
     # Defects the owner accepted on an earlier revision; they no longer block.
     accepted: tuple[AcceptedDefectKey, ...] = ()
     video: bool = False
+    visual_meaning: tuple[VisualAssessment, ...] = ()
+    visual_binding: VisualBinding | None = None
+
+    @property
+    def needs_owner(self) -> bool:
+        # Rubrics do not declare optional items, and visual findings never route automatic repairs.
+        return bool(self.cannot_judge) or any(item.result != "supported" for item in self.visual_meaning)
 
     @property
     def open_defects(self) -> tuple[Defect, ...]:
@@ -333,7 +360,9 @@ def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def parse_review(contents: bytes, severities: RubricSeverities, *, frozen: bool = False) -> Review:
+def parse_review(
+    contents: bytes, severities: RubricSeverities, *, frozen: bool = False, promoted: bool = False
+) -> Review:
     """Read a review file against its schema and the rubric's severity table.
 
     A frozen review was validated against the rubric of its time, which may have
@@ -343,6 +372,12 @@ def parse_review(contents: bytes, severities: RubricSeverities, *, frozen: bool 
         data = loads(contents.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
     except (UnicodeDecodeError, JSONDecodeError) as error:
         raise InvalidReviewError(f"The review file is not UTF-8 JSON: {error}") from error
+    binding = None
+    if promoted and isinstance(data, dict) and "visual_binding" in data:
+        try:
+            binding = VisualBinding.model_validate(data.pop("visual_binding"))
+        except ValidationError as error:
+            raise InvalidReviewError(f"Invalid promoted visual evidence: {error}") from error
     mismatch = best_match(REVIEW_VALIDATOR.iter_errors(data))
     if mismatch is not None or not isinstance(data, dict):
         where = "/".join(str(part) for part in mismatch.absolute_path) if mismatch else ""
@@ -387,19 +422,81 @@ def parse_review(contents: bytes, severities: RubricSeverities, *, frozen: bool 
             )
         )
     items = tuple(UnjudgedItem(entry["item"], entry["reason"]) for entry in data.get("cannot_judge", []))
-    return Review(tuple(defects), items)
+    try:
+        visual_meaning = VISUAL_ASSESSMENTS.validate_python(data.get("visual_meaning", []))
+    except ValidationError as error:
+        raise InvalidReviewError(f"Invalid visual meaning assessment: {error}") from error
+    if promoted:
+        if binding is None:
+            if visual_meaning:
+                raise InvalidReviewError("Promoted visual meaning assessments require a visual binding.")
+        elif len(visual_meaning) != len(binding.checks) or {item.id for item in visual_meaning} != {
+            check.id for check in binding.checks
+        }:
+            raise InvalidReviewError("Promoted visual meaning must assess each bound check exactly once.")
+    return Review(tuple(defects), items, visual_meaning=tuple(visual_meaning), visual_binding=binding)
 
 
-def with_effective_severities(contents: bytes, review: Review) -> bytes:
-    """Return a parsed review file with every defect's effective severity written in.
-
-    The field is part of the reviewer's schema already, so the promoted file stays
-    valid; only an omitted or lower-than-computed value changes.
-    """
+def freeze_review(contents: bytes, review: Review) -> bytes:
+    """Freeze the effective severities and the context of any visual meaning assessment."""
     data = loads(contents.decode("utf-8"))
     for entry, defect in zip(data["defects"], review.defects, strict=True):
         entry["severity"] = defect.severity
+    if review.visual_binding is not None:
+        data["visual_binding"] = review.visual_binding.model_dump(mode="json", exclude_none=True)
+        data["visual_meaning"] = [
+            item.model_dump(mode="json", exclude_none=True) for item in review.visual_meaning
+        ]
     return (dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def bind_visual_meaning(review: Review, evidence: Evidence | None) -> Review:
+    if evidence is None or not evidence.visual_checks:
+        if review.visual_meaning:
+            raise InvalidReviewError("Visual meaning assessments require declared visual checks.")
+        return review
+    checks = evidence.visual_checks
+    by_id = {item.id: item for item in review.visual_meaning}
+    if len(by_id) != len(review.visual_meaning) or by_id.keys() - {check.id for check in checks}:
+        raise InvalidReviewError("Visual meaning assessments must refer to distinct declared visual checks.")
+    ordered_times = [frame.time_ms for frame in evidence.frames]
+    frame_times = set(ordered_times)
+    assessments = []
+    for check in checks:
+        item = by_id.get(check.id)
+        if item is None:
+            first = bisect_left(ordered_times, check.start_ms)
+            if first < len(ordered_times) and ordered_times[first] < check.end_ms:
+                raise InvalidReviewError(f"Missing visual meaning assessment for {check.id!r}.")
+            # A structural coverage gap is knowable without asking a reviewer to interpret the video.
+            assessments.append(
+                VisualAssessment(
+                    id=check.id,
+                    result="insufficient_evidence",
+                    frames_ms=[],
+                    seen="No indexed frame in the needed span.",
+                    correction="Inspect the final at this moment or provide representative frames from it.",
+                )
+            )
+            continue
+        if len(set(item.frames_ms)) != len(item.frames_ms) or any(
+            moment not in frame_times or not check.start_ms <= moment < check.end_ms
+            for moment in item.frames_ms
+        ):
+            raise InvalidReviewError(f"Visual check {check.id!r} cites a repeated or out-of-range frame.")
+        if item.result != "insufficient_evidence" and not item.frames_ms:
+            raise InvalidReviewError(
+                f"Visual check {check.id!r} requires an indexed frame in its interval, "
+                "or record insufficient_evidence."
+            )
+        if item.result != "supported" and item.correction is None:
+            raise InvalidReviewError(f"Visual check {check.id!r} requires a correction or evidence request.")
+        assessments.append(item)
+    return replace(
+        review,
+        visual_meaning=tuple(assessments),
+        visual_binding=VisualBinding(final_sha256=evidence.final_sha256, checks=checks),
+    )
 
 
 def validate_review(
@@ -410,8 +507,9 @@ def validate_review(
     previous: tuple[Defect, ...] | None,
     evidence: Evidence | None = None,
     video_targets: dict[str, tuple[str, ...] | None] | None = None,
-) -> None:
-    """Check what the schema cannot: targets, excerpts and the defects carried from the last round."""
+) -> Review:
+    """Validate the review and bind visual assessments to the evidence for promotion."""
+    review = bind_visual_meaning(review, evidence)
     texts = [normalize_whitespace(text) for text in artifact_texts]
     video = evidence is not None and video_targets is not None
     seen: set[tuple[str, ...]] = set()
@@ -460,14 +558,14 @@ def validate_review(
     if missing:
         codes = ", ".join(sorted(repr(identity[0]) for identity in missing))
         raise InvalidReviewError(f"The review file must mark each previous defect open or resolved: {codes}.")
+    return review
 
 
 def decide_review(
     record: CrossReviewState, review: Review, runs_per_round: int
 ) -> Literal["clear", "rerun"] | Escalation:
     """Decide what follows a review: the gate opens clear, the maker runs again, or the owner decides."""
-    # The rubric has no optional-item declarations. Defect codes do not declare items.
-    if review.cannot_judge:
+    if review.needs_owner:
         return "cannot_judge"
     if not review.blocking:
         return "clear"
@@ -553,6 +651,8 @@ class CrossReviewSummary:
     cannot_judge: tuple[str, ...] = ()
     accepted: tuple[Acceptance, ...] = ()
     error: str | None = None
+    visual_meaning: tuple[VisualAssessment, ...] = ()
+    visual_binding: VisualBinding | None = None
 
 
 def summarize_cross_review(
@@ -580,7 +680,7 @@ def summarize_cross_review(
         verdict = "not_reviewed"
     elif frozen:
         verdict = "frozen"
-    elif review.cannot_judge:
+    elif review.needs_owner:
         verdict = "needs_tick"
     else:
         verdict = "blocking" if review.blocking else "clear"
@@ -598,6 +698,8 @@ def summarize_cross_review(
         review.minor if review is not None else (),
         tuple(unjudged),
         tuple(record.acceptances),
+        visual_meaning=review.visual_meaning if review is not None else (),
+        visual_binding=review.visual_binding if review is not None else None,
     )
 
 
@@ -617,19 +719,49 @@ def _escape_cli_line(text: str) -> str:
     )
 
 
+def describe_visual_meaning(binding: VisualBinding, assessment: tuple[VisualAssessment, ...]) -> list[str]:
+    results = {item.id: item for item in assessment}
+    lines = [
+        f"Reviewed final SHA-256: {binding.final_sha256}",
+        "Visual meaning evidence: sampled frames only.",
+    ]
+    for check in binding.checks:
+        item = results[check.id]
+        result = item.result.replace("_", " ")
+        frames = ", ".join(timestamp(moment) for moment in item.frames_ms)
+        span = f"{timestamp(check.start_ms)}–{timestamp(check.end_ms)}"
+        lines.extend(
+            (
+                f"Visual meaning — {result} at {span} ({check.id})",
+                f"  Scene: {check.scene or 'unknown — no scene repair routed'}",
+                f"  Frames: {frames or 'none cited in the needed span'}",
+                f"  Seen: {_escape_cli_line(item.seen)}",
+                f"  Intended: {_escape_cli_line(check.intended)}",
+                f"  Reference: {_escape_cli_line(check.reference)}",
+            )
+        )
+        if item.correction is not None:
+            lines.append(f"  Correction: {_escape_cli_line(item.correction)}")
+    return lines
+
+
 def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> list[str]:
     """Format a cross-review summary; minor defects only in the detailed view."""
     if summary.error is not None:
         return [f"Cross-review: cannot read the review: {summary.error}"]
-    if summary.escalation is not None:
-        verdict = f"waiting for the owner, {ESCALATION_TEXT[summary.escalation]} ({summary.escalation})"
+    cannot_judge = ESCALATION_TEXT["cannot_judge"]
+    if any(item.result != "supported" for item in summary.visual_meaning):
+        cannot_judge = "visual meaning findings need the owner's decision"
+    if (escalation := summary.escalation) is not None:
+        explanation = cannot_judge if escalation == "cannot_judge" else ESCALATION_TEXT[escalation]
+        verdict = f"waiting for the owner, {explanation} ({escalation})"
     else:
         verdict = {
             "clear": "clear",
             "blocking": "blocking defects open; the stage runs again",
             "not_reviewed": "not reviewed yet",
             "escalated": "waiting for the owner",
-            "needs_tick": f"{ESCALATION_TEXT['cannot_judge']}. Run reel tick to settle the review.",
+            "needs_tick": f"{cannot_judge}. Run reel tick to settle the review.",
             "frozen": "frozen while the gate is approved",
         }[summary.verdict]
     lines = [
@@ -640,6 +772,8 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
     lines.extend(f"Blocking defect: {describe_defect(defect)}" for defect in summary.blocking)
     if detailed:
         lines.extend(f"Minor defect: {describe_defect(defect)}" for defect in summary.minor)
+        if summary.visual_binding is not None:
+            lines.extend(describe_visual_meaning(summary.visual_binding, summary.visual_meaning))
     lines.extend(f"Cannot judge: {_escape_cli_line(item)}" for item in summary.cannot_judge)
     for acceptance in summary.accepted:
         for key in acceptance.defects:
