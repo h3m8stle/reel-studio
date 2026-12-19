@@ -9,6 +9,7 @@ from hashlib import file_digest, sha256
 from html import escape
 from pathlib import Path
 
+from scene_plan import sample_scenes, timeline, unique_object
 from video_format import Layout, video_format
 from voice import verify_recording
 
@@ -54,15 +55,6 @@ def checked_path(value: object) -> tuple[str, bool]:
     return " ".join(tokens), may_fill
 
 
-def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Duplicate key {key!r} in art.json.")
-        result[key] = value
-    return result
-
-
 def drawings(contents: bytes) -> dict[str, str]:
     art = json.loads(contents, object_pairs_hook=unique_object)
     if not isinstance(art, dict) or art.keys() != PALETTES.keys():
@@ -102,12 +94,22 @@ def measure(beats: dict[str, str], canvas: Layout) -> dict[str, tuple[int, list[
 
 def render(canvas: Layout) -> None:
     inputs = {name: Path(path) for name, path in json.loads(os.environ["REEL_INPUTS"]).items()}
-    # Bind the exact bytes rendered, even if an input is replaced and restored.
-    art_bytes = inputs.pop("art").read_bytes()
-    beat_bytes = inputs.pop("beats").read_bytes()
-    pictures = drawings(art_bytes)
-    beats = json.loads(beat_bytes)
-    hashes = {"art": sha256(art_bytes).hexdigest(), "beats": sha256(beat_bytes).hexdigest()}
+    # Bind the exact bytes checked and rendered, even if an input is replaced and restored.
+    snapshots = {name: inputs.pop(name).read_bytes() for name in ("art", "beats", "scene-list", "subtitles")}
+    scenes = timeline(snapshots["scene-list"], snapshots["subtitles"])
+    beats = json.loads(snapshots["beats"], object_pairs_hook=unique_object)
+    if not isinstance(beats, dict) or beats.keys() != PALETTES.keys():
+        raise ValueError("beats.json: expected exactly hook, mechanism and payoff.")
+    captions = {}
+    for role, number in sample_scenes(len(scenes)).items():
+        scene = scenes[number - 1]
+        caption = scene["data"]["caption"]
+        if beats[role] != caption:
+            raise ValueError(f"beats.json: {role} does not match {scene['id']}.")
+        captions[role] = caption
+
+    pictures = drawings(snapshots["art"])
+    hashes = {name: sha256(contents).hexdigest() for name, contents in snapshots.items()}
     for name, path in inputs.items():
         with path.open("rb") as stream:
             hashes[name] = file_digest(stream, "sha256").hexdigest()
@@ -115,9 +117,9 @@ def render(canvas: Layout) -> None:
     metadata = json.dumps(hashes, sort_keys=True)
     width, height, art_x, art_y, card_x, card_y, card_width, card_height, radius = canvas
     # Keep the portable Short preview on hosts without the AppKit renderer.
-    measured = measure(beats, canvas) if sys.platform == "darwin" or width > height else {}
+    measured = measure(captions, canvas) if sys.platform == "darwin" or width > height else {}
     for name, (top, bottom) in PALETTES.items():
-        lines = beats[name].splitlines()
+        lines = captions[name].split("\n")
         labels = []
         if measured:
             size, widths = measured[name]
@@ -156,6 +158,6 @@ if __name__ == "__main__":
                 sys.exit("Invalid art.json: expected a JSON file, not a directory.")
         else:
             render(video_format(sys.argv[1:]).layout)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.CalledProcessError) as error:
         print(f"Cannot prepare style board: {error}", file=sys.stderr)
         sys.exit(2 if checking and isinstance(error, OSError) else 1)

@@ -6,10 +6,10 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unicodedata import category
 
+from scene_plan import unique_object, validate_caption
 from scenes import checked_layers
-from style import PALETTES, unique_object
+from style import PALETTES
 from video_format import Layout, video_format
 
 
@@ -58,14 +58,7 @@ def verify(directory: Path, frames: int, canvas: Layout) -> None:
 
 def render(canvas: Layout) -> None:
     scene = json.loads(Path(os.environ["REEL_ITEM"]).read_bytes(), object_pairs_hook=unique_object)["data"]
-    caption = scene["caption"]
-    if (
-        not isinstance(caption, str)
-        or caption.count("\n") > 1
-        or not all(line.strip() for line in caption.split("\n"))
-        or any(category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in caption if char != "\n")
-    ):
-        raise ValueError("Expected one or two nonempty caption lines without control characters.")
+    validate_caption(scene["caption"])
     scene["layers"] = checked_layers(scene["layers"])
     frames, start_frame, end_frame = scene["frames"], scene["on"], scene["off"]
     if (
