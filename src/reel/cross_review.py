@@ -15,6 +15,7 @@ from bisect import bisect_left
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from itertools import islice
 from json import JSONDecodeError, dumps, loads
 from pathlib import Path
 from re import fullmatch
@@ -219,7 +220,13 @@ class CrossReviewState(StrictModel):
 
     @property
     def accepted(self) -> tuple[AcceptedDefectKey, ...]:
-        keys = {tuple(key.as_list()): key for item in self.acceptances for key in item.defects}
+        return self.accepted_defects()
+
+    def accepted_defects(self, *, before_latest: bool = False) -> tuple[AcceptedDefectKey, ...]:
+        acceptances: Iterable[Acceptance] = self.acceptances
+        if before_latest and self.acceptances:
+            acceptances = islice(self.acceptances, len(self.acceptances) - 1)
+        keys = {tuple(key.as_list()): key for item in acceptances for key in item.defects}
         return tuple(keys[name] for name in sorted(keys))
 
     @property

@@ -92,6 +92,7 @@ from reel.gates import (
     rejected_without_artifacts,
     restored_approval_artifacts,
     review_gate,
+    review_revision,
     reviewed_item_hashes,
     snapshot_rejected_artifacts,
     snapshot_rejected_item,
@@ -123,6 +124,7 @@ from reel.pipeline import (
     select_dependencies,
     stage_dependencies,
 )
+from reel.playback import PlaybackPlan, PlaybackResult, playback_review
 from reel.positioning import (
     BoundaryReview,
     active_g1_revision,
@@ -773,11 +775,14 @@ def repair_attempt(state: VideoState, target: tuple[str, str | None]) -> Attempt
     return progress.items[item] if item is not None else progress
 
 
-def recorded_review(state: VideoState, stage: Stage) -> ReviewRecord | None:
+def recorded_review(
+    state: VideoState, stage: Stage, *, before_latest_acceptance: bool = False
+) -> ReviewRecord | None:
     """Return the review part of a reviewed stage's gate revision.
 
     It uses the hash recorded when the review file was promoted, so the review
     of an approved gate stays frozen while its review stage is stale.
+    A caller reconstructing the revision just before acceptance can omit its keys.
     """
     if stage.reviewer is None:
         return None
@@ -786,9 +791,10 @@ def recorded_review(state: VideoState, stage: Stage) -> ReviewRecord | None:
     file = next(iter(state.stages[stage.reviewer].artifacts.values()), None)
     if record is None:
         return ReviewRecord(file)
+    accepted = record.accepted_defects(before_latest=before_latest_acceptance)
     if record.waived_media_revision is not None:
-        return ReviewRecord(None, record.accepted, record.waived_media_revision)
-    return ReviewRecord(file, record.accepted, record.media_revision)
+        return ReviewRecord(None, accepted, record.waived_media_revision)
+    return ReviewRecord(file, accepted, record.media_revision)
 
 
 def video_review_media(video: Path, pipeline: ResolvedPipeline, maker: Stage) -> str | None:
@@ -1605,6 +1611,13 @@ def inspect_pipeline(
             )
             review = replace(review, cross_review=summary)
         if review is not None:
+            if (
+                review.id == "g3"
+                and pipeline.playback is not None
+                and review.artifact_hashes
+                and review.revision is not None
+            ):
+                review = _gate_playback(video, pipeline.playback, state, gated, review, review.revision)
             gates.append(review)
         ready = reports[gated.id].status == "complete" and (review is None or review.status == "approved")
         reachable = reachable and ready
@@ -1612,6 +1625,36 @@ def inspect_pipeline(
             awaiting = awaiting_revision(reports[gated.id], gate_current, review)
             unavailable.update(dict.fromkeys(gated.produces, awaiting))
     return VideoStatus(reports, tuple(gates), g1_revision=state.g1_revision)
+
+
+def _gate_playback(
+    video: Path,
+    plan: PlaybackPlan,
+    state: VideoState,
+    stage: Stage,
+    review: GateReview,
+    revision: str,
+) -> GateReview:
+    gate = state.gates.get(review.id)
+    if review.status == "approved" and gate is not None and (record := gate.cross_review) is not None:
+        # Accepting agent defects at approval can add keys to the G3 revision. The
+        # owner played the same MP4 against the revision immediately before that decision.
+        if record.acceptances and (latest := record.acceptances[-1]).revision == revision and latest.defects:
+            reviewed = recorded_review(state, stage, before_latest_acceptance=True)
+            if reviewed is not None:
+                revision = review_revision(
+                    video,
+                    stage,
+                    gate.review_round,
+                    review.artifact_hashes,
+                    reviewed,
+                    g1_generation=gate.g1_generation,
+                )
+    try:
+        playback = playback_review(video, plan, revision, review.paths, review.artifact_hashes)
+    except (ReelError, OSError) as error:
+        return replace(review, playback_error=str(error))
+    return replace(review, playback=playback)
 
 
 def awaiting_revision(report: StageReport, current: bool, review: GateReview | None) -> bool:
@@ -1982,6 +2025,43 @@ def tick_video(
         )
 
 
+def record_gate_playback(
+    root: Path, name: str, revision: str, criterion: str, result: PlaybackResult, reason: str
+) -> None:
+    require_outside_stage("Cannot record gate playback")
+    video = find_video(root, name)
+    with shared_packs_lock(root), lock_video(video):
+        state = _read_video_state(video)
+        recover_promotions(video, state)
+        recover_agent_guards(video, state)
+        settings = VideoSettings.read(video / "video.yaml")
+        pipeline = video_pipeline(root, settings, state, validate_checks=False)
+        status = inspect_pipeline(video, pipeline, state, settings.params)
+        for review in status.gates:
+            if review.id == "g3":
+                break
+            if review.status != "approved":
+                raise ReelError(f"Resolve earlier gate {review.id!r} before recording G3 playback.")
+        else:
+            raise ReelError("This video has no G3 gate.")
+        if review.status not in {"waiting", "approved"}:
+            raise ReelError("G3 has no current revision for owner playback. Run reel gate show.")
+        if review.playback_error is not None:
+            raise ReelError(review.playback_error)
+        if review.playback is None:
+            raise ReelError("This G3 revision has no continuous playback criteria.")
+        review.playback.record(
+            video, revision, criterion, result, reason, approved=review.status == "approved"
+        )
+
+
+def _require_gate_playback(review: GateReview) -> None:
+    if review.playback_error is not None:
+        raise ReelError(review.playback_error)
+    if review.playback is not None:
+        review.playback.require_recorded()
+
+
 def decide_gate(
     root: Path,
     name: str,
@@ -2028,6 +2108,7 @@ def decide_gate(
         stage = next(stage for stage in pipeline.stages if stage.id == review.stage)
         acceptance = None
         if note is None:
+            _require_gate_playback(review)
             acceptance = review_acceptance(video, pipeline, state, stage, status, gate, accept_reason)
         if stage.foreach:
             decide_foreach_gate(root, video, pipeline, state, stage, gate, revision, note, lock_fd, warn)
@@ -2072,12 +2153,17 @@ def decide_gate(
                 )
                 current_settings = VideoSettings.read(video / "video.yaml")
                 current = video_pipeline(root, current_settings, state, validate_checks=False)
-                if pipeline.pack_dir != current.pack_dir or pipeline.stages != current.stages:
+                if (
+                    pipeline.pack_dir != current.pack_dir
+                    or pipeline.stages != current.stages
+                    or pipeline.playback != current.playback
+                ):
                     raise ReelError("The pipeline changed during approval checks. Run reel gate show again.")
                 current_status = inspect_pipeline(video, current, state, current_settings.params)
                 current_review = next((item for item in current_status.gates if item.is_active), None)
                 if current_review is None or current_review.id != gate or current_review.revision != revision:
                     raise ReelError("The review changed during approval checks. Run reel gate show again.")
+                _require_gate_playback(current_review)
                 verify_review_unchanged(video, pipeline, state, stage)
             except (ReelError, OSError) as error:
                 record.error = error.summary if isinstance(error, BlockingCheckError) else str(error)

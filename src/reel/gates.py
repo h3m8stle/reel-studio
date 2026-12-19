@@ -24,6 +24,7 @@ from reel.checks import BlockingCheckError, StageChecks
 from reel.cross_review import AcceptedDefectKey, CrossReviewState, CrossReviewSummary
 from reel.fingerprint import digest_payload
 from reel.pipeline import Stage, StrictModel
+from reel.playback import PlaybackReview
 
 
 class GateRejection(StrictModel):
@@ -116,6 +117,8 @@ class GateReview:
     # The run cap stopped the stage before it made anything: the owner can only reject.
     nothing_to_approve: bool = False
     artifact_hashes: dict[str, ArtifactHashes] = field(default_factory=dict)
+    playback: PlaybackReview | None = None
+    playback_error: str | None = None
 
     @property
     def is_active(self) -> bool:

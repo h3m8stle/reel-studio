@@ -134,7 +134,7 @@ OUTSIDE = {
 }
 
 
-def meaning_pack(channel, tmp_path, monkeypatch, kit, *, correct=False, gap=False):
+def meaning_pack(channel, tmp_path, monkeypatch, kit, *, correct=False, gap=False, playback=False):
     if not shutil.which("ffmpeg"):
         pytest.skip("ffmpeg is needed to render test evidence")
     prefix, final, evidence, rubric = (kit[key] for key in ("prefix", "final", "evidence", "rubric"))
@@ -235,6 +235,18 @@ def meaning_pack(channel, tmp_path, monkeypatch, kit, *, correct=False, gap=Fals
             "produces": {f"{prefix}-notes": {"path": "review.json"}},
         },
     ]
+    if playback:
+        declaration = "reel-g3-playback.txt"
+        stages[0]["uses"] = [speech, declaration]
+        criteria = {
+            "id": "spoken-direction",
+            "intervals": [{"start_ms": 0, "end_ms": 3800}],
+            "keep": "Keep the divider in view.",
+            "change": "Hear the direction as the scene plays.",
+        }
+        (pack / declaration).write_text(
+            "reel:g3-playback:v1\n" + json.dumps({"final": final, "criteria": [criteria]})
+        )
     (pack / "pack.yaml").write_text(yaml.safe_dump({"pipelines": {"text": {"stages": stages}}}))
     adapter = VisualReviewer(kit)
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
@@ -319,11 +331,14 @@ def test_g3_discards_a_visual_escalation_when_its_revision_changes(channel, tmp_
     assert f"Reviewed final SHA-256: {new_digest}" in fresh
 
 
+@pytest.mark.parametrize("playback", [False, True], ids=["visual-only", "with-playback"])
 def test_g3_shows_visual_evidence_for_the_approvable_revision_after_repair_stops(
-    channel, tmp_path, monkeypatch
+    channel, tmp_path, monkeypatch, playback
 ):
     set_max_retries(channel, 0)
-    runner, adapter, final = meaning_pack(channel, tmp_path, monkeypatch, LEFT, correct=True)
+    runner, adapter, final = meaning_pack(
+        channel, tmp_path, monkeypatch, LEFT, correct=True, playback=playback
+    )
     adapter.defects = [
         {
             "code": "other",
@@ -346,10 +361,35 @@ def test_g3_shows_visual_evidence_for_the_approvable_revision_after_repair_stops
     assert "Visual meaning — supported at 00:01.900–00:02.800" in shown
 
     revision = shown.split("Revision: ", 1)[1].splitlines()[0]
-    invoke(runner, "approve", "rain", "g3", revision, "--accept-defects", "--reason", "Contrast checked")
+    approve = ["approve", "rain", "g3", revision, "--accept-defects", "--reason", "Contrast checked"]
+    if playback:
+        refused = runner.invoke(main, approve)
+        assert refused.exit_code == 1
+        assert "Record continuous playback for spoken-direction" in refused.output
+        token = shown.split("Playback revision: ", 1)[1].splitlines()[0]
+        invoke(
+            runner,
+            "gate",
+            "playback",
+            "rain",
+            token,
+            "spoken-direction",
+            "unavailable",
+            "--reason",
+            "Sampled frames do not establish what can be heard.",
+        )
+    invoke(runner, *approve)
     approved = invoke(runner, "gate", "show", "rain", "g3")
     assert "(orientation-make): approved" in approved
     assert f"Reviewed final SHA-256: {digest}" in approved
+    assert "Visual meaning — supported at 00:01.900–00:02.800" in approved
+    if playback:
+        assert approved.split("Revision: ", 1)[1].splitlines()[0] != revision
+        assert f"Playback G3 revision: {revision}" in approved
+        assert f"Playback revision: {token}" in approved
+        assert f"Playback SHA-256: {digest}" in approved
+        assert "spoken-direction: unavailable (not confirmed by playback with sound)" in approved
+        assert "Sampled frames do not establish what can be heard." in approved
 
 
 def test_g3_visual_finding_before_escalation_asks_to_tick(channel, tmp_path, monkeypatch):

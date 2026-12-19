@@ -20,6 +20,7 @@ class VideoReviewer:
     def __init__(self):
         self.calls = []
         self.defects = lambda number: []
+        self.cannot_judge = []
         self.exit_code = 0
 
     def run(self, model, prompt, work, log, lock_fd, *, images=()):
@@ -32,7 +33,8 @@ class VideoReviewer:
         assert images == (evidence / "sheet-1.png",)
         assert images[0].read_bytes().startswith(b"\x89PNG")
         assert not images[0].stat().st_mode & 0o222
-        (work / "review.json").write_text(json.dumps({"defects": self.defects(len(self.calls))}))
+        review = {"defects": self.defects(len(self.calls)), "cannot_judge": self.cannot_judge}
+        (work / "review.json").write_text(json.dumps(review))
         return self.exit_code
 
 
