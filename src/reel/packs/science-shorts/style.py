@@ -19,22 +19,39 @@ PALETTES = {
 }
 
 
-def checked_path(value: object) -> str:
+SEGMENT_COORDINATES = {"L": 2, "Q": 4, "C": 6}
+COORDINATE = re.compile(r"[0-9]{1,3}|1000")
+
+
+def checked_path(value: object) -> tuple[str, bool]:
     if not isinstance(value, str) or len(value) > 8192:
         raise ValueError("Expected a closed path up to 8192 characters.")
     tokens = value.split()
     if len(tokens) < 7 or tokens[0] != "M" or tokens[-1] != "Z":
         raise ValueError("Start each path with M and close with Z.")
     i = 0
+    origin_x = origin_y = dx = dy = 0
+    may_fill = False
+    # If every endpoint and control point lies on one line, so does the closed
+    # path. Non-collinearity is only necessary; don't guess at winding or area.
     while i < len(tokens) - 1:
-        count = 2 if i == 0 else {"L": 2, "Q": 4, "C": 6}.get(tokens[i])
-        if not count or i + count >= len(tokens) - 1:
+        count = 2 if i == 0 else SEGMENT_COORDINATES.get(tokens[i])
+        if count is None or i + count >= len(tokens) - 1:
             raise ValueError("Expected an explicit L, Q or C segment and all its coordinates.")
-        for coordinate in tokens[i + 1 : i + count + 1]:
-            if not re.fullmatch(r"[0-9]{1,3}|1000", coordinate):
+        for j in range(i + 1, i + count + 1, 2):
+            x, y = tokens[j], tokens[j + 1]
+            if not COORDINATE.fullmatch(x) or not COORDINATE.fullmatch(y):
                 raise ValueError("Expected integer coordinates in the range 0–1000.")
+            if i == 0:
+                origin_x, origin_y = int(x), int(y)
+            elif not may_fill:
+                px, py = int(x) - origin_x, int(y) - origin_y
+                if dx or dy:
+                    may_fill = dx * py != dy * px
+                else:
+                    dx, dy = px, py
         i += count + 1
-    return " ".join(tokens)
+    return " ".join(tokens), may_fill
 
 
 def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -55,13 +72,18 @@ def drawings(contents: bytes) -> dict[str, str]:
         if not isinstance(layers, list) or not 1 <= len(layers) <= 160:
             raise ValueError(f"Expected 1–160 paths for {name}.")
         shapes = []
+        may_fill = False
         for layer in layers:
             if not isinstance(layer, list) or len(layer) != 2:
                 raise ValueError(f"Expected [fill, path] in {name}.")
             fill, path = layer
             if not isinstance(fill, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", fill):
                 raise ValueError(f"Expected a literal #RRGGBB fill in {name}.")
-            shapes.append(f'<path fill="{fill}" d="{checked_path(path)}"/>')
+            shape, path_may_fill = checked_path(path)
+            shapes.append(f'<path fill="{fill}" d="{shape}"/>')
+            may_fill |= path_may_fill
+        if not may_fill:
+            raise ValueError(f"Expected at least one path that can enclose a filled region in {name}.")
         pictures[name] = "\n".join(shapes)
     return pictures
 
