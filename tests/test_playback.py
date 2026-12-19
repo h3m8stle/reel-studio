@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
+from pipeline_helpers import declare_check
 from test_cross_review import reviewer_stage
 from test_media import git, invoke
 from test_video_review import defect
@@ -420,6 +421,45 @@ def test_text_only_g3_needs_no_playback_receipt(channel, tmp_path):
     assert "Playback MP4:" not in shown
     invoke(runner, "approve", "text-only", "g3", revision(shown))
     assert "(write): approved" in invoke(runner, "gate", "show", "text-only", "g3")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("rm ../../videos/motion/g3-playback.json", "Record continuous playback"),
+        (
+            "sed 's/Fade in/Fade out/' reel-g3-playback.txt > changed && mv changed reel-g3-playback.txt",
+            "The pipeline changed during approval checks",
+        ),
+    ],
+)
+def test_approval_rechecks_playback_after_blocking_checks(channel, tmp_path, change, message):
+    runner, _ = make_video(
+        channel,
+        tmp_path,
+        "motion",
+        [
+            {
+                "id": "opening",
+                "intervals": [{"start_ms": 0, "end_ms": 400}],
+                "keep": "Keep the camera fixed.",
+                "change": "Fade in from black.",
+            }
+        ],
+        "fade=in:st=0:d=0.4",
+    )
+    pack = channel / "packs/motion"
+    policy = pack / "policy.sh"
+    policy.write_text("exit 0\n")
+    declare_check(pack, "pack.yaml", "policy", "motion", ["sh", "policy.sh"], uses=["policy.sh"])
+    invoke(runner, "tick", "motion")
+    shown = invoke(runner, "gate", "show", "motion", "g3")
+    token = revision(shown, "Playback revision")
+    invoke(runner, "gate", "playback", "motion", token, "opening", "pass", "--reason", "Fade confirmed.")
+    policy.write_text(change + "\n")
+    refused = runner.invoke(main, ["approve", "motion", "g3", revision(shown)])
+    assert refused.exit_code == 1, refused.output
+    assert message in refused.output
 
 
 def test_changed_criteria_invalidate_a_receipt_even_for_the_same_mp4(channel, tmp_path):

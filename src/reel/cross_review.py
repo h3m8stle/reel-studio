@@ -200,10 +200,11 @@ class CrossReviewState(StrictModel):
     rounds: int = Field(default=0, ge=0)
     # Agent runs of the maker and its reviewer in this cycle, retries included.
     runs: int = Field(default=0, ge=0)
-    # Video-only metadata; text reviews keep their existing state and revision.
+    # Video-only media binding; text review revisions do not include it.
     media_revision: Sha256Hex | None = None
     # Explicit owner escalation can offer unreviewed media without reusing an old review file.
     waived_media_revision: Sha256Hex | None = None
+    # Successfully promoted reviews, independent of repairs. Absent in legacy text review state.
     reviews: int | None = Field(default=None, ge=0)
     approved_counts: ReviewCounts | None = None
     pending_defects: tuple[Defect, ...] | None = None
@@ -594,9 +595,10 @@ def validate_review(
     return review
 
 
-def decide_review(
-    record: CrossReviewState, review: Review, runs_per_round: int
-) -> Literal["clear", "rerun"] | Escalation:
+type ReviewDecision = Literal["clear", "rerun"] | Escalation
+
+
+def decide_review(record: CrossReviewState, review: Review, runs_per_round: int) -> ReviewDecision:
     """Decide what follows a review: the gate opens clear, the maker runs again, or the owner decides."""
     if review.needs_owner:
         return "cannot_judge"
@@ -606,7 +608,7 @@ def decide_review(
         return "run_cap"
     if review.verdict_key == record.triggered_by:
         return "no_progress"
-    if record.rounds >= MAX_ROUNDS:
+    if record.rounds >= MAX_ROUNDS or (not review.video and (record.reviews or 0) >= MAX_REVIEWS):
         return "round_cap"
     return "rerun"
 
@@ -667,7 +669,7 @@ def copy_reviewer_inputs(
     return ReviewerInputs(copied_artifacts, copied_files)
 
 
-type ReviewVerdict = Literal["clear", "blocking", "escalated", "needs_tick", "not_reviewed", "frozen"]
+type ReviewVerdict = Literal["clear", "blocking", "escalated", "not_reviewed", "frozen"]
 
 
 @dataclass(frozen=True)
@@ -686,6 +688,7 @@ class CrossReviewSummary:
     error: str | None = None
     visual_meaning: tuple[VisualAssessment, ...] = ()
     visual_binding: VisualBinding | None = None
+    pending_escalation: Escalation | None = None
 
 
 def summarize_cross_review(
@@ -694,6 +697,8 @@ def summarize_cross_review(
     severities: RubricSeverities | None,
     *,
     frozen: bool = False,
+    legacy_reviews: int | None = None,
+    decision: ReviewDecision | None = None,
 ) -> CrossReviewSummary:
     """Summarise a gate's cross-review from its record and its current review, if any."""
     record = record or CrossReviewState()
@@ -707,19 +712,25 @@ def summarize_cross_review(
             elif not frozen:
                 label = " (unknown rubric item)"
             unjudged.append(f"{entry.item}{label}: {entry.reason}")
+    pending_escalation: Escalation | None = None
     if escalation is not None:
         verdict: ReviewVerdict = "escalated"
     elif review is None:
         verdict = "not_reviewed"
     elif frozen:
         verdict = "frozen"
-    elif review.needs_owner:
-        verdict = "needs_tick"
+    elif decision == "rerun":
+        verdict = "blocking"
+    elif decision is not None and decision != "clear":
+        verdict = "escalated"
+        pending_escalation = decision
     else:
-        verdict = "blocking" if review.blocking else "clear"
+        verdict = "clear"
     counts = record.approved_counts if frozen else None
     if counts is None:
-        reviews = record.reviews if record.reviews is not None else record.rounds + (review is not None)
+        reviews = record.reviews if record.reviews is not None else legacy_reviews
+        if reviews is None:
+            reviews = MAX_REVIEWS if escalation == "round_cap" else record.rounds + (review is not None)
         counts = ReviewCounts(rounds=record.rounds, reviews=reviews, runs=record.runs)
     return CrossReviewSummary(
         verdict,
@@ -733,6 +744,7 @@ def summarize_cross_review(
         tuple(record.acceptances),
         visual_meaning=review.visual_meaning if review is not None else (),
         visual_binding=review.visual_binding if review is not None else None,
+        pending_escalation=pending_escalation,
     )
 
 
@@ -782,19 +794,23 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
     """Format a cross-review summary; minor defects only in the detailed view."""
     if summary.error is not None:
         return [f"Cross-review: cannot read the review: {summary.error}"]
-    cannot_judge = ESCALATION_TEXT["cannot_judge"]
-    if any(item.result != "supported" for item in summary.visual_meaning):
-        cannot_judge = "visual meaning findings need the owner's decision"
-    if (escalation := summary.escalation) is not None:
-        explanation = cannot_judge if escalation == "cannot_judge" else ESCALATION_TEXT[escalation]
-        verdict = f"waiting for the owner, {explanation} ({escalation})"
+    escalation = summary.escalation or summary.pending_escalation
+    if escalation is not None:
+        explanation = ESCALATION_TEXT[escalation]
+        if escalation == "cannot_judge" and any(
+            item.result != "supported" for item in summary.visual_meaning
+        ):
+            explanation = "visual meaning findings need the owner's decision"
+        if summary.escalation is not None:
+            verdict = f"waiting for the owner, {explanation} ({escalation})"
+        else:
+            verdict = f"{explanation} ({escalation}). Run reel tick to settle the review."
     else:
         verdict = {
             "clear": "clear",
             "blocking": "blocking defects open; the stage runs again",
             "not_reviewed": "not reviewed yet",
             "escalated": "waiting for the owner",
-            "needs_tick": f"{cannot_judge}. Run reel tick to settle the review.",
             "frozen": "frozen while the gate is approved",
         }[summary.verdict]
     lines = [
