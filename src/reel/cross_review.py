@@ -331,6 +331,7 @@ class ReviewerRun:
     owner_note: str | None = None
     video_targets: dict[str, tuple[str, ...] | None] | None = None
     final_digest: str | None = None
+    reviewed_artifacts: tuple[str, ...] = ()
 
 
 def validate_video_anchor(defect: Defect, evidence: Evidence) -> Frame | None:

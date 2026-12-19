@@ -327,6 +327,7 @@ class ShortAdapter:
         self.judge = VideoReviewer()
         self.calls = []
         self.script = SCRIPT
+        self.script_review_defects = []
         self.art_directory = False
         self.duplicate_hook = False
         self.art = {
@@ -348,7 +349,8 @@ class ShortAdapter:
                 (work / "script.md").write_text(self.script)
             case "review-script":
                 assert Path(context["inputs"]["script"]).read_text() == self.script
-                (work / "review.json").write_text('{"defects": []}\n')
+                assert Path(context["inputs"]["research"]).read_text().startswith("Research:")
+                (work / "review.json").write_text(json.dumps({"defects": self.script_review_defects}))
             case "illustrate":
                 if self.art_directory:
                     (work / "art.json").mkdir()
@@ -389,6 +391,43 @@ def make_short(channel, tmp_path, monkeypatch, *, legacy):
         result = runner.invoke(main, args)
         assert result.exit_code == 0, result.output
     return runner, adapter
+
+
+@pytest.mark.parametrize(
+    ("excerpt", "code", "valid"),
+    [
+        pytest.param("Research:", "factual-error", False, id="research-only"),
+        pytest.param("collect water from the air", "typo", True, id="narration"),
+        pytest.param("— Cold glass section", "typo", True, id="script-source"),
+    ],
+)
+def test_g2_review_anchors_must_quote_the_script(channel, short_video, excerpt, code, valid):
+    runner, adapter = short_video
+    adapter.script_review_defects = [
+        {
+            "code": code,
+            "location": "line 2",
+            "excerpt": excerpt,
+            "suggestion": "Correct the quoted text.",
+            "target": "script",
+        }
+    ]
+    video = channel / "videos/cold-glass"
+
+    result = runner.invoke(main, ["tick", video.name])
+
+    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script"]
+    review = video / "artifacts/review-script/review.json"
+    if valid:
+        assert result.exit_code == 0, result.output
+        assert "Waiting for gate 'g2'" in result.output
+        assert json.loads(review.read_bytes())["defects"][0]["excerpt"] == excerpt
+    else:
+        assert result.exit_code == 1, result.output
+        assert "Stage 'review-script' failed" in result.output
+        assert "does not occur in the reviewed artifacts" in result.output
+        assert not review.exists()
+        assert (video / "artifacts/script/script.md").read_text() == SCRIPT
 
 
 NARRATION = "Vì sao ly lạnh bị ướt? Hơi nước trong không khí gặp lạnh. Nước ngưng tụ thành giọt."

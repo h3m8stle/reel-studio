@@ -298,6 +298,7 @@ class ReviewTask:
     owner_note: str | None = None
     video_targets: dict[str, tuple[str, ...] | None] | None = None
     visual_meaning: bool = False
+    reviewed_artifacts: tuple[str, ...] = ()
 
 
 def agent_prompt(
@@ -336,8 +337,8 @@ def agent_prompt(
         }
         context["review_target"] = review_task.target
         review = (
-            "This is a review stage. The inputs are copies of the artifacts to review. "
-            "Judge them against the rubric and record defects; do not fix them. "
+            "This is a review stage. Judge the reviewed artifacts against the rubric "
+            "and record defects; do not fix them. "
             f"Write {REVIEW_FILENAME} as a JSON object with a `defects` list and an optional "
             "`cannot_judge` list. Each defect has `code` (from the severities file), `location`, "
             "`excerpt` (quoted exactly from the artifact), `suggestion`, `target` (the review_target) "
@@ -358,6 +359,12 @@ def agent_prompt(
                 "requires the unique item covering that timestamp in scene_spans (start inclusive, "
                 "end exclusive). Report cannot_judge rather than guessing a target. "
                 "Preserve the old location for resolved defects.\n\n"
+            )
+        else:
+            context["reviewed_artifacts"] = review_task.reviewed_artifacts
+            review += (
+                "Quote only the inputs named in `reviewed_artifacts` for open defects. "
+                "All other inputs are references for checking, not for quoting.\n\n"
             )
         if review_task.visual_meaning:
             review += (

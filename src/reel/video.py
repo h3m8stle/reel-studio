@@ -3019,7 +3019,8 @@ def cross_review_inputs(
     note = gate.active_rejection_note() if gate is not None else None
     severities = review_severities(pipeline.pack_dir, stage)
     if not stage.rubric or not stage.rubric.targets:
-        return (), ReviewerRun(severities, maker.id, previous, note)
+        reviewed_artifacts = tuple(name for name in stage.needs if name in maker.produces)
+        return (), ReviewerRun(severities, maker.id, previous, note, reviewed_artifacts=reviewed_artifacts)
     targets = video_targets(state, stage.rubric.targets)
     final_path = video / next(iter(official_paths(maker).values()))
     return (), ReviewerRun(
@@ -3255,7 +3256,8 @@ def run_stage(
                         previous_defects,
                         review_task.owner_note,
                         review_task.video_targets,
-                        bool(evidence and evidence.visual_checks),
+                        visual_meaning=bool(evidence and evidence.visual_checks),
+                        reviewed_artifacts=review_task.reviewed_artifacts,
                     )
                 prompt = agent_prompt(
                     stage,
@@ -3364,15 +3366,10 @@ def run_stage(
             review_path = candidate / REVIEW_FILENAME
             contents = review_path.read_bytes()
             review = parse_review(contents, review_task.severities)
-            reviewed_texts = (
-                artifact_texts(path for name, path in inputs.paths.items() if name != "brief")
-                if evidence is None
-                else []
-            )
             review = validate_review(
                 review,
                 target=review_task.target,
-                artifact_texts=reviewed_texts,
+                artifact_texts=artifact_texts(inputs.paths[name] for name in review_task.reviewed_artifacts),
                 previous=review_task.previous,
                 evidence=evidence,
                 video_targets=review_task.video_targets,

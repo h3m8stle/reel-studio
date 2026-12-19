@@ -47,12 +47,13 @@ excerpt, a suggestion and, for video, a `target`: the stage, and the `foreach` i
 must make it again. The schema has no field for a verdict; code computes it. The rubric
 fixes the severity of every defect code (`blocker`, `major`, `minor`) and the reviewer may
 raise a severity, never lower it. Blocker and major defects block; minor ones are shown by
-`reel gate show` and are not sent back. An excerpt must occur in the artifact after
-whitespace is normalised, and a video defect must point at a tile or timestamp of the
-contact sheet or a span of the narration; a defect that does not is an invalid file. An
-item the reviewer cannot judge is recorded with its reason and goes straight to the
-owner. The rubric does not declare optional items, so unknown item codes also go to
-the owner, even when the code matches a defect code.
+`reel gate show` and are not sent back. A text excerpt for an open defect must occur, after
+whitespace is normalised, in one of the maker's outputs that the reviewer reads. Other
+inputs are references for checking, not valid excerpt sources. A video defect must point
+at a tile or timestamp of the contact sheet or a span of the narration; a defect that
+does not is an invalid file. An item the reviewer cannot judge is recorded with its
+reason and goes straight to the owner. The rubric does not declare optional items, so
+unknown item codes also go to the owner, even when the code matches a defect code.
 
 ## The loop and its limits
 
