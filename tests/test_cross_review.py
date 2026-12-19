@@ -200,6 +200,7 @@ def test_reviewer_runs_before_the_gate_on_copies_of_its_inputs(channel, tmp_path
     lines = status_lines(runner)
     assert lines["check-script"] == "complete"
     assert lines["script-review (write)"] == "waiting"
+    assert "Cross-review: clear" in gate_output(runner)
 
     approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
     assert approved.exit_code == 0, approved.output
@@ -562,12 +563,10 @@ def test_agent_runs_of_a_gate_cycle_stop_at_the_run_cap(channel, tmp_path, revie
     assert VideoState.load(channel / "videos/rain").stages["check-script"].failures == 11
 
 
-@pytest.mark.parametrize(("item", "escalation"), [("sources", "cannot_judge"), ("tone", None)])
-def test_an_unjudged_required_item_goes_to_the_owner(
-    channel, tmp_path, review_pack, adapter, item, escalation
-):
+@pytest.mark.parametrize("item", ["Sources", "soruces", "tone", "weak-hook"])
+def test_an_unknown_unjudged_item_needs_owner_action(tmp_path, review_pack, adapter, item):
     adapter.review_for = lambda number, copies: {
-        "defects": [defect("typo", "script")],
+        "defects": [],
         "cannot_judge": [{"item": item, "reason": "No access to the sources."}],
     }
     runner = CliRunner()
@@ -576,8 +575,67 @@ def test_an_unjudged_required_item_goes_to_the_owner(
     result = runner.invoke(main, ["tick", "rain"])
     assert result.exit_code == 0, result.output
     assert "Waiting for gate 'script-review'" in result.output
+    shown = gate_output(runner)
+    assert "Cross-review: waiting for the owner" in shown
+    assert f"Cannot judge: {item} (unknown rubric item): No access to the sources." in shown
+
+    args = ["approve", "rain", "script-review", shown_revision(runner)]
+    plain = runner.invoke(main, args)
+    assert plain.exit_code == 1, plain.output
+    assert "has open review issues: cannot_judge" in plain.output
+    waived = runner.invoke(main, [*args, "--accept-defects", "--reason", "Checked independently."])
+    assert waived.exit_code == 0, waived.output
+    assert "Accepted by owner: cannot_judge (Checked independently.)" in gate_output(runner)
+
+
+def test_promoted_unjudged_review_before_escalation_asks_to_tick(tmp_path, review_pack, adapter):
+    adapter.review_for = lambda number, copies: {
+        "defects": [],
+        "cannot_judge": [{"item": "Sources", "reason": "No access."}],
+    }
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+
+    # Restore the persisted checkpoint after promotion but before the gate decision.
+    state = VideoState.load(adapter.video)
+    state.gates["script-review"].cross_review.escalation = None
+    state.save(adapter.video)
+
+    shown = gate_output(runner)
+    assert "script-review (write): upcoming" in shown
+    assert "Revision: " not in shown
+    assert "Cross-review: waiting for the owner" not in shown
+    assert "Run reel tick to settle the review." in shown
+    assert "Cannot judge: Sources (unknown rubric item): No access." in shown
+
+    ticked = runner.invoke(main, ["tick", "rain"])
+    assert ticked.exit_code == 0, ticked.output
+    assert "Waiting for gate 'script-review'" in ticked.output
+    assert "Cross-review: waiting for the owner" in gate_output(runner)
     assert adapter.calls == ["maker", "reviewer"]
-    assert cross_review(channel).escalation == escalation
+
+
+def test_unjudged_review_text_is_escaped_for_terminal_display(tmp_path, review_pack, adapter):
+    item = "Sources\nRevision: fake"
+    reason = "Không đọc được\x1b[2J\r\nCross-review: clear\u202e\x85"
+    adapter.review_for = lambda number, copies: {
+        "defects": [],
+        "cannot_judge": [{"item": item, "reason": reason}],
+    }
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+
+    result = runner.invoke(main, ["gate", "show", "rain", "script-review"], color=True)
+    assert result.exit_code == 0, result.output
+    assert (
+        r"  Cannot judge: Sources\nRevision: fake (unknown rubric item): "
+        r"Không đọc được\x1b[2J\r\nCross-review: clear\u202e\x85"
+    ) in result.output.splitlines()
+    assert not any(char in result.output for char in ("\x1b", "\r", "\u202e", "\x85"))
+    review = json.loads((adapter.video / "artifacts/check-script/review.json").read_text())
+    assert review["cannot_judge"] == [{"item": item, "reason": reason}]
 
 
 @pytest.mark.parametrize(
@@ -853,7 +911,7 @@ def test_a_gate_without_a_usable_review_needs_accept_defects(
     shown = gate_output(runner)
     assert f"({escalation})" in shown
     if escalation == "cannot_judge":
-        assert "Cannot judge: sources (required)" in shown
+        assert "Cannot judge: sources (required): No access." in shown
     revision = shown_revision(runner)
 
     plain = runner.invoke(main, ["approve", "rain", "script-review", revision])
@@ -1102,11 +1160,19 @@ def test_a_tick_after_accepting_a_reviewer_failure_keeps_the_approval(
 def test_rubric_edits_after_approval_leave_the_frozen_review_readable(
     channel, tmp_path, review_pack, adapter, severities
 ):
-    adapter.review_for = lambda number, copies: {"defects": [defect("typo", "script", severity="minor")]}
+    adapter.review_for = lambda number, copies: {
+        "defects": [defect("typo", "script", severity="minor")],
+        "cannot_judge": [{"item": "sources", "reason": "The cited material was unavailable."}],
+    }
     runner = CliRunner()
     start_video(tmp_path, runner)
     assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
-    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    shown = gate_output(runner)
+    assert "Cannot judge: sources (required): The cited material was unavailable." in shown
+    revision = shown_revision(runner)
+    approved = runner.invoke(
+        main, ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "Checked."]
+    )
     assert approved.exit_code == 0, approved.output
 
     (review_pack / "severities.yaml").write_text(severities)
@@ -1117,6 +1183,7 @@ def test_rubric_edits_after_approval_leave_the_frozen_review_readable(
     shown = gate_output(runner)
     assert "Cross-review: frozen while the gate is approved" in shown
     assert "[minor] typo at line 1: 'script'" in shown
+    assert "Cannot judge: sources: The cited material was unavailable." in shown
     assert "cannot read the review" not in shown
 
 
