@@ -408,7 +408,10 @@ def locked_packs_dir(root: Path, pack: str, *, create: bool) -> Iterator[Path]:
     lock_fd = open_directory_nofollow(resolved_packs, "Channel packs directory")
     try:
         flock(lock_fd, LOCK_EX)
-        PackSwap(root, resolved_packs, pack).recover()
+        swap = PackSwap(root, resolved_packs, pack)
+        if swap.journal.exists() or swap.journal.is_symlink():
+            with hold_pack_video_locks(root, pack):
+                swap.recover()
         check_pack_name_collision(resolved_packs, pack)
         yield resolved_packs
     finally:

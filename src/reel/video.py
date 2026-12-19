@@ -7,13 +7,13 @@ from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from hashlib import sha256
 from json import dumps
-from os import O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, close, environ, fdopen, fstat
+from os import O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, close, environ, fdopen, fstat, pread
 from os import open as open_fd
 from pathlib import Path
 from shutil import copyfile
 from stat import S_ISREG
-from subprocess import DEVNULL, STDOUT, run
-from tempfile import TemporaryDirectory, TemporaryFile
+from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory, TemporaryFile, mkdtemp
 from time import monotonic, sleep
 from typing import Literal, Self, TextIO
 from uuid import UUID, uuid4
@@ -133,7 +133,16 @@ from reel.positioning import (
     read_active_g1,
     read_approved_positioning,
 )
-from reel.stage_environment import IN_STAGE_ENV, require_outside_stage
+from reel.stage_environment import (
+    IN_STAGE_ENV,
+    PENDING_COMMAND_FILE,
+    CommandCleanupError,
+    CompletedCommandInterrupt,
+    command_group_is_drained,
+    command_pid_namespace,
+    require_outside_stage,
+    run_command_process,
+)
 from reel.storage import write_atomically
 from reel.video_evidence import Evidence
 
@@ -144,6 +153,7 @@ type BoundaryStatus = BoundaryDecision | Literal["pending", "missing"]
 REMEDIATION_GATES = {"g2", "g3"}
 
 REVIEW_DEFECTS_ENV = "REEL_REVIEW_DEFECTS"
+COMMAND_TIMEOUT_SECONDS = 45 * 60
 
 
 class VideoSettings(Config):
@@ -642,7 +652,8 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
                 if not S_ISREG(fstat(fd).st_mode):
                     raise ReelError(f"Video lock must be a regular file: {lock_path}.")
                 lock_exclusively(fd)
-            except BlockingIOError as error:
+                _recover_pending_command(video_dir, staging)
+            except (BlockingIOError, _VideoBusyError) as error:
                 close(fd)
                 raise ReelError(
                     f"Cannot update pack {pack!r} while video {entry.name!r} is running."
@@ -1379,6 +1390,10 @@ def run_foreach(
                 warn=warn,
                 defects=video_repair.defects.get(f"{stage.id}[{item}]", ()) if video_repair else (),
             )
+        except CommandCleanupError as error:
+            progress.status = "failed"
+            _record_command_cleanup_failure(video, state, attempt, error)
+            raise
         except (ReelError, OSError) as error:
             promotion.recover(committed=False)
             attempt.status = progress.status = "failed"
@@ -1791,6 +1806,50 @@ class _VideoBusyError(ReelError):
     """Another operation holds the video lock."""
 
 
+def _recover_pending_command(video: Path, staging: Path) -> None:
+    journal = staging / PENDING_COMMAND_FILE
+    try:
+        descriptor = open_fd(journal, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with fdopen(descriptor, "rb") as stream:
+        if not S_ISREG(fstat(stream.fileno()).st_mode):
+            raise ReelError("Pending command recovery record must be a regular file.")
+        record = stream.read(256)
+    identity, newline, signal_record = record.partition(b"\n")
+    pid, _, rest = identity.partition(b" ")
+    namespace, _, name = rest.partition(b" ")
+    if (
+        not newline
+        or signal_record not in (b"", b"killed\n")
+        or not pid.isdigit()
+        or len(pid) > 10
+        or not 1 < int(pid) <= 2**31 - 1
+        or not name.startswith(b"command-")
+        or not name.removeprefix(b"command-").replace(b"_", b"").isalnum()
+    ):
+        raise ReelError("Cannot confirm the pending command stopped: incomplete staging recovery record.")
+    scratch = staging / name.decode("ascii")
+    if scratch.is_symlink():
+        raise ReelError("Pending command staging must not use a symbolic link.")
+    try:
+        if namespace != command_pid_namespace().encode("ascii"):
+            raise ReelError("The pending command belongs to a different PID namespace.")
+        drained = command_group_is_drained(int(pid), signalled=signal_record == b"killed\n")
+    except (ReelError, OSError) as error:
+        raise _VideoBusyError(
+            f"Video {video.name!r} is already running or cannot be confirmed stopped: {error}"
+        ) from error
+    if not drained:
+        raise _VideoBusyError(
+            f"Video {video.name!r} is already running: a previous command is still stopping."
+        )
+    # Leave the record in place across an interruption during deletion.
+    if scratch.exists():
+        discard_artifacts(scratch)
+    journal.unlink()
+
+
 @contextmanager
 def lock_video(video: Path, *, wait_for_probes: bool = True) -> Iterator[int]:
     staging = video / ".staging"
@@ -1806,15 +1865,16 @@ def lock_video(video: Path, *, wait_for_probes: bool = True) -> Iterator[int]:
                 flock(lock, LOCK_EX | LOCK_NB)
         except BlockingIOError as error:
             raise _VideoBusyError(f"Video {video.name!r} is already running.") from error
-        interrupted = False
+        keep_inherited_lock = False
         try:
+            _recover_pending_command(video, staging)
             yield lock.fileno()
-        except KeyboardInterrupt:
-            interrupted = True
+        except (KeyboardInterrupt, CommandCleanupError) as error:
+            keep_inherited_lock = not isinstance(error, CompletedCommandInterrupt)
             raise
         finally:
-            # An interrupted command can still be using staging with the inherited lock.
-            if not interrupted:
+            # An interrupted executor can still be using staging with the lock it inherited.
+            if not keep_inherited_lock:
                 flock(lock, LOCK_UN)
 
 
@@ -2760,6 +2820,9 @@ def run_pipeline_pass(
                     if inputs.collections
                     else None,
                 )
+            except CommandCleanupError as error:
+                _record_command_cleanup_failure(video, state, progress, error)
+                raise
             except (ReelError, OSError) as error:
                 promotion.recover(committed=False)
                 progress.status = "failed"
@@ -2954,6 +3017,42 @@ def start_round(
     return True
 
 
+def _record_command_cleanup_failure(
+    video: Path, state: VideoState, attempt: AttemptState, error: CommandCleanupError
+) -> None:
+    # Only the state may change while the previous command can still be using staging.
+    attempt.status = "failed"
+    attempt.failures += 1
+    attempt.error = str(error)
+    try:
+        state.save(video)
+    except (ReelError, OSError) as save_error:
+        raise CommandCleanupError(
+            f"{error} Could not record the failed attempt: {save_error}"
+        ) from save_error
+
+
+@contextmanager
+def _command_scratch(staging: Path) -> Iterator[Path]:
+    scratch = Path(mkdtemp(prefix="command-", dir=staging))
+    retain = False
+    try:
+        yield scratch
+    except CommandCleanupError:
+        retain = True
+        raise
+    finally:
+        if not retain:
+            discard_artifacts(scratch)
+
+
+def _command_log_tail(log: TextIO) -> str:
+    fd = log.fileno()
+    limit = 4 * 1000  # At most four UTF-8 bytes per character.
+    offset = max(0, fstat(fd).st_size - limit)
+    return pread(fd, limit, offset).decode("utf-8", errors="replace").strip()[-1000:]
+
+
 def log_tail(log: TextIO, extra: str = "") -> str:
     """Return the end of a stage log, with extra detail, as a suffix for an error message."""
     log.flush()
@@ -3010,7 +3109,13 @@ def run_stage(
         evidence = Evidence.read(inputs.paths[stage.needs[0]])
         if evidence.final_sha256 != review_task.final_digest:
             raise ReelError("Video review evidence does not match the final media.")
-    with TemporaryDirectory(prefix=f"{stage.id}-", dir=video / ".staging") as directory:
+    staging = video / ".staging"
+    scratch_directory = (
+        TemporaryDirectory(prefix=f"{stage.id}-", dir=staging)
+        if isinstance(stage, AgentStage)
+        else _command_scratch(staging)
+    )
+    with scratch_directory as directory:
         scratch = Path(directory)
         work = scratch / "work"
         work.mkdir()
@@ -3152,19 +3257,30 @@ def run_stage(
                     defects_file = scratch / "review-defects.json"
                     defects_file.write_text(defects_json(defects), encoding="utf-8")
                     env[REVIEW_DEFECTS_ENV] = str(defects_file)
-                result = run(
-                    stage.command,
-                    cwd=pack_dir,
-                    env=env,
-                    stdin=DEVNULL,
-                    stdout=log,
-                    stderr=STDOUT,
-                    # Keep the video locked if the CLI exits while this command is still running.
-                    pass_fds=(lock_fd,),
-                    check=False,
-                    shell=False,
-                )
-                exit_code = result.returncode
+                try:
+                    exit_code = run_command_process(
+                        stage.command,
+                        cwd=pack_dir,
+                        env=env,
+                        log=log,
+                        lock_fd=lock_fd,
+                        timeout=COMMAND_TIMEOUT_SECONDS,
+                        scratch=scratch,
+                    )
+                except CommandCleanupError as error:
+                    try:
+                        tail = _command_log_tail(log)
+                    except OSError:
+                        raise error from None
+                    if tail:
+                        raise CommandCleanupError(f"{error} Log tail: {tail}") from error
+                    raise
+                except TimeoutExpired as error:
+                    tail = _command_log_tail(log)
+                    detail = f": {tail}" if tail else ""
+                    raise ReelError(
+                        f"Command timed out after {COMMAND_TIMEOUT_SECONDS:g} seconds.{detail}"
+                    ) from error
                 executor = "Command"
             if exit_code:
                 raise ReelError(f"{executor} exited with status {exit_code}{log_tail(log, blocker_error)}")
