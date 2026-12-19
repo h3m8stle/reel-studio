@@ -74,17 +74,19 @@ def test_pcm_silence_limits_are_inclusive(tmp_path, audio_quality, frame_conditi
 
 
 @pytest.mark.parametrize(
-    ("delay", "select", "reason"),
+    ("delay", "duration", "audio_filter", "reason"),
     [
-        ("1", "1", "Leading"),
-        ("0", "lt(t,1)", "Trailing"),
-        ("0", "not(between(t,0.5,2.2))", "Internal"),
+        ("1", "3", "volume=2.8", "Leading"),
+        ("0", "1", "volume=2.8", "Trailing"),
+        ("0", "1.3", "asetpts='PTS+(1.7/TB)*gte(N,24000)',volume=2.8", "Internal"),
     ],
 )
-def test_mp4_presentation_gaps(tmp_path, audio_quality, delay, select, reason):
+def test_mp4_presentation_gaps(tmp_path, audio_quality, delay, duration, audio_filter, reason):
     final = tmp_path / "final.mp4"
-    tone = ["-itsoffset", delay, "-f", "lavfi", "-i", "sine=d=3:r=48000"]
-    mp4(final, 3, *tone, "-af", f"aselect='{select}',volume=2.8", "-c:a", "aac")
+    # Ubuntu FFmpeg 8.0.1 can keep all frames with aselect. End the tone early
+    # for the tail gap and shift the packet clock by 1.7 seconds for the middle gap.
+    tone = ["-itsoffset", delay, "-f", "lavfi", "-i", f"sine=d={duration}:r=48000"]
+    mp4(final, 3, *tone, "-af", audio_filter, "-c:a", "aac")
     with pytest.raises(ValueError, match=reason):
         audio_quality.decode_final(final, tmp_path / "decoded.wav")
 
