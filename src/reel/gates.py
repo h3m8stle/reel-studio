@@ -114,7 +114,7 @@ class GateReview:
     note: str | None = None
     error: str | None = None
     cross_review: CrossReviewSummary | None = None
-    # The run cap stopped the stage before it made anything: the owner can only reject.
+    # The gate can be rejected, but the cycle did not make an approvable revision.
     nothing_to_approve: bool = False
     artifact_hashes: dict[str, ArtifactHashes] = field(default_factory=dict)
     playback: PlaybackReview | None = None
