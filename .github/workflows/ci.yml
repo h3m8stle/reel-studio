@@ -30,7 +30,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          uv run cz check \
+          uv run --no-sync cz check \
             --message-length-limit 72 \
             --allowed-prefixes Revert \
             --rev-range "${BASE_SHA}..${HEAD_SHA}"
@@ -67,9 +67,9 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run mypy
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy
 
   build:
     runs-on: ubuntu-latest
@@ -115,11 +115,19 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - name: Install ffmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
-      - name: Install ffmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: command -v ffmpeg >/dev/null || brew install ffmpeg
+      - name: Ensure ffmpeg and ffprobe are available
+        shell: bash
+        run: |
+          if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
+            echo "Using preinstalled ffmpeg and ffprobe."
+          else
+            case "$RUNNER_OS" in
+              Linux) sudo apt-get update -q && sudo apt-get install -yq ffmpeg ;;
+              macOS) brew install ffmpeg ;;
+              *) echo "Unsupported runner OS: $RUNNER_OS" >&2; exit 1 ;;
+            esac
+            command -v ffmpeg >/dev/null
+            command -v ffprobe >/dev/null
+          fi
       - run: uv sync --locked
-      - run: uv run pytest -q --cov --cov-report=term
+      - run: uv run --no-sync pytest -q --cov --cov-report=term
