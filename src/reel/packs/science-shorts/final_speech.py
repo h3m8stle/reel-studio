@@ -191,7 +191,9 @@ def verify_final(
     """Maker: verify before promotion. Extractor: verify again and supply (subtitles, destination)."""
     with TemporaryDirectory(dir=os.environ["REEL_STAGING"]) as work, snapshot(final, Path(work)) as private:
         wav = Path(work, "decoded.wav")
-        duration_ms = decode_final(private, wav, max_seconds=max_seconds)
+        # The maker's staged final is checked before promotion; recheck picture
+        # coverage in case the official final changed before evidence extraction.
+        duration_ms = decode_final(private, wav, max_seconds=max_seconds, check_picture=evidence is not None)
         cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav), duration_ms)
         if evidence is not None:
             from reel.video_evidence import extract_evidence

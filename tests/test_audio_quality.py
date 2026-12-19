@@ -129,6 +129,119 @@ def test_check_command_distinguishes_rejection_from_tool_failure(tmp_path: Path)
     assert (rejected.returncode, b"data references" in rejected.stderr) == (1, True)
 
 
+def test_check_rejects_picture_gap_even_with_full_track_duration(tmp_path):
+    final = tmp_path / "gap.mp4"
+    mp4(
+        final,
+        6,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=6:r=48000,volume=9.5dB",
+        "-vf",
+        r"select=not(between(n\,25\,74))",
+        "-fps_mode",
+        "passthrough",
+        "-c:a",
+        "aac",
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", str(PACK / "final_audio.py")],
+        env={"PATH": os.environ["PATH"], "REEL_ARTIFACT": str(final)},
+        capture_output=True,
+        check=False,
+    )
+    # The first and last frame stay in place; only timestamps between them expose the gap.
+    assert result.returncode == 1
+    assert b"Picture coverage has a gap" in result.stderr
+
+
+def test_check_rejects_ambiguous_picture_tracks(tmp_path):
+    final = tmp_path / "two-tracks.mp4"
+    mp4(
+        final,
+        3,
+        "-f",
+        "lavfi",
+        "-i",
+        "color=d=1:s=32x32",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=3:r=48000,volume=9.5dB",
+        "-map",
+        "0:v",
+        "-map",
+        "1:v",
+        "-map",
+        "2:a",
+        "-disposition:v:0",
+        "0",
+        "-disposition:v:1",
+        "default",
+        "-c:a",
+        "aac",
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", str(PACK / "final_audio.py")],
+        env={"PATH": os.environ["PATH"], "REEL_ARTIFACT": str(final)},
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert b"exactly one MP4 video track" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("output", "error", "probe_status", "status", "diagnostic"),
+    [
+        ("{}", "", 0, 2, b"FFprobe"),
+        (
+            '{"streams":[{"time_base":"1/25","r_frame_rate":"25/1","start_pts":0,"duration_ts":50}],'
+            '"frames":[{"pts":false,"duration":1}]}',
+            "",
+            0,
+            2,
+            b"FFprobe",
+        ),
+        ("", "Invalid data found when processing input", 1, 1, b"Invalid MP4 picture"),
+        (None, "Error while decoding stream #0:0", 0, 1, b"Invalid MP4 picture"),
+        (None, "Unexpected probe failure", 0, 2, b"ffprobe reported errors"),
+    ],
+)
+def test_check_classifies_picture_probe_failures(tmp_path, output, error, probe_status, status, diagnostic):
+    final = tmp_path / "valid.mp4"
+    mp4(final, 2, "-f", "lavfi", "-i", "sine=d=2:r=48000,volume=9.5dB", "-c:a", "aac")
+    ffprobe = shutil.which("ffprobe")
+    probe = tmp_path / "ffprobe"
+    probe.write_text(
+        f"""#!{sys.executable}
+import os, subprocess, sys
+args = [{ffprobe!r}, *sys.argv[1:]]
+if '-show_frames' in sys.argv:
+    output = {output!r}
+    if output is None:
+        subprocess.run(args, check=True)
+    else:
+        print(output)
+    if {error!r}:
+        print({error!r}, file=sys.stderr)
+    sys.exit({probe_status})
+else:
+    os.execv(args[0], args)
+"""
+    )
+    probe.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-B", str(PACK / "final_audio.py")],
+        env={"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "REEL_ARTIFACT": str(final)},
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == status
+    assert diagnostic in result.stderr
+
+
 @pytest.mark.parametrize(
     ("expression", "reason"),
     [
