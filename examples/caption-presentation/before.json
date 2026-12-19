@@ -1,0 +1,12 @@
+{
+  "source": [
+    {"start_ms": 0, "end_ms": 2660, "text": "Bạn từng thấy giọt\nnước đổ ở mặt"},
+    {"start_ms": 2660, "end_ms": 3140, "text": "ngoài chưa?"},
+    {"start_ms": 10640, "end_ms": 12260, "text": "Ta đang nói về không\nkhí quanh ly."}
+  ],
+  "groups": [
+    {"cue_count": 1, "breaks": [18]},
+    {"cue_count": 1},
+    {"cue_count": 1, "breaks": [20]}
+  ]
+}

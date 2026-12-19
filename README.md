@@ -641,6 +641,13 @@ uv run reel --version
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit and pull request rules.
 
+### Caption presentation in a pack
+
+Packs can opt in to stable phrase captions or timed, non-color-only emphasis
+without changing their renderer or adding a gate. See the
+[caption presentation guide and runnable examples](examples/caption-presentation/)
+for separate timestamped exports and binding the preview to the final.
+
 ### Running one stage for each item
 
 A pack can generate a text artifact such as `scene-list.yaml` and refer to it
