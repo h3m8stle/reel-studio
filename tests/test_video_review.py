@@ -943,6 +943,38 @@ def test_video_acceptance_applies_only_to_the_accepted_anchor_and_target(
         assert "--accept-defects" in denied.output
 
 
+@pytest.mark.parametrize("review_file_changed", [False, True])
+def test_stale_failed_video_review_does_not_show_previous_review_details(
+    tmp_path, channel, video_review, review_file_changed
+):
+    _, adapter = video_review
+    set_max_retries(channel, 0)
+    adapter.defects = lambda number: [defect()]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert "Blocking defect: [major] bad-frame" in invoke(runner, "gate", "show", "rain", "g3")
+
+    (channel / "packs/demo/review.md").write_text("Check the evidence for distracting frames again.\n")
+    adapter.exit_code = 7
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert "reviewer_failed" in invoke(runner, "gate", "show", "rain", "g3")
+
+    artifacts = channel / "videos/rain/artifacts"
+    subtitles = artifacts / "extract/evidence/subtitles.srt"
+    subtitles.write_text(subtitles.read_text().replace("Rain falls.", "It is raining."))
+    if review_file_changed:
+        (artifacts / "check-script/review.json").write_text("{}")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "g3 (final): upcoming" in shown
+    assert "Cross-review: not reviewed yet" in shown
+    assert "Blocking defect:" not in shown
+    assert "cannot read the review" not in shown
+
+
 def test_waiving_a_failed_review_does_not_accept_defects_from_previous_media(tmp_path, channel, video_review):
     _, adapter = video_review
     set_max_retries(channel, 0)
