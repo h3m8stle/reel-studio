@@ -50,6 +50,33 @@ def compare(monkeypatch):
     return verify_words
 
 
+def test_final_speech_ignores_a_commented_sources_heading_and_list_markup(compare):
+    text = script("1) Hơi nước ngưng tụ.\n---\n<!--\n## Sources\n-->\nNước đọng thành giọt.")
+    words = rows("Hơi nước ngưng tụ. Nước đọng thành giọt.")
+    assert compare(text, json.dumps(words), 2000) == [
+        dict(text=word, start_ms=start, end_ms=end) for word, start, end, _ in words
+    ]
+
+
+@pytest.mark.parametrize(
+    ("narration", "spoken"),
+    [
+        ("Trong ly có 2 giọt[C1].", "Trong ly có 2 giọt."),
+        ("Trong ly có 2 giọt [C1].", "Trong ly có 2 giọt."),
+        ("Trong ly có 2 giọt.[C1]“Nước ngưng tụ.”", "Trong ly có 2 giọt. “Nước ngưng tụ.”"),
+        ("Trong ly có 2 giọt<!-- ghi chú -->. [C1]", "Trong ly có 2 giọt."),
+        ("Trong ly có 2 giọt [C1]<!-- ghi\nchú -->.", "Trong ly có 2 giọt."),
+    ],
+    ids=["attached-marker", "spaced-marker", "opening-quote", "comment-before-stop", "multiline-comment"],
+)
+def test_final_speech_preserves_words_around_editorial_markup(compare, narration, spoken):
+    text = f"## Narration\n{narration}\n\n## Sources\n- [C1] Source"
+    words = rows(spoken)
+    assert compare(text, json.dumps(words), 2000) == [
+        dict(text=word, start_ms=start, end_ms=end) for word, start, end, _ in words
+    ]
+
+
 @pytest.mark.parametrize("heard", ["không phẩy năm mi li lít", "0 .5 mL", "0.5 mL"])
 def test_only_verified_readings_and_actual_words_in_evidence(compare, heard):
     words = rows(f"ĐO {heard} nước!")
@@ -187,7 +214,7 @@ TOOLS = [
     "final_speech.py",
     "recognize.py",
     "plan.py",
-    "check_citations.py",
+    "script_text.py",
     "voice.py",
 ]
 

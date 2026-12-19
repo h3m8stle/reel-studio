@@ -378,7 +378,13 @@ def short_video(channel, tmp_path, monkeypatch):
 
 
 def make_short(
-    channel, tmp_path, monkeypatch, *, legacy, brief_text="Why does a cold glass get wet on the outside?\n"
+    channel,
+    tmp_path,
+    monkeypatch,
+    *,
+    legacy,
+    brief_text="Why does a cold glass get wet on the outside?\n",
+    video_format="short",
 ):
     runner = CliRunner()
     adapter = ShortAdapter()
@@ -396,7 +402,7 @@ def make_short(
         manifest.write_text(prefix.rstrip() + "\n\nchecks:\n" + checks)
     for args in (
         ["check"],
-        ["new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief)],
+        ["new", "cold-glass", "--pipeline", f"science-shorts.{video_format}", "--brief", str(brief)],
     ):
         result = runner.invoke(main, args)
         assert result.exit_code == 0, result.output
@@ -701,7 +707,7 @@ def seed_recording(channel, runner, adapter, tmp_path, monkeypatch, narration):
     return runner, adapter, video, json.loads(state.contents())
 
 
-def add_take(video, tmp_path, sample=1, *, seconds=6):
+def add_take(video, tmp_path, sample=1, *, seconds=6, video_format="short"):
     wav = tmp_path / "take.wav"
     with wave.open(str(wav), "wb") as stream:
         stream.setparams((1, 2, 16000, 0, "NONE", ""))
@@ -709,7 +715,8 @@ def add_take(video, tmp_path, sample=1, *, seconds=6):
     digest = sha256(wav.read_bytes()).hexdigest()
     take = wav.rename(tmp_path / f"{digest}.wav")
     (video / "video.yaml").write_text(
-        f'pipeline: science-shorts.short\nparams:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
+        f"pipeline: science-shorts.{video_format}\n"
+        f'params:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
     )
     return take
 
@@ -1455,10 +1462,11 @@ def test_science_short_stops_at_g2_with_a_sourced_script_and_independent_review(
     assert (channel / "videos/cold-glass/artifacts/review-script/review.json").is_file()
 
 
-def test_gate_show_preserves_spaces_and_escapes_control_characters(short_video):
-    runner, adapter = short_video
+def test_gate_show_preserves_spaces_and_escapes_control_characters(script_video):
+    runner, adapter, _ = script_video
     adapter.script = SCRIPT.replace("cold glass", "cold\u00a0glass\x1b[31m")
-    assert runner.invoke(main, ["tick", "cold-glass"]).exit_code == 0
+    tick = runner.invoke(main, ["tick", "cold-glass"])
+    assert tick.exit_code == 0, tick.output
 
     gate = runner.invoke(main, ["gate", "show", "cold-glass"])
     assert gate.exit_code == 0, gate.output
@@ -1560,13 +1568,283 @@ def test_science_short_accepts_a_marked_decimal_claim(short_video):
     assert "Waiting for gate 'g2'" in tick.output
 
 
-def test_science_short_allows_more_than_one_source_for_a_claim(short_video):
-    runner, adapter = short_video
-    adapter.script = SCRIPT + "- [C1] [Water vapor](https://example.org/vapor) — Water cycle section\n"
+@pytest.fixture(params=["short", "long"])
+def script_video(channel, tmp_path, monkeypatch, request):
+    positioning = channel / "g1/positioning.yaml"
+    draft = positioning.read_bytes().replace(b"English", b"Vietnamese")
+    if request.param == "long":
+        draft = draft.replace(b"[short]", b"[short, long]").replace(b"YouTube Shorts", b"YouTube")
+    positioning.write_bytes(draft)
+    revision = sha256(draft).hexdigest()
+    approved = CliRunner().invoke(main, ["g1", "approve", revision, "--by", "Demo Owner"])
+    assert approved.exit_code == 0, approved.output
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False, video_format=request.param)
+    adapter.script = """\
+## Narration
+Hơi nước ngưng tụ. [C1]
+
+## Sources
+- [C1] [Sự ngưng tụ](https://example.org/condensation) — Mục về sự ngưng tụ
+"""
+    return runner, adapter, request.param
+
+
+@pytest.mark.parametrize(
+    ("narration", "error"),
+    [
+        (" \n[C1]", "Narration must contain spoken text, not just claim markers."),
+        (". [C1]", "Narration must contain spoken text, not just claim markers."),
+        ("<!-- ghi chú --> [C1]", "Narration must contain spoken text, not just claim markers."),
+        ("<!-- ghi chú\nnhiều dòng --> [C1]", "Narration must contain spoken text, not just claim markers."),
+        ("1) [C1]", "Narration must contain spoken text, not just claim markers."),
+        ("[note]: /draft\n\n[C1]", "Narration cannot contain Markdown reference definitions."),
+        ("```\nHơi nước ngưng tụ. [C1]", "Expected exactly two sections: '## Narration' and '## Sources'."),
+        ("<br> [C1]", "Narration must be plain text with claim markers, not HTML or inline Markdown."),
+        (
+            "<input disabled> [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        ("Gió<br>nhẹ. [C1]", "Narration must be plain text with claim markers, not HTML or inline Markdown."),
+        (
+            "Gió<a href=https://example.org>nhẹ. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "Gió<a href=https://example.org data-nhãn=x>nhẹ. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "Gió<https://example.org>nhẹ. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\n- - ## Extra",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "- Hơi nước ngưng tụ. [C1]\n  ===",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\n<![CDATA[",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "![](https://example.org/diagram) [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "[](https://example.org/diagram) [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "Có 2 giọt<!-- ghi\nchú --> [C1].",
+            "Numeric claim without a claim ID on narration line 1.",
+        ),
+        (
+            "Có 2 giọt.<!-- ghi chú. -->Nước ngưng tụ. [C1]",
+            "Numeric claim without a claim ID on narration line 1.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\n# Thông tin thêm\nMột đoạn khác.",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\n## Thông tin thêm\nMột đoạn khác.",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\n  ##\tThông tin thêm\nMột đoạn khác.",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\nThông tin thêm\n----------\nMột đoạn khác.",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\nThông tin thêm\n==========\nMột đoạn khác.",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Thông tin thêm\n2) Hơi nước ngưng tụ. [C1]\n---",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C1]\n\n-\nThông tin thêm\n===",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+    ],
+    ids=[
+        "marker-only",
+        "punctuation-only",
+        "comment-only",
+        "multiline-comment-only",
+        "list-label-only",
+        "reference-only",
+        "fenced-sources",
+        "html-only",
+        "standalone-tag-with-bare-attribute",
+        "html-between-words",
+        "html-with-attribute",
+        "html-with-unicode-attribute",
+        "autolink-between-words",
+        "nested-list-heading",
+        "nested-setext-heading",
+        "unclosed-html-block",
+        "empty-alt-image",
+        "empty-label-link",
+        "marker-on-line-after-comment",
+        "comment-separated-number",
+        "level-one-heading",
+        "extra-heading",
+        "indented-heading",
+        "underlined-heading",
+        "underlined-level-one-heading",
+        "underlined-ordered-continuation",
+        "underlined-heading-after-empty-list-item",
+    ],
+)
+def test_science_scripts_reject_invalid_structure_before_promoting(channel, script_video, narration, error):
+    runner, adapter, _ = script_video
+    adapter.script = adapter.script.replace("Hơi nước ngưng tụ. [C1]", narration)
+
+    tick = runner.invoke(main, ["tick", "cold-glass"])
+    assert not (channel / "videos/cold-glass/artifacts/script/script.md").exists(), tick.output
+    assert tick.exit_code == 1, tick.output
+    assert error in tick.output
+
+
+@pytest.mark.parametrize(
+    ("narration", "suffix", "error"),
+    [
+        (
+            "<!-- ghi chú [C1]",
+            " -->",
+            "Expected exactly two sections: '## Narration' and '## Sources'.",
+        ),
+        (
+            "Hơi nước ngưng tụ. [C<!-- ghi chú -->1]",
+            "",
+            "Mark factual claims in the narration with [C1], [C2], and so on.",
+        ),
+    ],
+    ids=["hidden-sources", "split-marker"],
+)
+def test_science_scripts_cannot_use_commented_sections_or_markers(
+    channel, script_video, narration, suffix, error
+):
+    runner, adapter, _ = script_video
+    adapter.script = adapter.script.rstrip().replace("Hơi nước ngưng tụ. [C1]", narration) + suffix + "\n"
+
+    tick = runner.invoke(main, ["tick", "cold-glass"])
+    assert tick.exit_code == 1, tick.output
+    assert error in tick.output
+    assert not (channel / "videos/cold-glass/artifacts/script/script.md").exists(), tick.output
+
+
+@pytest.mark.parametrize(
+    "narration",
+    [
+        "Hơi nước ngưng tụ. [C1]",
+        "Hơi nước ngưng tụ. [C1]\n<!--\n# Thông tin thêm\n-->",
+        "Hơi nước ngưng tụ. [C1]\n#<!-- ghi chú --># Thông tin thêm",
+        "- Hơi nước ngưng tụ. [C1]\n---",
+        "- <!-- ghi chú --> Hơi nước ngưng tụ. [C1]\n---",
+        "1) Hơi nước ngưng tụ. [C1]\n---",
+        "Hơi nước ngưng tụ. [C1]\n- Xem thêm bên dưới.\n---",
+        "Quan sát chiếc ly lạnh.\n\n2) Hơi nước ngưng tụ. [C1]\n---",
+        "Khi p < q, nước [lỏng] vẫn chuyển động — đúng không? [C1]",
+        "Khi p<q, nước [lỏng] vẫn chuyển động — đúng không? [C1]",
+        "Khi p<q, còn r>s. [C1]",
+        "Ta có p<q và r>s. [C1]",
+    ],
+    ids=[
+        "plain",
+        "commented-heading",
+        "split-heading",
+        "bullet-before-rule",
+        "comment-at-start-of-bullet",
+        "ordered-item-before-rule",
+        "bullet-interrupts-paragraph",
+        "ordered-item-after-blank",
+        "literal-science-prose",
+        "compact-comparison",
+        "paired-compact-comparisons",
+        "ambiguous-tag-comparisons",
+    ],
+)
+def test_science_scripts_allow_more_than_one_source_for_a_claim(channel, script_video, narration):
+    runner, adapter, _ = script_video
+    adapter.script = adapter.script.replace("Hơi nước ngưng tụ. [C1]", narration)
+    adapter.script += "- [C1] [Hơi nước](https://example.org/vapor) — Mục về vòng tuần hoàn nước\n"
 
     tick = runner.invoke(main, ["tick", "cold-glass"])
     assert tick.exit_code == 0, tick.output
     assert "Waiting for gate 'g2'" in tick.output
+    assert (channel / "videos/cold-glass/artifacts/script/script.md").read_text() == adapter.script
+
+
+@pytest.mark.parametrize(
+    ("narration", "spoken"),
+    [
+        (NARRATION.replace("Hơi nước", "<!--\n## Sources\n-->\nHơi nước") + " [C1]", NARRATION),
+        (
+            NARRATION.replace("Nước ngưng tụ thành giọt.", "Trong ly có 2 giọt[C1]."),
+            NARRATION.replace("Nước ngưng tụ thành giọt.", "Trong ly có 2 giọt."),
+        ),
+        (
+            NARRATION.replace("Nước ngưng tụ thành giọt.", "Trong ly có 2 giọt [C1]."),
+            NARRATION.replace("Nước ngưng tụ thành giọt.", "Trong ly có 2 giọt."),
+        ),
+        (
+            "Vì sao ly lạnh bị ướt? Trong ly có 2 giọt.[C1]“Nước ngưng tụ.”",
+            "Vì sao ly lạnh bị ướt? Trong ly có 2 giọt. “Nước ngưng tụ.”",
+        ),
+        (
+            "Vì sao ly lạnh bị ướt? Trong ly có 2 giọt<!-- ghi chú -->. [C1]",
+            "Vì sao ly lạnh bị ướt? Trong ly có 2 giọt.",
+        ),
+        (
+            "Vì sao ly lạnh bị ướt? Trong ly có 2 giọt [C1]<!-- ghi\nchú -->.",
+            "Vì sao ly lạnh bị ướt? Trong ly có 2 giọt.",
+        ),
+    ],
+    ids=[
+        "commented_sources_heading",
+        "attached-marker",
+        "spaced-marker",
+        "opening-quote",
+        "comment-before-stop",
+        "multiline-comment-before-stop",
+    ],
+)
+def test_science_plan_keeps_spoken_text(channel, script_video, tmp_path, monkeypatch, narration, spoken):
+    runner, adapter, video_format = script_video
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, narration)
+    add_take(video, tmp_path, seconds=150 if video_format == "long" else 6, video_format=video_format)
+    stub_whisper(tmp_path, monkeypatch, spoken)
+
+    tick = runner.invoke(main, ["tick", video.name])
+    captions = video / "artifacts/plan/captions.srt"
+    assert captions.is_file(), tick.output
+    assert caption_text(captions.read_text().strip().split("\n\n")) == spoken
+
+
+def test_citation_check_edits_do_not_make_a_plan_stale(channel, recorded_short, tmp_path, monkeypatch):
+    runner, _, video, _ = recorded_short
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, NARRATION)
+    tick = runner.invoke(main, ["tick", video.name])
+    assert tick.exit_code == 0, tick.output
+    assert "Waiting for gate 'style'" in tick.output
+
+    checker = channel / "packs/science-shorts/check_citations.py"
+    with checker.open("a") as script:
+        script.write("\n# Checker-only update.\n")
+
+    status = runner.invoke(main, ["status", video.name])
+    assert status.exit_code == 0, status.output
+    assert "plan: complete" in status.output
 
 
 def test_science_short_requires_a_source_for_each_claim_before_promoting_the_script(channel, short_video):
