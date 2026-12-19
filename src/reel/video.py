@@ -890,8 +890,8 @@ def review_settled(
         return record.escalation in {"run_cap", "round_cap"}
     if record.escalation is not None:
         return True
-    review, severities = official_review(video, pipeline.pack_dir, state, reviewer, record.accepted)
-    return decide_review(record, review, severities, runs_per_round(pipeline, review)) == "clear"
+    review, _ = official_review(video, pipeline.pack_dir, state, reviewer, record.accepted)
+    return decide_review(record, review, runs_per_round(pipeline, review)) == "clear"
 
 
 def gate_is_approved(video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage) -> bool:
@@ -2801,10 +2801,10 @@ def start_round(
     round is recorded with the maker's reset in one save, so a tick interrupted
     on either side of that save neither skips nor repeats a round.
     """
-    review, severities = official_review(
+    review, _ = official_review(
         video, pipeline.pack_dir, state, review_stage_of(pipeline, maker), record.accepted
     )
-    decision = decide_review(record, review, severities, runs_per_round(pipeline, review))
+    decision = decide_review(record, review, runs_per_round(pipeline, review))
     if decision == "clear" and record.triggered_by is not None:
         # A settled review ends the run of rounds; the next review starts afresh.
         record.triggered_by = None

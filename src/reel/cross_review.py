@@ -82,7 +82,7 @@ ESCALATION_TEXT: dict[Escalation, str] = {
     "round_cap": f"the cap of {MAX_REVIEWS} reviews was reached",
     "run_cap": f"the cap of {MAX_RUNS} agent runs was reached",
     "no_progress": "the same defects came back after a rerun",
-    "cannot_judge": "the reviewer could not judge a required rubric item",
+    "cannot_judge": "the reviewer could not judge a required or unknown rubric item",
     "reviewer_failed": "the reviewer failed past its retries",
     "repair_failed": "the video repair failed past its retries",
 }
@@ -241,9 +241,15 @@ class CrossReviewState(StrictModel):
 
 
 @dataclass(frozen=True)
+class UnjudgedItem:
+    item: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class Review:
     defects: tuple[Defect, ...]
-    cannot_judge: tuple[str, ...]
+    cannot_judge: tuple[UnjudgedItem, ...]
     # Defects the owner accepted on an earlier revision; they no longer block.
     accepted: tuple[AcceptedDefectKey, ...] = ()
     video: bool = False
@@ -380,7 +386,7 @@ def parse_review(contents: bytes, severities: RubricSeverities, *, frozen: bool 
                 entry.get("status", "open"),
             )
         )
-    items = tuple(item["item"] for item in data.get("cannot_judge", []))
+    items = tuple(UnjudgedItem(entry["item"], entry["reason"]) for entry in data.get("cannot_judge", []))
     return Review(tuple(defects), items)
 
 
@@ -457,10 +463,11 @@ def validate_review(
 
 
 def decide_review(
-    record: CrossReviewState, review: Review, severities: RubricSeverities, runs_per_round: int
+    record: CrossReviewState, review: Review, runs_per_round: int
 ) -> Literal["clear", "rerun"] | Escalation:
     """Decide what follows a review: the gate opens clear, the maker runs again, or the owner decides."""
-    if any(item in severities.required for item in review.cannot_judge):
+    # The rubric has no optional-item declarations. Defect codes do not declare items.
+    if review.cannot_judge:
         return "cannot_judge"
     if not review.blocking:
         return "clear"
@@ -529,11 +536,14 @@ def copy_reviewer_inputs(
     return ReviewerInputs(copied_artifacts, copied_files)
 
 
+type ReviewVerdict = Literal["clear", "blocking", "escalated", "needs_tick", "not_reviewed", "frozen"]
+
+
 @dataclass(frozen=True)
 class CrossReviewSummary:
     """What `reel status` and `reel gate show` report about a gate's cross-review."""
 
-    verdict: Literal["clear", "blocking", "escalated", "not_reviewed", "frozen"]
+    verdict: ReviewVerdict
     escalation: Escalation | None
     rounds: int
     reviews: int
@@ -555,20 +565,29 @@ def summarize_cross_review(
     """Summarise a gate's cross-review from its record and its current review, if any."""
     record = record or CrossReviewState()
     escalation = record.escalation
+    unjudged = []
+    if review is not None and severities is not None:
+        for entry in review.cannot_judge:
+            label = ""
+            if entry.item in severities.required:
+                label = " (required)"
+            elif not frozen:
+                label = " (unknown rubric item)"
+            unjudged.append(f"{entry.item}{label}: {entry.reason}")
     if escalation is not None:
-        verdict: Literal["clear", "blocking", "escalated", "not_reviewed", "frozen"] = "escalated"
+        verdict: ReviewVerdict = "escalated"
     elif review is None:
         verdict = "not_reviewed"
     elif frozen:
         verdict = "frozen"
+    elif review.cannot_judge:
+        verdict = "needs_tick"
     else:
         verdict = "blocking" if review.blocking else "clear"
     counts = record.approved_counts if frozen else None
     if counts is None:
         reviews = record.reviews if record.reviews is not None else record.rounds + (review is not None)
         counts = ReviewCounts(rounds=record.rounds, reviews=reviews, runs=record.runs)
-    unjudged = review.cannot_judge if review is not None else ()
-    required = severities.required if severities is not None else []
     return CrossReviewSummary(
         verdict,
         escalation,
@@ -577,7 +596,7 @@ def summarize_cross_review(
         counts.runs,
         review.blocking if review is not None else (),
         review.minor if review is not None else (),
-        tuple(f"{item} (required)" if item in required else item for item in unjudged),
+        tuple(unjudged),
         tuple(record.acceptances),
     )
 
@@ -586,6 +605,15 @@ def describe_defect(defect: Defect) -> str:
     return (
         f"[{defect.severity}] {defect.code} at {defect.location}: {defect.excerpt!r} - {defect.suggestion}"
         f" (target: {defect.target})"
+    )
+
+
+def _escape_cli_line(text: str) -> str:
+    if text.isprintable() and "\\" not in text:
+        return text
+    return "".join(
+        char if char.isprintable() and char != "\\" else char.encode("unicode_escape").decode("ascii")
+        for char in text
     )
 
 
@@ -601,6 +629,7 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
             "blocking": "blocking defects open; the stage runs again",
             "not_reviewed": "not reviewed yet",
             "escalated": "waiting for the owner",
+            "needs_tick": f"{ESCALATION_TEXT['cannot_judge']}. Run reel tick to settle the review.",
             "frozen": "frozen while the gate is approved",
         }[summary.verdict]
     lines = [
@@ -611,7 +640,7 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
     lines.extend(f"Blocking defect: {describe_defect(defect)}" for defect in summary.blocking)
     if detailed:
         lines.extend(f"Minor defect: {describe_defect(defect)}" for defect in summary.minor)
-    lines.extend(f"Cannot judge: {item}" for item in summary.cannot_judge)
+    lines.extend(f"Cannot judge: {_escape_cli_line(item)}" for item in summary.cannot_judge)
     for acceptance in summary.accepted:
         for key in acceptance.defects:
             scope = f" at {key.location} (target: {key.target})" if isinstance(key, VideoDefectKey) else ""
