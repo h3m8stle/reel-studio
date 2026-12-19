@@ -330,6 +330,7 @@ class ShortAdapter:
         self.script_review_defects = []
         self.script_prompts = []
         self.review_contexts = []
+        self.audience_brief: str | None = None
         self.art_directory = False
         self.duplicate_hook = False
         self.art = {
@@ -343,6 +344,8 @@ class ShortAdapter:
         context = json.JSONDecoder().raw_decode(prompt.split("Stage context (JSON):\n", 1)[1])[0]
         stage = context["stage"]
         self.calls.append((stage, model))
+        if self.audience_brief is not None and stage in {"script", "review-script"}:
+            assert Path(context["inputs"]["brief"]).read_text() == self.audience_brief
         match stage:
             case "sources":
                 (work / "research.md").write_text("Research: https://example.org/condensation\n")
@@ -373,13 +376,15 @@ def short_video(channel, tmp_path, monkeypatch):
     return make_short(channel, tmp_path, monkeypatch, legacy=False)
 
 
-def make_short(channel, tmp_path, monkeypatch, *, legacy):
+def make_short(
+    channel, tmp_path, monkeypatch, *, legacy, brief_text="Why does a cold glass get wet on the outside?\n"
+):
     runner = CliRunner()
     adapter = ShortAdapter()
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
 
     brief = tmp_path / "brief.md"
-    brief.write_text("Why does a cold glass get wet on the outside?\n")
+    brief.write_text(brief_text)
     added = runner.invoke(main, ["pack", "add", "science-shorts"])
     assert added.exit_code == 0, added.output
     if legacy:
@@ -400,6 +405,7 @@ def make_short(channel, tmp_path, monkeypatch, *, legacy):
 @pytest.mark.parametrize(
     ("excerpt", "code", "valid"),
     [
+        pytest.param("get wet on the outside?", "positioning-mismatch", False, id="brief-only"),
         pytest.param("Research:", "factual-error", False, id="research-only"),
         pytest.param("collect water from the air", "typo", True, id="narration"),
         pytest.param("— Cold glass section", "typo", True, id="script-source"),
@@ -631,6 +637,36 @@ def test_g2_invalid_queued_repair_at_cap_does_not_reuse_its_verdict(channel, sho
     assert not record.round_pending
     assert record.triggered_by is None
     assert state.stages["review-script"].status == "pending"
+
+
+def test_g2_shows_material_audience_mismatch(channel, tmp_path, monkeypatch):
+    brief = "Explain the wet glass to beginners. Do not assume prior knowledge of condensation.\n"
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False, brief_text=brief)
+    adapter.audience_brief = brief
+    adapter.script = SCRIPT.replace("from the air.", "from the air via condensation.")
+    adapter.script_review_defects = [
+        {
+            "code": "positioning-mismatch",
+            "target": "script",
+            "location": "opening narration",
+            "excerpt": "via condensation",
+            "suggestion": "Condensation is new to this audience; explain it at first use.",
+        }
+    ]
+
+    tick = runner.invoke(main, ["tick", "cold-glass"])
+    assert tick.exit_code == 0, tick.output
+    assert adapter.review_contexts[0]["reviewed_artifacts"] == ["script"]
+    gate = runner.invoke(main, ["gate", "show", "cold-glass", "g2"])
+    assert gate.exit_code == 0, gate.output
+    assert "positioning-mismatch at opening narration: 'via condensation'" in gate.output
+    assert "explain it at first use" in gate.output
+    revision = next(
+        line.removeprefix("Revision: ") for line in gate.output.splitlines() if line.startswith("Revision: ")
+    )
+    approval = runner.invoke(main, ["approve", "cold-glass", "g2", revision])
+    assert approval.exit_code == 1, approval.output
+    assert "--accept-defects" in approval.output
 
 
 NARRATION = "Vì sao ly lạnh bị ướt? Hơi nước trong không khí gặp lạnh. Nước ngưng tụ thành giọt."
