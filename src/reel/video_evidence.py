@@ -222,7 +222,7 @@ def write_sheet(destination: Path, tiles: list[tuple[Frame, bytes]]) -> None:
     )
 
 
-def _picture_time_base(final: Path) -> Fraction:
+def picture_time_base(final: Path) -> Fraction:
     """Return the selected video stream's time base on the MP4 movie timeline."""
     command = [
         "ffprobe",
@@ -264,7 +264,7 @@ def extract_evidence(
     with final.open("rb") as source:
         final_digest = file_digest(source, "sha256").hexdigest()
     final = final.resolve()
-    time_base = _picture_time_base(final)
+    time_base = picture_time_base(final)
     destination.mkdir()
     frames: list[Frame] = []
     tiles: list[tuple[Frame, bytes]] = []

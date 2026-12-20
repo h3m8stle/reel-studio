@@ -259,6 +259,61 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert len(adapter.judge.calls) == 1
 
 
+def test_retimed_final_has_no_scene_map_for_automatic_repair(scenes, tmp_path):
+    video, adapter, _ = scenes
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    artifacts = video / "artifacts"
+    final = artifacts / "final/final.mp4"
+    index = artifacts / "extract/evidence/index.json"
+    assert json.loads(index.read_bytes())["scene_spans"][0]["end_ms"] == 1934
+
+    # Hold frame 57 through frame 65 and drop eight frames from scene 2.
+    ffmpeg(
+        tmp_path,
+        "-i",
+        str(final),
+        "-filter_complex",
+        "[0:v]trim=end_frame=58,tpad=stop_mode=clone:stop=8[a];"
+        "[0:v]trim=start_frame=66,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "0:a",
+        "-c:a",
+        "copy",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-video_track_timescale",
+        "30",
+        "retimed.mp4",
+    )
+    (tmp_path / "retimed.mp4").replace(final)
+    pixels = decode(final, "-vf", "crop=2:2:540:790")
+    assert len(pixels) == 180 * 12
+    assert pixels[60 * 12] > 230
+    assert pixels[65 * 12] > 230
+    assert pixels[66 * 12 + 1] > 230
+
+    def review(number):
+        snapshot = Path(adapter.judge.calls[-1]["inputs"]["evidence"])
+        evidence = json.loads((snapshot / "index.json").read_bytes())
+        if "scene_spans" in evidence:
+            return [defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")]
+        adapter.judge.cannot_judge = [{"item": "visual-review", "reason": "00:02.000 has no verified scene"}]
+        return []
+
+    adapter.judge.defects = review
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    refreshed = json.loads(index.read_bytes())
+    assert refreshed["final_sha256"] == sha256(final.read_bytes()).hexdigest()
+    assert "scene_spans" not in refreshed
+    assert "cannot_judge" in invoke("gate", "show", video.name, "g3")
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
+
+
 @pytest.mark.parametrize("code", ["bad-frame", "misleading-image"])
 def test_cross_review_repairs_only_the_second_drawing_and_clip(scenes, attempts, code):
     video, adapter, _ = scenes

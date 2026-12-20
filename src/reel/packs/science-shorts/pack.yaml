@@ -126,6 +126,7 @@ pipelines:
         uses: [final_audio.py, audio_snapshot.py, final_speech.py,
                recognize.py, plan.py, check_citations.py, voice.py, video_format.py]
         needs: [final, script, subtitles, timing]
+        needs_collections: [clip]
         produces:
           evidence: {path: evidence, media: true}
       - id: judge
@@ -265,6 +266,7 @@ pipelines:
         uses: [final_audio.py, audio_snapshot.py, final_speech.py, long_format.py,
                recognize.py, plan.py, check_citations.py, voice.py, video_format.py]
         needs: [long-final, script, subtitles, timing]
+        needs_collections: [clip]
         produces:
           evidence: {path: evidence, media: true}
       - id: judge

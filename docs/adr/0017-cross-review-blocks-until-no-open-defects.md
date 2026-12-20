@@ -156,6 +156,9 @@ clone; the approval of G3 is void in that case already.
   For scene repairs, the pack also passes `scene_spans` derived from the assembled
   visual timeline, not from captions. Each span gives `start_ms`, `end_ms` and
   `target` (a stage and item). The index binds these spans to the final's digest.
+  The science pack compares the final's decoded pictures and presentation times
+  with the ordered scene clips before supplying spans. If a manual edit prevents
+  that verification, it still extracts fresh evidence but omits the scene map.
 - A video reviewer's `rubric.targets` lists the stage IDs allowed to receive repairs.
   A defect's `target` is one of these IDs, with `[item-id]` required for a foreach
   stage. Targets can include the final maker and stages it depends on. Stages whose
