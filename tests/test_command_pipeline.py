@@ -479,6 +479,188 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
     assert (channel / "videos/rain/artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux command group generations")
+@pytest.mark.parametrize("consumer", ["tick", "pack"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "newer",
+        "same",
+        "older",
+        "leader-gone",
+        "denied",
+        "unreadable",
+        "other-pid",
+        "other-group",
+        "other-session",
+        "bad-stat",
+        "other-boot",
+        "other-namespace",
+        "other-thread",
+        "time-for-children",
+        "clock-offset",
+        "duplicate-offset",
+        "boot-mount",
+        "stat-mount",
+        "restricted",
+        "legacy",
+        "legacy-gone",
+        "bad-token",
+        "truncated",
+        "extra",
+        "locked",
+        "killed",
+    ],
+)
+def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
+    from reel import stage_environment
+
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    staging = video / ".staging"
+    journal = staging / "pending-command"
+    pack = channel / "packs/demo"
+    marker = pack / "local-change"
+    marker.touch()
+    published = []
+    replace = Path.replace
+
+    def capture_record(path, target):
+        result = replace(path, target)
+        if target == journal:
+            published.append(journal.read_bytes())
+        return result
+
+    # Keep real procfs descriptors and mount checks. Supply deterministic kernel
+    # values, including on hosts with /proc/sys on a separate read-only mount.
+    open_fd, read_fd = os.open, os.read
+    replies = {}
+    ticks = 100
+    recovering = False
+
+    def open_proc(path, flags, *args, **kwargs):
+        fault = case if recovering else None
+        source = "version"
+        if path == "sys/kernel/random/boot_id":
+            if case in {"legacy", "legacy-gone"} and not recovering:
+                raise PermissionError
+            data = b"76bb167a-f018-49d3-b549-6ad26eb60e9d\n"
+            if fault == "other-boot":
+                data = b"8" + data[1:]
+            if fault == "boot-mount":
+                source = "/dev/null"
+        elif path == "self/ns/time_for_children" and fault == "time-for-children":
+            return open_fd("self/ns/pid", flags, *args, **kwargs)
+        elif path == "self/timens_offsets" and fault in {"clock-offset", "duplicate-offset"}:
+            data = b"boottime 1 0\n" if fault == "clock-offset" else b"boottime 0 0\n" * 2
+        elif path == "self/mountinfo" and fault == "restricted":
+            raise PermissionError
+        elif isinstance(path, str) and path.endswith("/stat") and path.split("/")[0].isdigit():
+            if fault == "leader-gone":
+                raise FileNotFoundError
+            if fault == "unreadable":
+                raise PermissionError
+            if fault == "stat-mount":
+                source = "/dev/null"
+            leader = path.split("/")[0]
+            process = "1" if fault == "other-pid" else leader
+            group = "1" if fault == "other-group" else leader
+            session = "1" if fault == "other-session" else leader
+            data = f"{process} (a ) tricky\nname) S 1 {group} {session} ".encode()
+            data += b"0 " * 15 + f"{ticks} 0\n".encode()
+            if fault == "bad-stat":
+                data = data[:10]
+        else:
+            return open_fd(path, flags, *args, **kwargs)
+        fd = open_fd(source, flags, *args, **kwargs)
+        replies[fd] = data
+        return fd
+
+    def read_proc(fd, size):
+        if fd in replies:
+            return replies.pop(fd)
+        return read_fd(fd, size)
+
+    monkeypatch.setattr(os, "open", open_proc)
+    monkeypatch.setattr(os, "read", read_proc)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", capture_record)
+        if case == "killed":
+            waitid = os.waitid
+
+            def interrupt(*args):
+                nonlocal ticks
+                os.waitid = waitid
+                ticks = 150
+                raise KeyboardInterrupt
+
+            patch.setattr(os, "waitid", interrupt)
+        first = runner.invoke(main, ["tick", "rain"])
+    if case == "killed":
+        assert first.exit_code == 1, first.output
+        assert published[1] == published[0] + b"killed\n"
+    else:
+        assert first.exit_code == 0, first.output
+
+    # Replay the actual atomic publication as left by termination before SIGKILL.
+    recovering = True
+    record = published[1] if case == "killed" else published[0]
+    pid, namespace, scratch_name, *_ = record.split()
+    if case == "other-namespace":
+        record = record.replace(namespace, b"1:1", 1)
+    elif case == "other-thread":
+        monkeypatch.setattr(stage_environment, "get_native_id", lambda: os.getpid() + 1)
+    elif case == "bad-token":
+        record = record.replace(b"v1:", b"v2:")
+    elif case == "truncated":
+        record = record[:-1]
+    elif case == "extra":
+        record += b"killed\nextra"
+    scratch = staging / scratch_name.decode()
+    scratch.mkdir()
+    (scratch / "partial").touch()
+    journal.write_bytes(record)
+    ticks = {"same": 100, "older": 99}.get(case, 200)
+    probes = []
+
+    def probe(group, sig):
+        assert group == int(pid)
+        assert sig == 0
+        probes.append(group)
+        if case == "denied":
+            raise PermissionError
+        if case in {"legacy-gone", "killed"}:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", probe)
+    monkeypatch.setattr(stage_environment, "killpg", probe)
+    command = ["tick", "rain"] if consumer == "tick" else ["pack", "update", "demo", "--force"]
+    with (staging / "tick.lock").open("a") as lock:
+        if case == "locked":
+            flock(lock, LOCK_EX | LOCK_NB)
+        result = runner.invoke(main, command)
+    if case not in {"newer", "legacy-gone", "killed"}:
+        assert result.exit_code == 1, result.output
+        if case in {"bad-token", "truncated", "extra"}:
+            assert "Cannot confirm the pending command stopped" in result.output
+        else:
+            assert ("already running" if consumer == "tick" else "is running") in result.output
+        assert journal.read_bytes() == record
+        assert (scratch / "partial").exists()
+        assert marker.exists()
+        assert (video / "artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
+        return
+    assert result.exit_code == 0, result.output
+    assert probes
+    assert not journal.exists()
+    assert not scratch.exists()
+    if consumer == "pack":
+        assert not marker.exists()
+    else:
+        assert (video / "artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
+
+
 def test_tick_recovers_after_termination_during_command_record_publication(channel, tmp_path):
     runner = CliRunner()
     start_video(tmp_path, runner)

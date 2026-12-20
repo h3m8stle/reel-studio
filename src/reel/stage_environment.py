@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -18,10 +19,10 @@ from socket import MSG_NOSIGNAL, SHUT_WR, socket, socketpair
 from struct import Struct
 from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
 from tempfile import TemporaryFile
-from threading import current_thread, main_thread
+from threading import current_thread, get_native_id, main_thread
 from time import monotonic, sleep
 from types import FrameType
-from typing import TextIO, cast
+from typing import NamedTuple, TextIO, cast
 
 IN_STAGE_ENV = "REEL_IN_STAGE"
 COMMAND_CLEANUP_SECONDS = 5.0
@@ -174,7 +175,10 @@ def _track_command(scratch: Path) -> Iterator[tuple[Callable[[int, str], None], 
 
     def record_pid(pid: int, namespace: str) -> None:
         nonlocal identity
-        record = f"{pid} {namespace} {scratch.name}\n".encode("ascii")
+        record = f"{pid} {namespace} {scratch.name}".encode("ascii")
+        if generation := _command_generation(pid, namespace):
+            record += b" " + generation.encode()
+        record += b"\n"
         # Do not send the target request until its complete identity is visible.
         publish(record)
         identity = record
@@ -627,10 +631,141 @@ def command_pid_namespace() -> str:
     return f"{identity.st_dev}:{identity.st_ino}"
 
 
-def command_group_is_drained(pgid: int, *, signalled: bool = True) -> bool:
+class CommandGeneration(NamedTuple):
+    namespace: str
+    boot: bytes
+    start_ticks: int
+
+    def encode(self) -> bytes:
+        return b"v1:" + self.boot + b":" + str(self.start_ticks).encode("ascii")
+
+    @classmethod
+    def parse(cls, namespace: bytes, token: bytes) -> CommandGeneration:
+        version, _, rest = token.partition(b":")
+        boot, _, ticks = rest.partition(b":")
+        if (
+            version != b"v1"
+            or not re.fullmatch(rb"[0-9]+:[0-9]+", namespace)
+            or not _BOOT_ID.fullmatch(boot)
+            or not re.fullmatch(rb"[1-9][0-9]{0,19}", ticks)
+            or int(ticks) >= 2**64
+        ):
+            raise ValueError("Invalid Linux command generation.")
+        return cls(namespace.decode("ascii"), boot, int(ticks))
+
+
+_BOOT_ID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+@cache
+def _linux_libc() -> CDLL:
+    return CDLL(None)
+
+
+def _mount_id(fd: int) -> int:
+    # Linux statx(AT_EMPTY_PATH) identifies the actual open file, even if
+    # a covering mount disappears before the next mountinfo observation.
+    statx = getattr(_linux_libc(), "statx", None)
+    if statx is None:
+        raise OSError("statx unavailable")
+    result = create_string_buffer(256)
+    at_empty_path, statx_mnt_id = 0x1000, 0x1000
+    if statx(fd, b"", at_empty_path, statx_mnt_id, result) != 0:
+        raise OSError("Cannot identify procfs mount")
+    # include/uapi/linux/stat.h: stx_mask at 0, stx_mnt_id at 0x90.
+    mask, mount = Struct("=I140xQ").unpack_from(result)
+    if not mask & statx_mnt_id:
+        raise OSError("Mount identity unavailable")
+    return int(mount)
+
+
+def _command_generation(pgid: int, namespace: str) -> CommandGeneration | None:
+    if sys.platform != "linux" or get_native_id() != os.getpid():
+        return None
+    try:
+        root = os.open("/proc", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return _read_generation(root, pgid, namespace)
+        finally:
+            os.close(root)
+    except (OSError, ValueError, IndexError):
+        # Additional evidence is optional, not a new command prerequisite.
+        return None
+
+
+def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration | None:
+    # Verify the root independently of the mountinfo file we are about to trust.
+    filesystem = create_string_buffer(256)
+    if _linux_libc().fstatfs(root, filesystem) != 0 or Struct("@l").unpack_from(filesystem)[0] != 0x9FA0:
+        return None
+    mount = _mount_id(root)
+
+    def verified_open(path: str, flags: int) -> int:
+        fd = os.open(path.removeprefix("/proc/"), flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        try:
+            if _mount_id(fd) != mount:
+                raise OSError("Evidence is on another mount")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def read(path: str) -> bytes:
+        fd = verified_open(path, os.O_RDONLY)
+        try:
+            data = os.read(fd, 4096)
+            if len(data) == 4096 or not data.endswith(b"\n"):
+                raise ValueError("Incomplete procfs record")
+            return data[:-1]
+        finally:
+            os.close(fd)
+
+    def namespace_link(name: str) -> str:
+        # O_PATH | O_NOFOLLOW pins the procfs symlink, not its nsfs target.
+        fd = verified_open(f"self/ns/{name}", getattr(os, "O_PATH", 0))
+        try:
+            return os.readlink("", dir_fd=fd)
+        finally:
+            os.close(fd)
+
+    if _require_visible_procfs(verified_open) != str(mount):
+        return None
+    if namespace_link("pid") != f"pid:[{namespace.partition(':')[2]}]":
+        return None
+    # stat starttime uses the reader's clock; timens_offsets describes the
+    # namespace for children. Only compare clocks known to have zero offset.
+    if namespace_link("time") != namespace_link("time_for_children"):
+        return None
+    offsets = [line.split() for line in read("self/timens_offsets").splitlines()]
+    if [row for row in offsets if row[:1] == [b"boottime"]] != [[b"boottime", b"0", b"0"]]:
+        return None
+    boot = read("sys/kernel/random/boot_id")
+    if not _BOOT_ID.fullmatch(boot):
+        return None
+    stat = read(f"{pgid}/stat")
+    pid = str(pgid).encode("ascii")
+    # comm may itself contain ')' and newlines. Fields 5, 6 and 22 follow
+    # state (field 3). setsid made this command both group and session leader.
+    fields = stat.rpartition(b") ")[2].split(maxsplit=20)
+    if (
+        not stat.startswith(pid + b" (")
+        or len(fields) < 21
+        or fields[2] != pid
+        or fields[3] != pid
+        or not re.fullmatch(rb"[1-9][0-9]{0,19}", fields[19])
+        or int(fields[19]) >= 2**64
+        or _require_visible_procfs(verified_open) != str(mount)
+    ):
+        return None
+    return CommandGeneration(namespace, boot, int(fields[19]))
+
+
+def command_group_is_drained(
+    pgid: int, *, signalled: bool = True, generation: CommandGeneration | None = None
+) -> bool:
     """Passively confirm that a command group has no live members."""
     if sys.platform != "darwin":
-        return _command_group_is_drained(pgid, signalled=signalled)
+        return _command_group_is_drained(pgid, signalled=signalled, generation=generation)
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.
     process = subprocess.Popen(
@@ -656,18 +791,29 @@ def command_group_is_drained(pgid: int, *, signalled: bool = True) -> bool:
     return result == 0
 
 
-def _command_group_is_drained(pgid: int, *, signalled: bool = True) -> bool:
+def _command_group_is_drained(
+    pgid: int, *, signalled: bool = True, generation: CommandGeneration | None = None
+) -> bool:
     try:
         # The kernel can confirm a missing group even if procfs is restricted.
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return True
     except PermissionError:
-        pass
+        if sys.platform == "linux" and not signalled:
+            return False
     if sys.platform == "linux" and not signalled:
-        # Without group SIGKILL, live members may fork behind a procfs scan.
-        # Only the kernel's confirmation that the group is gone is safe.
-        return False
+        # A scan can miss a fork. Linux retains the PID allocation while any
+        # old group/session member remains (kernel/pid.c, __change_pid).
+        # Nonleader exec preserves leader start_boottime (fs/exec.c, de_thread).
+        if generation is None:
+            return False
+        current = _command_generation(pgid, generation.namespace)
+        return (
+            current is not None
+            and current.boot == generation.boot
+            and current.start_ticks > generation.start_ticks
+        )
     return not _group_has_live_processes(pgid)
 
 
@@ -693,12 +839,12 @@ def _group_has_live_processes(pgid: int) -> bool:
     )
 
 
-def _require_visible_procfs() -> None:
+def _require_visible_procfs(opener: Callable[[str, int], int] | None = None) -> str:
     # A hidden process need not appear in a /proc directory scan at all.
     # Reject restricted views even when this caller can still see itself.
     roots: dict[str, tuple[str, str]] = {}
     covered_roots: set[str] = set()
-    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape", opener=opener) as mounts:
         for line in mounts:
             mount, _, filesystem = line.partition(" - ")
             fields = mount.split()
@@ -731,12 +877,14 @@ def _require_visible_procfs() -> None:
                         for option in options.split(",")
                     )
                 ):
-                    with open("/proc/self/status", encoding="utf-8", errors="surrogateescape") as status:
+                    with open(
+                        "/proc/self/status", encoding="utf-8", errors="surrogateescape", opener=opener
+                    ) as status:
                         for line in status:
                             if line.startswith("NSpid:"):
                                 # More than one PID means /proc belongs to an ancestor namespace.
                                 if line.split()[1:] == [str(os.getpid())]:
-                                    return
+                                    return mount_id
                                 break
     raise OSError("Command supervision requires unrestricted /proc in the current PID namespace.")
 
