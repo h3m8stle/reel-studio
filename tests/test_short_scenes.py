@@ -195,12 +195,18 @@ def approve_style(video):
     invoke("approve", video.name, "style", revision)
 
 
-@pytest.mark.parametrize("shape", ["M 0 0" + " L 1 1" * 700 + " Z", "M 0 0 L 1 1 Z; run()"])
+@pytest.mark.parametrize(
+    "shape",
+    ["M 0 0" + " L 1 1" * 700 + " Z", "M 0 0 L 1 1 Z; run()", "M 100 100 L 900 900 Z"],
+    ids=["oversized", "invalid-syntax", "no-fill"],
+)
 def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, shape):
     video, adapter, _ = scenes
     approve_style(video)
     adapter.bad_drawing = [["#ff0000", shape]]
-    assert "draw[scene-002]" in invoke("tick", video.name, success=False)
+    failed = invoke("tick", video.name, success=False)
+    assert "draw[scene-002]" in failed
+    assert "scene-drawing did not pass" in failed
     assert not (video / "artifacts/draw/items/scene-002/drawing.json").exists()
     adapter.bad_drawing = None
     invoke("tick", video.name, "--retry-item", "draw[scene-002]")

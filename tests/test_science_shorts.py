@@ -1368,6 +1368,40 @@ def test_bad_art_blocks_preview_and_can_be_retried(recorded_short, tmp_path, mon
         assert after["stages"][stage] == before["stages"][stage]
 
 
+@pytest.mark.parametrize("empty_roles", [("hook", "mechanism", "payoff"), ("mechanism",)])
+def test_style_rejects_any_frame_without_fill(recorded_short, tmp_path, monkeypatch, empty_roles):
+    runner, adapter, video, _ = recorded_short
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, NARRATION)
+    line = ["#ffcc55", "M 100 100 L 900 900 Z"]
+    collinear_curve = ["#000000", "M 100 700 Q 200 700 300 700 C 800 700 200 700 100 700 Z"]
+    for role in empty_roles:
+        adapter.art[role] = [line] if len(empty_roles) == 3 else [line, collinear_curve]
+
+    failed = runner.invoke(main, ["tick", video.name])
+
+    assert failed.exit_code == 1, failed.output
+    assert "art-shapes did not pass" in failed.output
+    assert empty_roles[0] in failed.output
+    assert not (video / "artifacts/illustrate").exists()
+    assert not (video / "artifacts/style").exists()
+
+    # Controls can enclose area even when the endpoints alone do not.
+    fillings = {
+        "hook": "M 100 100 Q 500 900 900 100 Z",
+        "mechanism": "M 100 100 C 900 100 500 900 100 100 Z",
+        "payoff": "M 100 100 L 900 900 L 100 900 L 900 100 Z",
+    }
+    adapter.art = {role: [line, ["#5533cc", path]] for role, path in fillings.items()}
+    repaired = runner.invoke(main, ["tick", video.name])
+
+    assert repaired.exit_code == 0, repaired.output
+    assert "Waiting for gate 'style'" in repaired.output
+    for role, path in fillings.items():
+        frame = (video / f"artifacts/style/{role}.svg").read_text()
+        assert f'<path fill="#5533cc" d="{path}"/>' in frame
+
+
 def test_science_short_stops_at_g2_with_a_sourced_script_and_independent_review(channel, short_video):
     runner, adapter = short_video
 

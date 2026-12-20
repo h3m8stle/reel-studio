@@ -41,13 +41,17 @@ def checked_layers(layers: object) -> list[list[str]]:
         raise ValueError("Expected 1–160 layers in drawing.json.")
     if len(compact(layers)) > DRAWING_BYTES:
         raise ValueError("Simplify drawing.json to at most 4096 compact UTF-8 bytes.")
+    may_fill = False
     for layer in layers:
         if not isinstance(layer, list) or len(layer) != 2:
             raise ValueError("Expected a [fill, path] pair.")
         fill, shape = layer
         if not isinstance(fill, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", fill):
             raise ValueError("Expected a literal #RRGGBB fill.")
-        layer[1] = checked_path(shape)
+        layer[1], path_may_fill = checked_path(shape)
+        may_fill |= path_may_fill
+    if not may_fill:
+        raise ValueError("Expected at least one path that can enclose a filled region in drawing.json.")
     return layers
 
 
