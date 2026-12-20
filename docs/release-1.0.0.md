@@ -1,6 +1,6 @@
 # Reel 1.0.0 release notes
 
-**Candidate, not a published release.** [Install the wheel](../README.md#getting-started-from-the-wheel)
+**Candidate, not a published release.** [Install the wheel](science-production.md#getting-started-from-the-wheel)
 for a single-user macOS kit with `science-shorts.short` (portrait, up to
 90 seconds) and `science-shorts.long` (landscape, 150–210 seconds).
 Each takes its own brief through sourced scripting, G2 approval, recorded
