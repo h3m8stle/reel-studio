@@ -64,7 +64,7 @@ pipelines:
       - id: style
         executor: command
         command: [python3, -B, style.py]
-        uses: [style.py, voice.py, video_format.py]
+        uses: [style.py, voice.py, video_format.py, raster.js]
         params: [recording_sha256]
         needs: [art, beats, voice, subtitles, scene-list, alignment, script]
         gate: style
@@ -75,7 +75,7 @@ pipelines:
       - id: prepare-scenes
         executor: command
         command: [python3, -B, scenes.py, prepare]
-        uses: [scenes.py, style.py, voice.py, video_format.py]
+        uses: [scenes.py, style.py, voice.py, video_format.py, raster.js]
         params: [recording_sha256]
         needs: [hook, mechanism, payoff, art, beats, voice, subtitles, scene-list, alignment, script]
         produces:

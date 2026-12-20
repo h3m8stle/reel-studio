@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 from test_final_speech import ffmpeg
-from test_science_shorts import NARRATION, SCRIPT, add_take
+from test_science_shorts import NARRATION, SCRIPT, WIDE, add_take
 from test_short_scenes import SceneAdapter, decode, invoke
 from test_video_review import defect
 
@@ -177,9 +177,6 @@ print(json.dumps(words))
     )
     runtime.chmod(0o755)
     monkeypatch.setenv("REEL_WHISPER_HOME", str(tmp_path))
-
-
-WIDE = NARRATION.replace("Vì sao ly lạnh bị ướt?", "WWWWWWWWWWWWWWWWWWWWWWW?")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires AppKit text measurements")
