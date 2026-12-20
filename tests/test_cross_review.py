@@ -1895,6 +1895,7 @@ def test_exhausted_writer_repair_can_be_rejected_with_unchanged_inputs(
         assert "Blocking defect: [blocker] factual-error" in output
         assert "Last repair error: Agent 'codex' exited with status 3" in output
     assert original.rstrip() in shown
+    assert "Review rounds: 1/4, reviews: 1/5, agent runs: 3/12" in shown
 
     waiting = runner.invoke(main, ["tick", "rain"])
     assert waiting.exit_code == 0, waiting.output
@@ -1915,6 +1916,7 @@ def test_exhausted_writer_repair_can_be_rejected_with_unchanged_inputs(
     rejected = runner.invoke(main, ["reject", "rain", "script-review", revision, "--note", note])
     assert rejected.exit_code == 0, rejected.output
     assert script.read_text() == original
+    assert "Review rounds: 0/4, reviews: 0/5, agent runs: 0/12" in status_output(runner)
 
     adapter.maker_exit = 0
     resumed = runner.invoke(main, ["tick", "rain"])
@@ -1947,6 +1949,10 @@ def test_failed_repair_stays_reject_only_after_a_rubric_change_at_the_run_cap(
     assert "retries exhausted" in runner.invoke(main, ["tick", "rain"]).output
     revision = shown_revision(runner)
 
+    state_file = channel / "videos/rain/state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
     # Retry without feeding the writer a defect code the new rubric no longer knows.
     (review_pack / "severities.yaml").write_text("severities:\n  typo: minor\n")
     set_max_retries(channel, retry_limit)
@@ -1967,12 +1973,54 @@ def test_failed_repair_stays_reject_only_after_a_rubric_change_at_the_run_cap(
             assert "(repair_failed)" in output
             assert "Blocking defect: [blocker] factual-error" in output
             assert "Last repair error: Agent 'codex' exited with status 4" in output
+            assert "reviews: 1/5, agent runs: 4/4" in output
         refused = runner.invoke(
             main, ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "OK"]
         )
         assert refused.exit_code == 1, refused.output
         assert "nothing to approve" in refused.output
     assert adapter.calls == ["maker", "reviewer", "maker", "maker"]
+
+
+@pytest.mark.parametrize("damage", ["review", "draft", "missing"])
+def test_lost_proof_cancels_a_stopped_repair_even_with_an_obsolete_rubric(
+    channel, tmp_path, review_pack, adapter, damage
+):
+    set_max_retries(channel, 0)
+
+    def fail_repair(number, copies):
+        adapter.maker_exit = 3
+        return {"defects": [defect()]}
+
+    adapter.review_for = fail_repair
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "retries exhausted" in runner.invoke(main, ["tick", "rain"]).output
+    assert "(repair_failed)" in gate_output(runner)
+
+    artifacts = channel / "videos/rain/artifacts"
+    script = artifacts / "write/script.md"
+    if damage == "review":
+        (artifacts / "check-script/review.json").write_text('{"defects": []}')
+    elif damage == "draft":
+        script.write_text("A different script about rain.\n")
+    else:
+        script.unlink()
+    (review_pack / "severities.yaml").write_text("severities:\n  typo: minor\n")
+    stopped = runner.invoke(main, ["tick", "rain"])
+    assert stopped.exit_code == 1, stopped.output
+    assert "Stage 'write' retries exhausted" in stopped.output
+    assert "repair_failed" not in status_output(runner)
+    assert not cross_review(channel).round_pending
+
+    set_max_retries(channel, 1)
+    adapter.maker_exit = 0
+    adapter.review_for = clear_review
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert "Reviewer's blocking defects" not in adapter.maker_prompts[-1]
+    assert "previous_defects" not in adapter.reviews[-1].context
+    assert "Cross-review: clear" in gate_output(runner)
 
 
 @pytest.mark.parametrize("changed", ["brief", "prompt", "retry limit"])

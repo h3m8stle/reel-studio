@@ -3290,6 +3290,16 @@ def _pending_text_repair(
     """Reconcile a queued text repair before retry exhaustion or the run cap can settle it."""
     reviewer = review_stage_of(pipeline, maker)
     review = _previous_review(video, pipeline, state, reviewer, record, warn)
+    dispatch = review is not None
+    if review is None:
+        # A changed rubric can retire the feedback without cancelling the writer's repair.
+        # Recheck the promoted report even on later retries, after the trigger was discarded.
+        try:
+            review, _ = official_review(
+                video, pipeline.pack_dir, state, reviewer, record.accepted, frozen=True
+            )
+        except (ReelError, OSError):
+            review = None
     progress = state.stages[maker.id]
     outputs = official_paths(maker)
     # A changed prompt can require another run without changing the bytes the reviewer saw.
@@ -3300,7 +3310,9 @@ def _pending_text_repair(
         and all(artifact_hashes(paths[name]).official == progress.artifacts[name] for name in outputs)
     )
     if proven and review is not None and _text_anchors_match(maker, reviewer, paths, review.open_defects):
-        return review.blocking
+        blocking = review.blocking
+        if blocking:
+            return blocking if dispatch else ()
 
     # Discard the cause and schedule its replacement together, even if the writer is still owed.
     if proven and current and maker.gate is not None and not state.gates[maker.gate].rejection_pending:
