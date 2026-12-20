@@ -471,17 +471,22 @@ def restore_script_review(channel, short_video, *, queued=True, valid=False, mix
     return video, defect
 
 
-@pytest.mark.parametrize("scenario", ["promoted", "queued", "mixed", "exhausted", "running"])
+@pytest.mark.parametrize("scenario", ["promoted", "queued", "mixed", "exhausted", "running", "stopped"])
 def test_g2_resumes_legacy_research_only_review_without_repair(channel, short_video, scenario):
     runner, adapter = short_video
     video, _ = restore_script_review(
         channel, short_video, queued=scenario != "promoted", mixed=scenario == "mixed"
     )
     state = VideoState.load(video)
-    if scenario in {"exhausted", "running"}:
+    if scenario in {"exhausted", "running", "stopped"}:
         script = state.stages["script"]
-        script.status = "failed" if scenario == "exhausted" else "running"
-        script.failures = 10 if scenario == "exhausted" else 0
+        script.status = "running" if scenario == "running" else "failed"
+        script.failures = 0 if scenario == "running" else 10
+        if scenario == "stopped":
+            state.gates["g2"].cross_review.escalation = "repair_failed"
+            script.error = "Writer failed."
+            # Even the frozen report must anchor every open defect in the retained draft.
+            (channel / "packs/science-shorts/severities.yaml").write_text("severities:\n  typo: minor\n")
         script.attempt_fingerprint = script.fingerprint
         state.save(video)
 
@@ -493,6 +498,10 @@ def test_g2_resumes_legacy_research_only_review_without_repair(channel, short_vi
     review = video / "artifacts/review-script/review.json"
     assert json.loads(review.read_bytes())["defects"] == []
     assert "Waiting for gate 'g2'" in resumed.output
+    shown = runner.invoke(main, ["gate", "show", video.name, "g2"])
+    assert shown.exit_code == 0, shown.output
+    assert "Cross-review: clear" in shown.output
+    assert "repair_failed" not in shown.output
 
 
 @pytest.mark.parametrize("change", ["prompt", "missing", "replacement"])
@@ -577,24 +586,39 @@ def test_g2_valid_exhausted_repair_keeps_its_retry_limit(channel, short_video):
     script = state.stages["script"]
     script.status = "failed"
     script.failures = 10
+    script.error = "Writer failed."
     script.attempt_fingerprint = script.fingerprint
     state.save(video)
 
     resumed = runner.invoke(main, ["tick", video.name])
 
-    assert resumed.exit_code == 1, resumed.output
-    assert "Stage 'script' retries exhausted" in resumed.output
+    assert resumed.exit_code == 0, resumed.output
+    assert "Waiting for gate 'g2'" in resumed.output
     assert adapter.calls == []
     state = VideoState.load(video)
     assert state.gates["g2"].cross_review.round_pending
     assert state.stages["script"].failures == 10
+    shown = runner.invoke(main, ["gate", "show", video.name, "g2"])
+    assert shown.exit_code == 0, shown.output
+    assert "(repair_failed)" in shown.output
+    assert "Last repair error: Writer failed." in shown.output
+    assert "Blocking defect: [blocker] factual-error" in shown.output
+    assert SCRIPT.strip() in shown.output
 
 
-def test_g2_invalid_queued_repair_at_cap_does_not_reuse_its_verdict(channel, short_video):
+@pytest.mark.parametrize("stopped", [False, True])
+def test_g2_invalid_queued_repair_at_cap_does_not_reuse_its_verdict(channel, short_video, stopped):
     runner, adapter = short_video
     video, _ = restore_script_review(channel, short_video)
     state = VideoState.load(video)
     state.gates["g2"].cross_review.runs = 12
+    if stopped:
+        state.gates["g2"].cross_review.escalation = "repair_failed"
+        script = state.stages["script"]
+        script.status = "failed"
+        script.failures = 10
+        script.attempt_fingerprint = script.fingerprint
+        script.error = "Writer failed."
     state.save(video)
 
     resumed = runner.invoke(main, ["tick", video.name])

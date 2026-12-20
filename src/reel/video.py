@@ -713,7 +713,8 @@ def stage_gate_review(
             current = False
     capped = run_capped(state, stage, current=current)
     retained_review = isinstance(stage.review, list) and video_repair_retains_review(record)
-    retained = (
+    failed_text_repair = text_repair_failed(stage, record)
+    retained = failed_text_repair or (
         retained_review
         and media_current
         and record is not None
@@ -761,7 +762,27 @@ def stage_gate_review(
                     "as a regular file with its original bytes."
                 ),
             )
+    if failed_text_repair and review.status == "waiting":
+        # Keep the draft-bound revision for reject without allowing approval of it.
+        return replace(
+            review,
+            error="Reject the gate with a note to start a new cycle.",
+            nothing_to_approve=True,
+        )
     return review
+
+
+def text_repair_failed(stage: Stage, record: CrossReviewState | None) -> bool:
+    return isinstance(stage.review, str) and record is not None and record.escalation == "repair_failed"
+
+
+def _text_repair_at_cap(stage: Stage, text_review: CrossReviewState | None) -> bool:
+    return (
+        text_review is not None
+        and text_review.round_pending
+        and isinstance(stage, AgentStage)
+        and text_review.runs >= MAX_RUNS
+    )
 
 
 def run_capped(state: VideoState, stage: Stage, *, current: bool) -> bool:
@@ -1160,14 +1181,17 @@ def cross_review_summary(
     reviewer = review_stage_of(pipeline, maker)
     reviewable_revision = frozen or (gate.status == "waiting" and not gate.nothing_to_approve)
     review = severities = None
-    # A capped video repair can still show previously identified defects.
+    # The stopped repair can still show the defects from the last promoted review.
+    failed_text_repair = text_repair_failed(maker, record)
     escalated_video = isinstance(maker.review, list) and record is not None and record.escalation is not None
+    retained_review = failed_text_repair or escalated_video
+    repair_error = state.stages[maker.id].error if failed_text_repair else None
     reviewed = recorded_review(state, maker)
     try:
-        if reviewed is not None and reviewed.file is not None and (reviewer_current or escalated_video):
+        if reviewed is not None and reviewed.file is not None and (reviewer_current or retained_review):
             accepted = record.accepted if record is not None else ()
             review, severities = official_review(
-                video, pipeline.pack_dir, state, reviewer, accepted, frozen=frozen or escalated_video
+                video, pipeline.pack_dir, state, reviewer, accepted, frozen=frozen or retained_review
             )
             unsettled = reviewer_current and not escalated_video and review.needs_owner
             if review.visual_binding is not None and not (reviewable_revision or unsettled):
@@ -1178,13 +1202,14 @@ def cross_review_summary(
                 review = replace(review, visual_binding=None, visual_meaning=())
     except (ReelError, OSError) as error:
         summary = summarize_cross_review(record, None, None, legacy_reviews=legacy_reviews)
-        return replace(summary, error=str(error))
+        return replace(summary, error=str(error), repair_error=repair_error)
     decision = None
     if review is not None and not frozen and (record is None or record.escalation is None):
         decision = decide_review(record or CrossReviewState(), review, runs_per_round(pipeline, review))
-    return summarize_cross_review(
+    summary = summarize_cross_review(
         record, review, severities, frozen=frozen, legacy_reviews=legacy_reviews, decision=decision
     )
+    return replace(summary, repair_error=repair_error) if failed_text_repair else summary
 
 
 @dataclass(frozen=True)
@@ -2936,12 +2961,13 @@ def run_pipeline_pass(
         # The maker and review stage of a cross-review share the maker's gate cycle.
         maker = reviewed_stage(pipeline, index)
         cycle_stage = maker if maker is not None else (stage if stage.review is not None else None)
-        # A reviewed stage's gate can only be approved or blocked here; it opens after its review.
+        text_review = gate_record(state, stage) if isinstance(stage.review, str) else None
+        # A reviewed stage's gate opens after its review, or after repair retries are exhausted.
         review_clear = stage.review is None
         review = stage_gate_review(video, pipeline, state, index, current=current, review_clear=review_clear)
-        if review is not None:
-            if review.status == "blocked":
-                raise ReelError(f"Gate {review.id!r} is blocked. {review.error}")
+        if review is not None and review.status == "blocked":
+            raise ReelError(f"Gate {review.id!r} is blocked. {review.error}")
+        if review is not None and not text_repair_failed(stage, text_review):
             if review.status == "missing" and not stage.produces_media:
                 progress.status = "pending"
                 progress.failures = 0
@@ -3008,13 +3034,24 @@ def run_pipeline_pass(
             defects = video_repair.prepare_attempt(
                 stage, video, pipeline, state, exhausted=action == "exhausted"
             )
-        if action == "exhausted":
+        # A higher retry limit cannot buy another agent run or make a failed repair approvable.
+        if action == "exhausted" or (action == "run" and _text_repair_at_cap(stage, text_review)):
             if progress.status == "running":
                 progress.status = "failed"
                 progress.error = "The previous attempt was interrupted."
                 checks.prune()
                 state.save(video)
             if maker is None:
+                if text_review is not None and text_review.round_pending:
+                    # Stop only after the normal fingerprint and retry checks. Also handle repairs
+                    # that were already exhausted before repair_failed was saved.
+                    if text_review.escalation != "repair_failed":
+                        escalate(video, state, stage, "repair_failed")
+                        review = stage_gate_review(video, pipeline, state, index, current=current)
+                    if review is not None:
+                        if review.status == "waiting":
+                            return review.id
+                        raise ReelError(f"Gate {review.id!r} is {review.status}. {review.error}")
                 raise ReelError(f"Stage {stage.id!r} retries exhausted: {progress.error}")
             # A reviewer that keeps failing never passes; the owner decides at the gate.
             escalate_reviewer(video, pipeline, state, maker, "reviewer_failed")
@@ -3132,6 +3169,10 @@ def run_pipeline_pass(
                 if not isinstance(error, StagePrerequisiteError):
                     progress.failures += 1
                 progress.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
+                exhausted = stage_action(progress, max_retries) == "exhausted"
+                if text_review is not None and text_review.round_pending:
+                    if exhausted or _text_repair_at_cap(stage, text_review):
+                        text_review.escalation = "repair_failed"
                 if isinstance(error, OfficialArtifactsChangedError):
                     rerun_changed_media(state, error.changed, stage.id)
                     state.save(video)
@@ -3139,7 +3180,7 @@ def run_pipeline_pass(
                     guard.discard()
                 else:
                     state.save(video)
-                limit = " — retries exhausted" if stage_action(progress, max_retries) == "exhausted" else ""
+                limit = " — retries exhausted" if exhausted else ""
                 raise ReelError(f"Stage {stage.id!r} failed{limit}: {error}") from error
             progress.status = "complete"
             if video_repair is not None:
@@ -3249,6 +3290,16 @@ def _pending_text_repair(
     """Reconcile a queued text repair before retry exhaustion or the run cap can settle it."""
     reviewer = review_stage_of(pipeline, maker)
     review = _previous_review(video, pipeline, state, reviewer, record, warn)
+    dispatch = review is not None
+    if review is None:
+        # A changed rubric can retire the feedback without cancelling the writer's repair.
+        # Recheck the promoted report even on later retries, after the trigger was discarded.
+        try:
+            review, _ = official_review(
+                video, pipeline.pack_dir, state, reviewer, record.accepted, frozen=True
+            )
+        except (ReelError, OSError):
+            review = None
     progress = state.stages[maker.id]
     outputs = official_paths(maker)
     # A changed prompt can require another run without changing the bytes the reviewer saw.
@@ -3259,7 +3310,9 @@ def _pending_text_repair(
         and all(artifact_hashes(paths[name]).official == progress.artifacts[name] for name in outputs)
     )
     if proven and review is not None and _text_anchors_match(maker, reviewer, paths, review.open_defects):
-        return review.blocking
+        blocking = review.blocking
+        if blocking:
+            return blocking if dispatch else ()
 
     # Discard the cause and schedule its replacement together, even if the writer is still owed.
     if proven and current and maker.gate is not None and not state.gates[maker.gate].rejection_pending:
@@ -3610,9 +3663,15 @@ def run_stage(
                     "REEL_ITEM": str(item_path) if item_path is not None else "",
                     "REEL_REJECTION_NOTE_FILE": "",
                 }
+                command_note = None
                 if promotion.item is not None and gate is not None and gate.last_rejection is not None:
+                    command_note = gate.last_rejection.note
+                elif gate is not None and isinstance(stage.review, str):
+                    if gate.rejection_pending or (gate.cross_review and gate.cross_review.round_pending):
+                        command_note = gate.active_rejection_note()
+                if command_note is not None:
                     note_path = scratch / "rejection-note.txt"
-                    note_path.write_text(gate.last_rejection.note, encoding="utf-8")
+                    note_path.write_text(command_note, encoding="utf-8")
                     context["REEL_REJECTION_NOTE_FILE"] = str(note_path)
                 env = {
                     **environ,

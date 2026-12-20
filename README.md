@@ -622,8 +622,17 @@ and the accepted defects, keyed by code and excerpt, are kept in `state.json`
 and in the approved revision. The same defect raised on a later revision no
 longer blocks. Rejecting with a note, or approving, resets the loop and gives the
 review stage fresh retries; the next reviewer receives your rejection note, which
-outranks the rubric. While a gate
-is approved its review is frozen: editing the rubric or the reviewer's model
+outranks the rubric.
+
+If a writer runs out of retries while fixing a text review (`repair_failed`),
+G2 keeps the last draft and shows the blockers and the last writer error.
+You can reject that revision with a note, but cannot approve it even with
+`--accept-defects`. Changing the brief or writer prompt, or increasing retries,
+can also allow another attempt within the gate's run limit. A command writer
+reads the note from `REEL_REJECTION_NOTE_FILE` on the rejected attempt and
+during subsequent repairs in that cycle.
+
+While a gate is approved its review is frozen: editing the rubric or the reviewer's model
 does not run the review again.
 
 Video state keeps schema version 1 with optional gate and fingerprint records.

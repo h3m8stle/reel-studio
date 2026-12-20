@@ -691,6 +691,7 @@ class CrossReviewSummary:
     visual_meaning: tuple[VisualAssessment, ...] = ()
     visual_binding: VisualBinding | None = None
     pending_escalation: Escalation | None = None
+    repair_error: str | None = None
 
 
 def summarize_cross_review(
@@ -794,7 +795,7 @@ def describe_visual_meaning(binding: VisualBinding, assessment: tuple[VisualAsse
 
 def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> list[str]:
     """Format a cross-review summary; minor defects only in the detailed view."""
-    if summary.error is not None:
+    if summary.error is not None and summary.repair_error is None:
         return [f"Cross-review: cannot read the review: {summary.error}"]
     escalation = summary.escalation or summary.pending_escalation
     if escalation is not None:
@@ -803,6 +804,8 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
             item.result != "supported" for item in summary.visual_meaning
         ):
             explanation = "visual meaning findings need the owner's decision"
+        if summary.repair_error is not None:
+            explanation = "the writer could not repair the draft before reaching the retry or run limit"
         if summary.escalation is not None:
             verdict = f"waiting for the owner, {explanation} ({escalation})"
         else:
@@ -820,6 +823,10 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
         f"Review rounds: {summary.rounds}/{MAX_ROUNDS}, reviews: {summary.reviews}/{MAX_REVIEWS}, "
         f"agent runs: {summary.runs}/{MAX_RUNS}",
     ]
+    if summary.repair_error is not None:
+        lines.append(f"Last repair error: {summary.repair_error}")
+        if summary.error is not None:
+            lines.append(f"Cannot read the review: {summary.error}")
     lines.extend(f"Blocking defect: {describe_defect(defect)}" for defect in summary.blocking)
     if detailed:
         lines.extend(f"Minor defect: {describe_defect(defect)}" for defect in summary.minor)
