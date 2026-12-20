@@ -1093,13 +1093,14 @@ def _legacy_text_review_count(
         return 0
     try:
         revision, _, _ = inspect_gate(video, maker, gate, recorded_review(state, maker))
+        if revision is None or revision == gate.approved_revision:
+            return 0
+        # Only the live draft can prove both facts. The maker's recorded
+        # output may still be the approved draft beneath a manual edit.
+        live = stage_inputs(video, pipeline, reviewer, stage_input_paths(video, pipeline), video_params, {})
+        return int(live.fingerprint == progress.fingerprint)
     except (ReelError, OSError):
         return 0
-    return int(
-        revision is not None
-        and revision != gate.approved_revision
-        and _legacy_review_inputs_match(video, pipeline, state, maker, reviewer, video_params)
-    )
 
 
 def cross_review_summary(
@@ -2983,16 +2984,23 @@ def run_pipeline_pass(
             escalate_reviewer(video, pipeline, state, maker, "reviewer_failed")
         record = cross_review_record(state, cycle_stage) if cycle_stage is not None else None
         if (
-            action == "run"
-            and record is not None
+            record is not None
             and record.reviews is None
             and cycle_stage is not None
             and cycle_stage.gate is not None
             and isinstance(cycle_stage.review, str)
         ):
-            record.reviews = _legacy_text_review_count(
-                video, pipeline, state, cycle_stage, state.gates[cycle_stage.gate], record, video_params
-            )
+            # A reopened draft's cached review is provable only until the
+            # next edit. Save a confirmed promotion, never an uncertain zero.
+            cached = action == "skip" and candidate is not None and not frozen and not record.rounds
+            if action == "run" or cached:
+                count = _legacy_text_review_count(
+                    video, pipeline, state, cycle_stage, state.gates[cycle_stage.gate], record, video_params
+                )
+                if action == "run" or count:
+                    record.reviews = count
+                    if cached:
+                        state.save(video)
         if (
             action == "run"
             and video_repair is None

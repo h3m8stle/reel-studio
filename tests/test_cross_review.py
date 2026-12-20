@@ -1207,7 +1207,7 @@ def remove_legacy_review_counts(video):
     path.write_text(json.dumps(state))
 
 
-@pytest.mark.parametrize("upgrade_after", ["failed_maker", "new_review"])
+@pytest.mark.parametrize("upgrade_after", ["failed_maker", "manual_edit", "new_review"])
 def test_legacy_maker_retry_spends_only_reviews_after_approval(tmp_path, review_pack, adapter, upgrade_after):
     runner = CliRunner()
     start_video(tmp_path, runner)
@@ -1225,7 +1225,10 @@ def test_legacy_maker_retry_spends_only_reviews_after_approval(tmp_path, review_
     assert "Stage 'write' failed" in failed.output
     assert adapter.calls == ["maker", "reviewer", "maker"]
 
-    if upgrade_after == "failed_maker":
+    script = adapter.video / "artifacts/write/script.md"
+    if upgrade_after == "manual_edit":
+        script.write_text("An unreviewed edit about rain.\n")
+    if upgrade_after != "new_review":
         remove_legacy_review_counts(adapter.video)
         assert "Review rounds: 0/4, reviews: 0/5, agent runs: 1/12" in status_output(runner)
 
@@ -1236,9 +1239,12 @@ def test_legacy_maker_retry_spends_only_reviews_after_approval(tmp_path, review_
     assert report.read_bytes() == approved_report
     if upgrade_after == "new_review":
         remove_legacy_review_counts(adapter.video)
-    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 3/12" in gate_output(runner)
+    counts = "Review rounds: 0/4, reviews: 1/5, agent runs: 3/12"
+    assert counts in gate_output(runner)
+    if upgrade_after == "new_review":
+        assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+        assert counts in gate_output(runner)
 
-    script = adapter.video / "artifacts/write/script.md"
     for draft in range(2, 7):
         script.write_text(f"Another draft {draft} about rain.\n")
         tick = runner.invoke(main, ["tick", "rain"])
@@ -1439,6 +1445,9 @@ def test_approval_preserves_review_history_but_reopens_with_a_fresh_budget(
         del state["gates"]["script-review"]["cross_review"]["reviews"]
         state_file.write_text(json.dumps(state))
     assert "Review rounds: 0/4, reviews: 1/5, agent runs: 2/12" in gate_output(runner)
+    if legacy:
+        # Upgrade while the promoted review still matches the live draft.
+        assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
     script.write_text("Another draft about rain.\n")
     assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
     assert "Review rounds: 0/4, reviews: 2/5, agent runs: 3/12" in gate_output(runner)
