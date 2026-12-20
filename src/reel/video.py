@@ -776,6 +776,15 @@ def text_repair_failed(stage: Stage, record: CrossReviewState | None) -> bool:
     return isinstance(stage.review, str) and record is not None and record.escalation == "repair_failed"
 
 
+def _text_repair_at_cap(stage: Stage, text_review: CrossReviewState | None) -> bool:
+    return (
+        text_review is not None
+        and text_review.round_pending
+        and isinstance(stage, AgentStage)
+        and text_review.runs >= MAX_RUNS
+    )
+
+
 def run_capped(state: VideoState, stage: Stage, *, current: bool) -> bool:
     """Whether the run cap stopped a reviewed stage before it made current output.
 
@@ -3025,7 +3034,8 @@ def run_pipeline_pass(
             defects = video_repair.prepare_attempt(
                 stage, video, pipeline, state, exhausted=action == "exhausted"
             )
-        if action == "exhausted":
+        # A higher retry limit cannot buy another agent run or make a failed repair approvable.
+        if action == "exhausted" or (action == "run" and _text_repair_at_cap(stage, text_review)):
             if progress.status == "running":
                 progress.status = "failed"
                 progress.error = "The previous attempt was interrupted."
@@ -3087,9 +3097,6 @@ def run_pipeline_pass(
                 reason: Escalation = "run_cap" if record.runs >= MAX_RUNS else "round_cap"
                 escalate_reviewer(video, pipeline, state, maker, reason)
                 action = "capped"
-            elif text_repair_failed(stage, record) and review is not None and review.status == "waiting":
-                # Raising retries cannot buy another agent run or make the retained draft approvable.
-                return review.id
             elif record.round_pending and current and not missing and progress.artifacts:
                 # Failed maker runs promote nothing, so the official outputs are still
                 # the ones last reviewed; the review stage reports the run cap.
@@ -3163,13 +3170,9 @@ def run_pipeline_pass(
                     progress.failures += 1
                 progress.error = error.summary if isinstance(error, BlockingCheckError) else str(error)
                 exhausted = stage_action(progress, max_retries) == "exhausted"
-                if (
-                    exhausted
-                    and isinstance(stage.review, str)
-                    and record is not None
-                    and record.round_pending
-                ):
-                    record.escalation = "repair_failed"
+                if text_review is not None and text_review.round_pending:
+                    if exhausted or _text_repair_at_cap(stage, text_review):
+                        text_review.escalation = "repair_failed"
                 if isinstance(error, OfficialArtifactsChangedError):
                     rerun_changed_media(state, error.changed, stage.id)
                     state.save(video)
@@ -3651,10 +3654,9 @@ def run_stage(
                 command_note = None
                 if promotion.item is not None and gate is not None and gate.last_rejection is not None:
                     command_note = gate.last_rejection.note
-                elif (
-                    gate is not None and isinstance(stage.review, str) and (gate.rejection_pending or defects)
-                ):
-                    command_note = gate.active_rejection_note()
+                elif gate is not None and isinstance(stage.review, str):
+                    if gate.rejection_pending or (gate.cross_review and gate.cross_review.round_pending):
+                        command_note = gate.active_rejection_note()
                 if command_note is not None:
                     note_path = scratch / "rejection-note.txt"
                     note_path.write_text(command_note, encoding="utf-8")

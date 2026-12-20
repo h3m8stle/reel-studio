@@ -791,8 +791,9 @@ def test_a_command_maker_receives_defects_as_a_file(channel, tmp_path, monkeypat
     assert (record.rounds, record.runs) == (1, 2)
 
 
+@pytest.mark.parametrize("change_rubric", [False, True])
 def test_command_writer_gets_the_owner_note_only_in_its_rejected_cycle(
-    channel, tmp_path, monkeypatch, review_pack, adapter
+    channel, tmp_path, monkeypatch, review_pack, adapter, change_rubric
 ):
     set_max_retries(channel, 0)
     monkeypatch.setenv("REEL_REJECTION_NOTE_FILE", str(tmp_path / "inherited"))
@@ -809,7 +810,10 @@ def test_command_writer_gets_the_owner_note_only_in_its_rejected_cycle(
             """
             if [ -n "$REEL_REJECTION_NOTE_FILE" ]; then
                 cat "$REEL_REJECTION_NOTE_FILE" > "$REEL_STAGING/script.md"
-                if [ -n "$REEL_REVIEW_DEFECTS" ]; then echo ' Fixed.' >> "$REEL_STAGING/script.md"; fi
+                if [ -n "$REEL_REVIEW_DEFECTS" ]; then
+                    if [ -n "$TEST_FAIL_REPAIR" ]; then exit 4; fi
+                    echo ' Fixed.' >> "$REEL_STAGING/script.md"
+                fi
             elif [ -n "$REEL_REVIEW_DEFECTS" ]; then
                 exit 3
             else
@@ -837,10 +841,18 @@ def test_command_writer_gets_the_owner_note_only_in_its_rejected_cycle(
         main, ["reject", "rain", "script-review", shown_revision(runner), "--note", note]
     )
     assert rejected.exit_code == 0, rejected.output
+    monkeypatch.setenv("TEST_FAIL_REPAIR", "1" if change_rubric else "")
+    if change_rubric:
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1, failed.output
+        assert "Command exited with status 4" in failed.output
+        (review_pack / "severities.yaml").write_text("severities:\n  typo: minor\n")
+        set_max_retries(channel, 1)
+        adapter.review_for = clear_review
     resumed = runner.invoke(main, ["tick", "rain"])
     assert resumed.exit_code == 0, resumed.output
     assert adapter.reviews[1].copies["inputs/script/script.md"] == note
-    assert script.read_text() == f"{note} Fixed.\n"
+    assert script.read_text() == (note if change_rubric else f"{note} Fixed.\n")
     approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
     assert approved.exit_code == 0, approved.output
     finished = runner.invoke(main, ["tick", "rain"])
@@ -1918,8 +1930,9 @@ def test_exhausted_writer_repair_can_be_rejected_with_unchanged_inputs(
     assert approved.exit_code == 0, approved.output
 
 
+@pytest.mark.parametrize("retry_limit", [1, 2])
 def test_failed_repair_stays_reject_only_after_a_rubric_change_at_the_run_cap(
-    channel, tmp_path, monkeypatch, review_pack, adapter
+    channel, tmp_path, monkeypatch, review_pack, adapter, retry_limit
 ):
     shrink_run_cap(monkeypatch, 4)
     set_max_retries(channel, 0)
@@ -1936,14 +1949,15 @@ def test_failed_repair_stays_reject_only_after_a_rubric_change_at_the_run_cap(
 
     # Retry without feeding the writer a defect code the new rubric no longer knows.
     (review_pack / "severities.yaml").write_text("severities:\n  typo: minor\n")
-    set_max_retries(channel, 1)
+    set_max_retries(channel, retry_limit)
     adapter.maker_exit = 4
     failed = runner.invoke(main, ["tick", "rain"])
     assert failed.exit_code == 1, failed.output
-    assert "retries exhausted" in failed.output
+    assert "Agent 'codex' exited with status 4" in failed.output
     assert "Reviewer's blocking defects" not in adapter.maker_prompts[-1]
+    assert "(repair_failed)" in gate_output(runner)
 
-    for limit in (1, 2):
+    for limit in (retry_limit, retry_limit + 1):
         set_max_retries(channel, limit)
         waiting = runner.invoke(main, ["tick", "rain"])
         assert waiting.exit_code == 0, waiting.output

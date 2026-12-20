@@ -88,6 +88,12 @@ defect is shown as accepted by the owner and costs no round. Blockers can be acc
 owner is the last gate and the reason is kept in `state.json`. A running stage cannot call
 `reel approve` or `reel reject` (ADR-0007) and the same guard covers `--accept-defects`.
 
+An exhausted text repair is an exception: the retained draft is the one the reviewer
+asked the writer to fix, not a successfully promoted repair. G2 keeps its revision for
+rejection but refuses approval even with `--accept-defects`. The reviewer’s original
+blockers and the writer’s last error remain visible. Changing the writer's inputs or
+raising retries can permit another attempt, never beyond the agent run cap.
+
 A reviewer that crashes, times out or writes an invalid file has failed a run: it counts
 towards `failures`, is never a pass, and nothing is promoted. When its retries are used
 up the gate is `waiting` with `reviewer_failed`, approvable only with `--accept-defects`.
