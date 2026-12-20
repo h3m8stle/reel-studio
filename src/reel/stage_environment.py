@@ -1,14 +1,583 @@
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from os import environ, killpg
-from signal import SIG_DFL, SIGINT, SIGKILL, SIGTERM, default_int_handler, getsignal, signal
-from subprocess import Popen
-from threading import current_thread, main_thread
-from types import FrameType
+from __future__ import annotations
 
-from reel.channel import ReelError
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from ctypes import CDLL, c_int, c_uint64, c_void_p, create_string_buffer, get_errno, set_errno, sizeof
+from errno import ECONNRESET, EINTR, ENOTCONN, EPIPE
+from functools import cache
+from json import JSONDecodeError
+from json import load as load_reply
+from marshal import dumps
+from os import environ, killpg, strerror
+from pathlib import Path
+from signal import SIG_DFL, SIGINT, SIGKILL, SIGTERM, default_int_handler, getsignal, signal
+from socket import MSG_NOSIGNAL, SHUT_WR, socket, socketpair
+from struct import Struct
+from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
+from tempfile import TemporaryFile
+from threading import current_thread, main_thread
+from time import monotonic, sleep
+from types import FrameType
+from typing import TextIO, cast
 
 IN_STAGE_ENV = "REEL_IN_STAGE"
+COMMAND_CLEANUP_SECONDS = 5.0
+PENDING_COMMAND_FILE = "pending-command"
+_DARWIN_PROBE_LIVE = 3
+_DARWIN_EXIT_READY = b"R"
+_DARWIN_EXIT_ACCEPTED = b"A"
+
+type _NativeCommand = tuple[bytes, list[bytes], dict[bytes, bytes]]
+type _SupervisorRequest = tuple[_NativeCommand, str, str, str, float, float, float]
+type _SupervisorReply = tuple[str, int | str | tuple[int | None, str, str | None]]
+_BOOTSTRAP_LIBRARY_PATHS = (
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+)
+
+# A trusted interpreter establishes the session first. Popen then returns PID
+# ownership without waiting for pack chdir, PATH lookup, or target exec.
+_COMMAND_BOOTSTRAP = """\
+import marshal
+import os
+import signal
+import sys
+
+fd, request_fd = map(int, sys.argv[2:])
+os.set_inheritable(fd, False)
+# Only the supervisor writes to this private socket.
+with os.fdopen(request_fd, "rb") as stream:
+    cwd, command, env = marshal.load(stream)
+# Python ignores signals that Popen would normally restore for the target.
+for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    if (signum := getattr(signal, name, None)) is not None:
+        signal.signal(signum, signal.SIG_DFL)
+
+phase = "cwd"
+try:
+    os.chdir(cwd)
+    phase = "exec"
+    os.execvpe(command[0], command, env)
+except OSError as error:
+    os.write(fd, f"{phase} {error.errno}".encode("ascii"))
+    os._exit(127)
+"""
+
+_DARWIN_WORKER = """\
+import json
+import marshal
+import os
+import sys
+from socket import socket
+
+sys.path.insert(0, sys.argv[1])
+from reel import stage_environment
+mode, _, *args = sys.argv[2:]
+if mode == "probe":
+    drained = stage_environment._command_group_is_drained(int(args[0]), signalled=False)
+    sys.exit(0 if drained else stage_environment._DARWIN_PROBE_LIVE)
+
+request_fd, outcome_fd, lock_fd = map(int, args)
+os.set_inheritable(outcome_fd, False)
+try:
+    # Only the trusted parent has the other end of this socket.
+    with socket(fileno=request_fd) as controller:
+        with controller.makefile("rb") as stream:
+            request = marshal.load(stream)
+        reply = stage_environment._darwin_supervise(request, lock_fd, controller)
+except KeyboardInterrupt:
+    reply = "interrupt", 0
+with os.fdopen(outcome_fd, "w", encoding="ascii") as stream:
+    json.dump(reply, stream)
+"""
+
+
+class CompletedCommandInterrupt(KeyboardInterrupt):
+    """An interrupt after the command was known complete, with no group cleanup needed."""
+
+
+class CommandCleanupError(OSError):
+    """A stopped command's process group could not be confirmed drained."""
+
+
+@contextmanager
+def _defer_sigint() -> Iterator[Callable[[], bool]]:
+    interrupted = False
+
+    def record_interrupt(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    # Don't mask SIGINT across Popen: an executed command would inherit the mask.
+    handle_int = current_thread() is main_thread() and getsignal(SIGINT) is default_int_handler
+    if handle_int:
+        signal(SIGINT, record_interrupt)
+    try:
+        yield lambda: interrupted
+    finally:
+        if handle_int:
+            signal(SIGINT, default_int_handler)
+    # Check the flag after restoration: the outgoing handler may have
+    # recorded a SIGINT while it was still installed during the handoff.
+    if interrupted:
+        raise KeyboardInterrupt
+
+
+def run_command_process(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log: TextIO,
+    lock_fd: int,
+    timeout: float,
+    scratch: Path,
+) -> int:
+    # Convert to native bytes before either isolated interpreter can apply its locale.
+    native = (
+        os.fsencode(cwd),
+        [os.fsencode(arg) for arg in command],
+        {os.fsencode(key): os.fsencode(value) for key, value in env.items()},
+    )
+    deadline = monotonic() + timeout
+    if sys.platform == "darwin":
+        return _run_darwin_command(native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline)
+    try:
+        if sys.platform == "linux":
+            _require_visible_procfs()
+        namespace = command_pid_namespace()
+    except OSError as error:
+        from reel.channel import StagePrerequisiteError
+
+        raise StagePrerequisiteError(f"Cannot start command: {error}") from error
+    return _run_command(
+        native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, namespace=namespace
+    )
+
+
+@contextmanager
+def _track_command(scratch: Path) -> Iterator[tuple[Callable[[int, str], None], Callable[[], None]]]:
+    journal = scratch.parent / PENDING_COMMAND_FILE
+    draft = scratch / journal.name
+    identity = b""
+
+    def publish(record: bytes) -> None:
+        with draft.open("xb") as stream:
+            stream.write(record)
+        draft.replace(journal)
+
+    def record_pid(pid: int, namespace: str) -> None:
+        nonlocal identity
+        record = f"{pid} {namespace} {scratch.name}\n".encode("ascii")
+        # Do not send the target request until its complete identity is visible.
+        publish(record)
+        identity = record
+
+    def record_signal() -> None:
+        if identity:
+            publish(identity + b"killed\n")
+
+    retain = False
+    try:
+        yield record_pid, record_signal
+    except CommandCleanupError:
+        retain = True
+        raise
+    finally:
+        if not retain:
+            journal.unlink(missing_ok=True)
+
+
+def _bootstrap_environment() -> dict[str, str]:
+    # Only the harness's library search paths are needed by trusted interpreters.
+    # Target settings (including preload hooks) travel over the private socket.
+    return {key: environ[key] for key in _BOOTSTRAP_LIBRARY_PATHS if key in environ}
+
+
+def _run_command(
+    native: _NativeCommand,
+    executable: str,
+    cwd: str,
+    scratch: Path,
+    log: TextIO,
+    lock_fd: int,
+    timeout: float,
+    deadline: float,
+    *,
+    namespace: str = "-",
+    confirm_exit: Callable[[Callable[[], bool]], None] | None = None,
+) -> int:
+    completed = False
+    supervisor, bootstrap = socketpair()
+    try:
+        with (
+            supervisor,
+            bootstrap,
+            TemporaryFile() as start_error,
+            _track_command(scratch) as (record_pid, record_signal),
+            ExitStack() as interrupts,
+        ):
+            interrupted = interrupts.enter_context(_defer_sigint())
+            error_fd = start_error.fileno()
+            request_fd = bootstrap.fileno()
+            request = dumps(native)
+            supervisor.setblocking(False)
+            if monotonic() >= deadline:
+                raise TimeoutExpired(executable, timeout)
+            # Do not use Popen as a context manager: its exit waits without
+            # a deadline, even after we failed to stop a kernel-stalled child.
+            process = Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    _COMMAND_BOOTSTRAP,
+                    "--",
+                    str(error_fd),
+                    str(request_fd),
+                ],
+                env=_bootstrap_environment(),
+                stdin=DEVNULL,
+                stdout=log,
+                stderr=STDOUT,
+                # Preserve the inherited video lock across target exec and CLI termination.
+                pass_fds=(lock_fd, error_fd, request_fd),
+                start_new_session=True,
+                shell=False,
+            )
+            try:
+                bootstrap.close()
+                record_pid(process.pid, namespace)
+                _wait_for_process_exit(
+                    process.pid, executable, timeout, deadline, interrupted, supervisor, request
+                )
+                # Darwin's controller must settle its own interrupts before
+                # this worker can release the unreaped group leader.
+                if confirm_exit is not None:
+                    confirm_exit(interrupted)
+                interrupts.close()
+                completed = True
+            except CommandCleanupError:
+                raise
+            except (KeyboardInterrupt, TimeoutExpired, OSError) as error:
+                try:
+                    # Keep deferring interrupts until the failure is unwinding.
+                    interrupts.enter_context(_defer_sigint())
+                    if isinstance(error, ChildProcessError):
+                        # Without our child we no longer pin the PGID.
+                        raise error
+                    _stop_command_group(process, record_signal)
+                except (OSError, TimeoutExpired) as cleanup_error:
+                    if isinstance(error, TimeoutExpired):
+                        reason = f"timed out after {timeout:g} seconds"
+                    elif isinstance(error, KeyboardInterrupt):
+                        reason = "was interrupted"
+                    else:
+                        reason = f"supervision failed ({error})"
+                    if isinstance(cleanup_error, TimeoutExpired):
+                        detail = f"cleanup deadline of {COMMAND_CLEANUP_SECONDS:g} seconds expired"
+                    else:
+                        detail = str(cleanup_error)
+                    raise CommandCleanupError(
+                        f"Command {reason}; could not confirm its process group stopped: {detail}."
+                    ) from cleanup_error
+                raise
+            result = process.wait()
+            start_error.seek(0)
+            if message := start_error.read(32):
+                phase, number = message.split()
+                errno = int(number)
+                raise OSError(errno, strerror(errno), cwd if phase == b"cwd" else executable)
+            return result
+    except KeyboardInterrupt as error:
+        if completed:
+            raise CompletedCommandInterrupt from error
+        raise
+
+
+def _wait_for_process_exit(
+    pid: int,
+    executable: str,
+    timeout: float,
+    deadline: float,
+    interrupted: Callable[[], bool],
+    supervisor: socket,
+    request: bytes,
+) -> None:
+    """Observe exit without reaping, so the leader still pins the group."""
+    if sys.platform == "darwin":
+        probe = _darwin_exit_probe(pid)
+    else:
+
+        def probe() -> bool:
+            return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+    pending: memoryview[int] | None = memoryview(request)
+    delay = 0.0005
+    while True:
+        exited = probe()
+        if interrupted():
+            raise KeyboardInterrupt
+        if exited:
+            return
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutExpired(executable, timeout)
+        if pending is not None:
+            previous = pending
+            pending = _send_command_request(supervisor, previous)
+            if pending is not previous:
+                continue
+        delay = min(delay * 2, 0.05)
+        sleep(min(delay, remaining))
+
+
+def _send_command_request(
+    supervisor: socket, pending: memoryview[int], *, finish: bool = True
+) -> memoryview[int] | None:
+    # A bootstrap that does not read must not hold up timeout or interrupt handling.
+    try:
+        sent = supervisor.send(pending, MSG_NOSIGNAL)
+        if sent == len(pending):
+            if finish:
+                supervisor.shutdown(SHUT_WR)
+            return None
+    except BlockingIOError:
+        return pending
+    except OSError as error:
+        if error.errno not in (EPIPE, ECONNRESET, ENOTCONN):
+            raise
+        # The bootstrap exited before it could receive the payload.
+        return None
+    return pending[sent:] if sent else pending
+
+
+def _darwin_worker_args(mode: str, *args: str) -> list[str]:
+    # The worker needs only the stdlib and this module, not the harness's
+    # installed dependencies or site hooks.
+    return [
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        _DARWIN_WORKER,
+        str(Path(__file__).resolve().parents[1]),
+        mode,
+        "--",
+        *args,
+    ]
+
+
+def _darwin_supervise(request: _SupervisorRequest, lock_fd: int, controller: socket) -> _SupervisorReply:
+    global COMMAND_CLEANUP_SECONDS
+    native, executable, cwd, scratch, timeout, deadline, COMMAND_CLEANUP_SECONDS = request
+    try:
+        return "exit", _run_command(
+            native,
+            executable,
+            cwd,
+            Path(scratch),
+            sys.stdout,
+            lock_fd,
+            timeout,
+            deadline,
+            confirm_exit=lambda interrupted: _darwin_confirm_exit(controller, interrupted),
+        )
+    except CommandCleanupError as error:
+        return "cleanup", str(error)
+    except CompletedCommandInterrupt:
+        return "completed-interrupt", 0
+    except KeyboardInterrupt:
+        return "interrupt", 0
+    except TimeoutExpired:
+        return "timeout", 0
+    except OSError as error:
+        return "oserror", (error.errno, error.strerror or str(error), error.filename)
+
+
+def _darwin_confirm_exit(controller: socket, interrupted: Callable[[], bool]) -> None:
+    try:
+        controller.sendall(_DARWIN_EXIT_READY, MSG_NOSIGNAL)
+        controller.settimeout(0.05)
+        while not interrupted():
+            try:
+                response = controller.recv(1)
+            except TimeoutError:
+                continue
+            if response == _DARWIN_EXIT_ACCEPTED:
+                return
+            break
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    if interrupted():
+        raise KeyboardInterrupt
+    # Losing the controller without explicit cancellation must not kill
+    # background work. Retain the journal so recovery can check it safely.
+    raise CommandCleanupError("Command completion could not be confirmed by the CLI.")
+
+
+def _run_darwin_command(
+    native: _NativeCommand,
+    executable: str,
+    cwd: str,
+    scratch: Path,
+    log: TextIO,
+    lock_fd: int,
+    timeout: float,
+    deadline: float,
+) -> int:
+    # XNU can wait uninterruptibly in a group operation while a member execs.
+    # The isolated supervisor owns the unreaped group leader and inherits the
+    # video lock. If the CLI returns first, neither can be released by the CLI.
+    controller, worker = socketpair()
+    completed = False
+    try:
+        with (
+            controller,
+            worker,
+            TemporaryFile(mode="w+", encoding="ascii") as outcome,
+            _defer_sigint() as interrupted,
+        ):
+            request_fd, outcome_fd = worker.fileno(), outcome.fileno()
+            request = dumps(
+                (native, executable, cwd, str(scratch), timeout, deadline, COMMAND_CLEANUP_SECONDS)
+            )
+            controller.setblocking(False)
+            process = subprocess.Popen(
+                _darwin_worker_args("command", str(request_fd), str(outcome_fd), str(lock_fd)),
+                env=_bootstrap_environment(),
+                stdin=DEVNULL,
+                stdout=log,
+                stderr=STDOUT,
+                pass_fds=(request_fd, outcome_fd, lock_fd),
+                start_new_session=True,
+                shell=False,
+            )
+            worker.close()
+            try:
+                cancelled = _wait_for_darwin_worker(
+                    process, controller, request, timeout, deadline, interrupted
+                )
+                status = process.wait()
+            except CommandCleanupError:
+                raise
+            except OSError as error:
+                raise CommandCleanupError(
+                    f"Could not confirm the command supervisor stopped: {error}."
+                ) from error
+            if status == -SIGINT and cancelled and not (scratch.parent / PENDING_COMMAND_FILE).exists():
+                # An interrupted startup never published a target identity.
+                raise KeyboardInterrupt
+            outcome.seek(0)
+            try:
+                kind, value = cast(_SupervisorReply, load_reply(outcome))
+            except JSONDecodeError as error:
+                raise CommandCleanupError(
+                    f"Command supervisor exited with status {status}; "
+                    "could not confirm its process group stopped."
+                ) from error
+            if kind == "exit":
+                completed = True
+                return cast(int, value)
+            if kind == "cleanup":
+                raise CommandCleanupError(cast(str, value))
+            if kind == "oserror":
+                raise OSError(*cast(tuple[int | None, str, str | None], value))
+            if kind == "timeout":
+                raise TimeoutExpired(executable, timeout)
+            if kind == "completed-interrupt":
+                raise CompletedCommandInterrupt
+            if kind == "interrupt":
+                raise KeyboardInterrupt
+            raise CommandCleanupError(
+                "Invalid command supervisor reply; could not confirm its process group stopped."
+            )
+    except KeyboardInterrupt as error:
+        if completed:
+            raise CompletedCommandInterrupt from error
+        raise
+
+
+def _wait_for_darwin_worker(
+    process: Popen[bytes],
+    controller: socket,
+    request: bytes,
+    timeout: float,
+    deadline: float,
+    interrupted: Callable[[], bool],
+) -> bool:
+    probe = _darwin_exit_probe(process.pid)
+    cleanup_deadline = deadline + COMMAND_CLEANUP_SECONDS
+    pending: memoryview[int] | None = memoryview(request)
+    cancelled = accepted = False
+    while not probe():
+        if not cancelled and not accepted and interrupted():
+            cancelled = True
+            cleanup_deadline = min(cleanup_deadline, monotonic() + COMMAND_CLEANUP_SECONDS)
+            _interrupt_darwin_worker(process.pid)
+        remaining = cleanup_deadline - monotonic()
+        if remaining <= 0:
+            if not cancelled and not accepted:
+                _interrupt_darwin_worker(process.pid)
+            reason = "was interrupted" if cancelled else f"timed out after {timeout:g} seconds"
+            raise CommandCleanupError(
+                f"Command {reason}; could not confirm its process group stopped: "
+                f"cleanup deadline of {COMMAND_CLEANUP_SECONDS:g} seconds expired."
+            )
+        if not cancelled and not accepted:
+            if pending is not None:
+                previous = pending
+                pending = _send_command_request(controller, previous, finish=False)
+                if pending is not previous:
+                    continue
+            else:
+                try:
+                    ready = controller.recv(1)
+                except BlockingIOError:
+                    ready = b""
+                if ready == _DARWIN_EXIT_READY and not interrupted():
+                    # This is the CLI's completion decision: the leader has
+                    # exited but the worker still holds it until this ACK.
+                    controller.sendall(_DARWIN_EXIT_ACCEPTED, MSG_NOSIGNAL)
+                    accepted = True
+        sleep(min(0.01, remaining))
+    return cancelled
+
+
+def _interrupt_darwin_worker(pid: int) -> None:
+    # This trusted child does not exec again. It is still unreaped.
+    try:
+        os.kill(pid, SIGINT)
+    except ProcessLookupError:
+        pass
+
+
+def _darwin_exit_probe(pid: int) -> Callable[[], bool]:
+    # CPython does not expose waitid on macOS. The 64-bit Darwin siginfo_t
+    # is 104 bytes with si_pid at offset 12.
+    layout = Struct("=12xi88x")
+    info = create_string_buffer(layout.size)
+    native_waitid = CDLL(None, use_errno=True).waitid
+    native_waitid.argtypes = [c_int, c_int, c_void_p, c_int]
+    darwin_pid, options = 1, 0x04 | 0x01 | 0x20  # P_PID, WEXITED | WNOHANG | WNOWAIT
+
+    def exited() -> bool:
+        if native_waitid(darwin_pid, pid, info, options) == -1:
+            error = get_errno()
+            if error == EINTR:
+                return False
+            raise OSError(error, strerror(error))
+        (reported_pid,) = layout.unpack(info)
+        return int(reported_pid) == pid
+
+    return exited
 
 
 def stop_process_group(process: Popen[bytes] | Popen[str]) -> None:
@@ -17,6 +586,257 @@ def stop_process_group(process: Popen[bytes] | Popen[str]) -> None:
     except ProcessLookupError:
         pass
     process.wait()
+
+
+def _stop_command_group(process: Popen[bytes], record_signal: Callable[[], None]) -> None:
+    deadline = monotonic() + COMMAND_CLEANUP_SECONDS
+    signalled = False
+    while monotonic() < deadline:
+        try:
+            killpg(process.pid, SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin can return EPERM when the group only has zombies.
+            if sys.platform != "darwin":
+                raise
+        else:
+            if not signalled:
+                signalled = True
+                if sys.platform == "linux":
+                    record_signal()
+        # Probe before reaping the leader so its PID still pins the PGID.
+        if monotonic() >= deadline:
+            raise TimeoutExpired(process.args, COMMAND_CLEANUP_SECONDS)
+        if _command_group_is_drained(process.pid):
+            process.wait(timeout=max(0.0, deadline - monotonic()))
+            return
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutExpired(process.args, COMMAND_CLEANUP_SECONDS)
+        # A concurrent fork can miss the first signal on macOS.
+        sleep(min(0.01, remaining))
+    raise TimeoutExpired(process.args, COMMAND_CLEANUP_SECONDS)
+
+
+def command_pid_namespace() -> str:
+    """Identify the Linux PID namespace that assigns command group IDs."""
+    if sys.platform != "linux":
+        return "-"
+    identity = os.stat("/proc/self/ns/pid")
+    return f"{identity.st_dev}:{identity.st_ino}"
+
+
+def command_group_is_drained(pgid: int, *, signalled: bool = True) -> bool:
+    """Passively confirm that a command group has no live members."""
+    if sys.platform != "darwin":
+        return _command_group_is_drained(pgid, signalled=signalled)
+    # Recovery cannot safely signal a recorded PGID, and the passive native
+    # query can also block in proc_find. Do not wait on its teardown.
+    process = subprocess.Popen(
+        _darwin_worker_args("probe", str(pgid)),
+        env=_bootstrap_environment(),
+        stdin=DEVNULL,
+        stdout=DEVNULL,
+        stderr=DEVNULL,
+        start_new_session=True,
+        shell=False,
+    )
+    try:
+        result = process.wait(timeout=COMMAND_CLEANUP_SECONDS)
+    except (KeyboardInterrupt, TimeoutExpired) as error:
+        process.kill()
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        raise OSError(
+            f"Command group probe deadline of {COMMAND_CLEANUP_SECONDS:g} seconds expired."
+        ) from error
+    if result not in (0, _DARWIN_PROBE_LIVE):
+        raise OSError("Could not inspect the previous command group.")
+    return result == 0
+
+
+def _command_group_is_drained(pgid: int, *, signalled: bool = True) -> bool:
+    try:
+        # The kernel can confirm a missing group even if procfs is restricted.
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    if sys.platform == "linux" and not signalled:
+        # Without group SIGKILL, live members may fork behind a procfs scan.
+        # Only the kernel's confirmation that the group is gone is safe.
+        return False
+    return not _group_has_live_processes(pgid)
+
+
+def _group_has_live_processes(pgid: int) -> bool:
+    if sys.platform == "darwin":
+        return _darwin_group_has_live_processes(pgid)
+    if sys.platform == "linux":
+        _require_visible_procfs()
+        return _linux_group_has_live_processes(pgid)
+    processes = run(
+        ["/bin/ps", "-A", "-o", "pgid=", "-o", "stat="],
+        env={"LC_ALL": "C"},
+        stdin=DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+        shell=False,
+    )
+    group = str(pgid)
+    return any(
+        process_group == group and not state.startswith("Z")
+        for process_group, state in map(str.split, processes.stdout.splitlines())
+    )
+
+
+def _require_visible_procfs() -> None:
+    # A hidden process need not appear in a /proc directory scan at all.
+    # Reject restricted views even when this caller can still see itself.
+    roots: dict[str, tuple[str, str]] = {}
+    covered_roots: set[str] = set()
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+        for line in mounts:
+            mount, _, filesystem = line.partition(" - ")
+            fields = mount.split()
+            path = fields[4]
+            if path == "/proc":
+                roots[fields[0]] = (fields[3], filesystem)
+                # In a mount stack the lower mount is the parent of the
+                # mount above it; only the topmost mount is visible.
+                covered_roots.add(fields[1])
+            elif path in {
+                "/proc/self",
+                "/proc/self/mountinfo",
+                "/proc/self/ns",
+                "/proc/self/ns/pid",
+                "/proc/self/status",
+            } or (path.startswith("/proc/") and path[6:].partition("/")[0].isdecimal()):
+                # A mount over a PID or one of its children can hide its stat.
+                break
+        else:
+            visible_roots = roots.keys() - covered_roots
+            if len(visible_roots) == 1:
+                (mount_id,) = visible_roots
+                root, filesystem = roots[mount_id]
+                kind, _, options = filesystem.split()
+                if (
+                    root == "/"
+                    and kind == "proc"
+                    and not any(
+                        option.startswith("hidepid=") and option not in {"hidepid=0", "hidepid=off"}
+                        for option in options.split(",")
+                    )
+                ):
+                    with open("/proc/self/status", encoding="utf-8", errors="surrogateescape") as status:
+                        for line in status:
+                            if line.startswith("NSpid:"):
+                                # More than one PID means /proc belongs to an ancestor namespace.
+                                if line.split()[1:] == [str(os.getpid())]:
+                                    return
+                                break
+    raise OSError("Command supervision requires unrestricted /proc in the current PID namespace.")
+
+
+def _linux_group_has_live_processes(pgid: int) -> bool:
+    group = str(pgid).encode()
+    # Linux serializes group signalling with fork publication, and a fork
+    # that loses the race to SIGKILL is aborted. No new member can appear
+    # behind this scan after a successful group kill.
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if os.getpgid(int(entry.name)) != pgid:
+                    continue
+            except ProcessLookupError:
+                continue
+            try:
+                with open(f"{entry.path}/stat", "rb") as stat:
+                    # The executable name can contain spaces and ')'.
+                    fields = stat.read().rpartition(b") ")[2].split(maxsplit=18)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                # Group membership was observed, but its state is unknown.
+                return True
+            # Fields 3, 5, and 20: state, pgrp, and number of threads.
+            # A changed group can mean we raced with exit or a leader change.
+            if len(fields) < 18 or fields[2] != group or fields[0] != b"Z" or fields[17] != b"1":
+                return True
+    # Do not accept a negative scan if the procfs view became restricted.
+    _require_visible_procfs()
+    return False
+
+
+# XNU proc_bsdshortinfo.pbsi_status and proc_uniqidentifierinfo.p_uniqueid.
+_DARWIN_SHORT_BSD_INFO = Struct("=12xI48x")
+_DARWIN_UNIQUE_ID_INFO = Struct("=16xQ32x")
+_DARWIN_SHORT_BSD_INFO_FLAVOR = 13
+_DARWIN_UNIQUE_ID_INFO_FLAVOR = 17
+_DARWIN_ZOMBIE = 5
+
+
+@cache
+def _darwin_libproc() -> CDLL:
+    libproc = CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    libproc.proc_listpgrppids.argtypes = [c_int, c_void_p, c_int]
+    libproc.proc_pidinfo.argtypes = [c_int, c_int, c_uint64, c_void_p, c_int]
+    return libproc
+
+
+def _darwin_group_members(pgid: int) -> list[int]:
+    list_pids = _darwin_libproc().proc_listpgrppids
+    capacity = 16
+    while True:
+        pids = (c_int * capacity)()
+        set_errno(0)
+        count = list_pids(pgid, pids, sizeof(pids))
+        if error := get_errno():
+            raise OSError(error, strerror(error))
+        if count < capacity:
+            return pids[:count]
+        capacity *= 2
+
+
+def _darwin_group_has_live_processes(pgid: int) -> bool:
+    proc_info = _darwin_libproc().proc_pidinfo
+    status_info = create_string_buffer(_DARWIN_SHORT_BSD_INFO.size)
+    identity_info = create_string_buffer(_DARWIN_UNIQUE_ID_INFO.size)
+    status_size = len(status_info)
+    identity_size = len(identity_info)
+
+    def unique_id(pid: int) -> int | None:
+        # arg=1 includes zombies.
+        if proc_info(pid, _DARWIN_UNIQUE_ID_INFO_FLAVOR, 1, identity_info, identity_size) != identity_size:
+            return None
+        (identity,) = _DARWIN_UNIQUE_ID_INFO.unpack(identity_info)
+        return int(identity)
+
+    def zombie_id(pid: int) -> int | None:
+        # These two flavors work across effective UIDs. Bracket the separate
+        # status lookup with identity checks to reject a recycled PID.
+        identity = unique_id(pid)
+        if identity is None:
+            return None
+        if proc_info(pid, _DARWIN_SHORT_BSD_INFO_FLAVOR, 1, status_info, status_size) != status_size:
+            return None
+        (status,) = _DARWIN_SHORT_BSD_INFO.unpack(status_info)
+        return identity if status == _DARWIN_ZOMBIE and unique_id(pid) == identity else None
+
+    zombies: dict[int, int] = {}
+    for pid in _darwin_group_members(pgid):
+        if (identity := zombie_id(pid)) is None:
+            return True
+        zombies[pid] = identity
+    # Unlike ps, libproc's group scan includes published SIDL processes. An
+    # unpublished fork still has a non-zombie parent; once a parent is a
+    # zombie it can neither publish more children nor release more resources.
+    # Verify the final snapshot contains only processes already known dead.
+    # Recheck identities so a recycled PID cannot stand in for an old zombie.
+    return any(pid not in zombies or zombie_id(pid) != zombies[pid] for pid in _darwin_group_members(pgid))
 
 
 def _interrupt(_signum: int, _frame: FrameType | None) -> None:
@@ -48,4 +868,6 @@ def interrupt_on_termination(
 
 def require_outside_stage(action: str) -> None:
     if environ.get(IN_STAGE_ENV) == "1":
+        from reel.channel import ReelError
+
         raise ReelError(f"{action} from inside a Reel stage.")

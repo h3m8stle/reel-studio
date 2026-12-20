@@ -741,7 +741,7 @@ def test_tightening_enrolls_legacy_video_without_interrupting_tick(channel, tmp_
     new_video(runner, tmp_path, "rain")
     remove_video_id(channel)
     baseline = read_active_g1_revision(channel)
-    run = video_module.run
+    dispatch = video_module.run_command_process
 
     def enroll():
         _, _, listing = tighten(channel, runner, baseline=baseline)
@@ -754,9 +754,9 @@ def test_tightening_enrolls_legacy_video_without_interrupting_tick(channel, tmp_
         nonlocal enrolled
         if enrolled is None:
             enrolled = enroll()
-        return run(*args, **kwargs)
+        return dispatch(*args, **kwargs)
 
-    monkeypatch.setattr(video_module, "run", run_command)
+    monkeypatch.setattr(video_module, "run_command_process", run_command)
     invoke(runner, "tick", "rain")
     assert read_state(channel, "rain")["video_id"] == enrolled
     revision = gate_revision(runner, "rain", "voice-review")

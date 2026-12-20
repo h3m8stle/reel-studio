@@ -217,18 +217,18 @@ def test_legacy_id_is_published_at_foreach_dispatch_not_idle_tick(channel, scene
     assert state.read_bytes() == before
     render = pack / "render.py"
     render.write_text(render.read_text() + "\n")
-    run = video_module.run
+    dispatch = video_module.run_command_process
     published = None
 
     def observe_dispatch(*args, **kwargs):
         nonlocal published
-        monkeypatch.setattr(video_module, "run", run)
+        monkeypatch.setattr(video_module, "run_command_process", dispatch)
         running = json.loads(state.read_bytes())
         assert running["stages"]["render"]["items"]["intro"]["status"] == "running"
         published = running["video_id"]
-        return run(*args, **kwargs)
+        return dispatch(*args, **kwargs)
 
-    monkeypatch.setattr(video_module, "run", observe_dispatch)
+    monkeypatch.setattr(video_module, "run_command_process", observe_dispatch)
     invoke("tick", "rain")
     assert json.loads(state.read_bytes())["video_id"] == published
 
