@@ -2785,6 +2785,15 @@ def run_pipeline_pass(
         candidate = recorded_gate_review(video, pipeline, state, maker) if maker is not None else None
         if candidate is not None and candidate.id == "g3" and candidate.status == "blocked":
             raise ReelError(f"Gate {candidate.id!r} is blocked. {candidate.error}")
+        record = cross_review_record(state, cycle_stage) if cycle_stage is not None else None
+        defects: tuple[Defect, ...] = ()
+        if (
+            video_repair is None
+            and isinstance(stage.review, str)
+            and record is not None
+            and record.round_pending
+        ):
+            defects = _pending_text_repair(video, pipeline, state, stage, record, paths, current, warn)
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
         attempt_fingerprint = progress.attempt_fingerprint
         # A reviewer needs a fresh attempt if it inherited a legacy failure with no known inputs.
@@ -2807,7 +2816,6 @@ def run_pipeline_pass(
             # does not run the review stage again, and a failed one is not escalated
             # again after the owner accepted it (ADR-0017).
             action = "skip"
-        defects: tuple[Defect, ...] = ()
         if video_repair is not None and action in {"run", "exhausted"}:
             defects = video_repair.prepare_attempt(
                 stage, video, pipeline, state, exhausted=action == "exhausted"
@@ -2822,7 +2830,6 @@ def run_pipeline_pass(
                 raise ReelError(f"Stage {stage.id!r} retries exhausted: {progress.error}")
             # A reviewer that keeps failing never passes; the owner decides at the gate.
             escalate_reviewer(video, pipeline, state, maker, "reviewer_failed")
-        record = cross_review_record(state, cycle_stage) if cycle_stage is not None else None
         if (
             action == "run"
             and video_repair is None
@@ -2855,38 +2862,17 @@ def run_pipeline_pass(
         if action == "run":
             review_task = None
             review_media = None
-            if (
-                record is not None
-                and video_repair is None
-                and (maker is not None or not isinstance(stage.review, list))
-            ):
-                defects, review_task = cross_review_inputs(video, pipeline, state, index, maker, record, warn)
+            if video_repair is None and record is not None and maker is not None:
+                review_task = _reviewer_run(video, pipeline, state, stage, maker, record, warn)
                 record.escalation = None
-                if defects and current and record.round_pending:
-                    # An older kit may already have queued a repair against a reference.
-                    reviewer = review_stage_of(pipeline, stage)
-                    outputs = official_paths(stage)
-                    if (
-                        not missing_artifacts(video, outputs.values())
-                        and all(
-                            artifact_hashes(video / path).official == progress.artifacts.get(name)
-                            for name, path in outputs.items()
-                        )
-                        and not _text_anchors_match(stage, reviewer, paths, defects)
-                    ):
-                        progress.status = "complete"
-                        progress.failures = 0
-                        progress.error = None
-                        progress.attempt_fingerprint = None
-                        record.finish_repair()
-                        record.triggered_by = None
-                        reset_review_attempts(state, stage, rerun=True)
-                        state.save(video)
-                        return ROUND_STARTED
-                if maker is not None and isinstance(maker.review, list):
+                if isinstance(maker.review, list):
                     review_media = video_review_media(video, pipeline, maker)
                     if record.reviews is None:
                         record.reviews = 0
+            elif video_repair is None and record is not None and not isinstance(stage.review, list):
+                if not record.round_pending:
+                    record.triggered_by = None
+                record.escalation = None
             if progress.status == "complete":
                 progress.failures = 0
             progress.status = "running"
@@ -3008,54 +2994,89 @@ def run_pipeline_pass(
     return None
 
 
-def cross_review_inputs(
+def _previous_review(
     video: Path,
     pipeline: ResolvedPipeline,
     state: VideoState,
-    index: int,
-    maker: Stage | None,
+    reviewer: Stage,
     record: CrossReviewState,
     warn: Callable[[str], None],
-) -> tuple[tuple[Defect, ...], ReviewerRun | None]:
-    """Return the blocking defects a maker rerun must fix, or what its review stage needs.
-
-    Both come from the official review that caused the last maker rerun, if any.
-    A maker run that no round asked for starts a fresh review. A previous review
-    the current rubric cannot read, because the rubric changed, is dropped: the
-    next review starts afresh instead of failing every tick.
-    """
-    stage = pipeline.stages[index]
-    reviewer = review_stage_of(pipeline, stage) if maker is None else stage
-    if maker is None and not record.round_pending:
+) -> Review | None:
+    if record.triggered_by is None:
+        return None
+    try:
+        review, _ = official_review(video, pipeline.pack_dir, state, reviewer, record.accepted)
+    except (ReelError, OSError) as error:
+        warn(
+            f"The last review by stage {reviewer.id!r} cannot be read with the current rubric, "
+            f"so the stage is reviewed afresh: {error}"
+        )
         record.triggered_by = None
-    previous_review = None
-    if record.triggered_by is not None:
-        try:
-            previous_review, _ = official_review(video, pipeline.pack_dir, state, reviewer, record.accepted)
-        except (ReelError, OSError) as error:
-            warn(
-                f"The last review by stage {reviewer.id!r} cannot be read with the current rubric, "
-                f"so the stage is reviewed afresh: {error}"
-            )
-            record.triggered_by = None
-            if maker is None or not isinstance(maker.review, list):
-                record.finish_repair()
-    if maker is None:
-        return (previous_review.blocking if previous_review is not None else ()), None
+        return None
+    return review
+
+
+def _pending_text_repair(
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    maker: Stage,
+    record: CrossReviewState,
+    paths: dict[str, Path],
+    current: bool,
+    warn: Callable[[str], None],
+) -> tuple[Defect, ...]:
+    """Reconcile a queued text repair before retry exhaustion or the run cap can settle it."""
+    reviewer = review_stage_of(pipeline, maker)
+    review = _previous_review(video, pipeline, state, reviewer, record, warn)
+    progress = state.stages[maker.id]
+    outputs = official_paths(maker)
+    # A changed prompt can require another run without changing the bytes the reviewer saw.
+    proven = (
+        review is not None
+        and outputs.keys() == progress.artifacts.keys()
+        and not missing_artifacts(video, outputs.values())
+        and all(artifact_hashes(paths[name]).official == progress.artifacts[name] for name in outputs)
+    )
+    if proven and review is not None and _text_anchors_match(maker, reviewer, paths, review.open_defects):
+        return review.blocking
+
+    # Discard the cause and schedule its replacement together, even if the writer is still owed.
+    if proven and current and maker.gate is not None and not state.gates[maker.gate].rejection_pending:
+        progress.status = "complete"
+        progress.failures = 0
+        progress.error = None
+        progress.attempt_fingerprint = None
+    record.finish_repair()
+    record.triggered_by = None
+    record.escalation = None
+    reset_review_attempts(state, maker, rerun=True)
+    state.save(video)
+    return ()
+
+
+def _reviewer_run(
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    stage: Stage,
+    maker: Stage,
+    record: CrossReviewState,
+    warn: Callable[[str], None],
+) -> ReviewerRun:
     if not isinstance(stage, AgentStage):
         raise ReelError(f"Review stage {stage.id!r} must be an agent stage.")
+    previous_review = _previous_review(video, pipeline, state, stage, record, warn)
     previous = previous_review.open_defects if previous_review is not None else None
     gate = state.gates.get(maker.gate) if maker.gate is not None else None
     note = gate.active_rejection_note() if gate is not None else None
     severities = review_severities(pipeline.pack_dir, stage)
     if not stage.rubric or not stage.rubric.targets:
         reviewed_artifacts = _reviewed_artifacts(maker, stage)
-        return (), ReviewerRun(severities, maker.id, previous, note, reviewed_artifacts=reviewed_artifacts)
+        return ReviewerRun(severities, maker.id, previous, note, reviewed_artifacts=reviewed_artifacts)
     targets = video_targets(state, stage.rubric.targets)
     final_path = video / next(iter(official_paths(maker).values()))
-    return (), ReviewerRun(
-        severities, maker.id, previous, note, targets, artifact_hashes(final_path).official
-    )
+    return ReviewerRun(severities, maker.id, previous, note, targets, artifact_hashes(final_path).official)
 
 
 def escalate(video: Path, state: VideoState, maker: Stage, reason: Escalation | None) -> None:

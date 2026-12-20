@@ -328,6 +328,8 @@ class ShortAdapter:
         self.calls = []
         self.script = SCRIPT
         self.script_review_defects = []
+        self.script_prompts = []
+        self.review_contexts = []
         self.art_directory = False
         self.duplicate_hook = False
         self.art = {
@@ -345,9 +347,11 @@ class ShortAdapter:
             case "sources":
                 (work / "research.md").write_text("Research: https://example.org/condensation\n")
             case "script":
+                self.script_prompts.append(prompt)
                 assert "example.org" in Path(context["inputs"]["research"]).read_text()
                 (work / "script.md").write_text(self.script)
             case "review-script":
+                self.review_contexts.append(context)
                 assert Path(context["inputs"]["script"]).read_text() == self.script
                 assert Path(context["inputs"]["research"]).read_text().startswith("Research:")
                 (work / "review.json").write_text(json.dumps({"defects": self.script_review_defects}))
@@ -430,8 +434,7 @@ def test_g2_review_anchors_must_quote_the_script(channel, short_video, excerpt, 
         assert (video / "artifacts/script/script.md").read_text() == SCRIPT
 
 
-@pytest.mark.parametrize("queued", [False, True], ids=["promoted", "repair-queued"])
-def test_g2_resumes_legacy_research_only_review_without_repair(channel, short_video, queued):
+def restore_script_review(channel, short_video, *, queued=True, valid=False, mixed=False):
     runner, adapter = short_video
     video = channel / "videos/cold-glass"
     first = runner.invoke(main, ["tick", video.name])
@@ -443,29 +446,167 @@ def test_g2_resumes_legacy_research_only_review_without_repair(channel, short_vi
         "code": "factual-error",
         "severity": "blocker",
         "location": "line 2",
-        "excerpt": "Research:",
+        "excerpt": "collect water from the air" if valid or mixed else "Research:",
         "suggestion": "Correct the quoted text.",
         "target": "script",
         "status": "open",
     }
-    review.write_text(json.dumps({"defects": [defect]}))
+    defects = [defect]
+    if mixed:
+        defects.append({**defect, "code": "typo", "severity": "minor", "excerpt": "Research:"})
+    review.write_text(json.dumps({"defects": defects}))
     state = VideoState.load(video)
     state.stages["review-script"].artifacts["review"] = sha256(review.read_bytes()).hexdigest()
     if queued:
         record = state.gates["g2"].cross_review
         record.rounds = 1
         record.round_pending = True
-        record.triggered_by = sha256(b"legacy verdict").hexdigest()
+        identity = [defect["code"], defect["excerpt"], "script"]
+        record.triggered_by = sha256(json.dumps([identity]).encode()).hexdigest()
         state.stages["script"].status = "pending"
     state.save(video)
     adapter.calls.clear()
+    adapter.script_prompts.clear()
+    adapter.review_contexts.clear()
+    return video, defect
+
+
+@pytest.mark.parametrize("scenario", ["promoted", "queued", "mixed", "exhausted", "running"])
+def test_g2_resumes_legacy_research_only_review_without_repair(channel, short_video, scenario):
+    runner, adapter = short_video
+    video, _ = restore_script_review(
+        channel, short_video, queued=scenario != "promoted", mixed=scenario == "mixed"
+    )
+    state = VideoState.load(video)
+    if scenario in {"exhausted", "running"}:
+        script = state.stages["script"]
+        script.status = "failed" if scenario == "exhausted" else "running"
+        script.failures = 10 if scenario == "exhausted" else 0
+        script.attempt_fingerprint = script.fingerprint
+        state.save(video)
 
     resumed = runner.invoke(main, ["tick", video.name])
 
     assert resumed.exit_code == 0, resumed.output
     assert [stage for stage, _ in adapter.calls] == ["review-script"]
+    assert "previous_defects" not in adapter.review_contexts[0]
+    review = video / "artifacts/review-script/review.json"
     assert json.loads(review.read_bytes())["defects"] == []
     assert "Waiting for gate 'g2'" in resumed.output
+
+
+@pytest.mark.parametrize("change", ["prompt", "missing", "replacement"])
+def test_g2_independent_writer_run_does_not_inherit_invalid_feedback(channel, short_video, change):
+    runner, adapter = short_video
+    video, _ = restore_script_review(channel, short_video)
+    script = video / "artifacts/script/script.md"
+    if change == "prompt":
+        prompt = channel / "packs/science-shorts/script.md"
+        prompt.write_text(prompt.read_text() + "\nRevise the opening.\n")
+    elif change == "missing":
+        script.unlink()
+    else:
+        script.write_text(SCRIPT + "\nResearch:\n")
+
+    resumed = runner.invoke(main, ["tick", video.name])
+
+    assert [stage for stage, _ in adapter.calls] == ["script", "review-script"], resumed.output
+    assert "Reviewer's blocking defects" not in adapter.script_prompts[0]
+    assert "previous_defects" not in adapter.review_contexts[0]
+    assert resumed.exit_code == 0, resumed.output
+    assert "Waiting for gate 'g2'" in resumed.output
+
+
+@pytest.mark.parametrize("attempt", ["pending", "failed", "changed-prompt"])
+def test_g2_keeps_valid_queued_feedback(channel, short_video, attempt):
+    runner, adapter = short_video
+    video, defect = restore_script_review(channel, short_video, valid=True)
+    state = VideoState.load(video)
+    if attempt == "failed":
+        script = state.stages["script"]
+        script.status = "failed"
+        script.failures = 1
+        script.attempt_fingerprint = script.fingerprint
+        state.save(video)
+    elif attempt == "changed-prompt":
+        prompt = channel / "packs/science-shorts/script.md"
+        prompt.write_text(prompt.read_text() + "\nRevise the opening.\n")
+    adapter.script = SCRIPT.replace("collect water", "gather water")
+    adapter.script_review_defects = [{**defect, "status": "resolved"}]
+
+    resumed = runner.invoke(main, ["tick", video.name])
+
+    assert resumed.exit_code == 0, resumed.output
+    assert [stage for stage, _ in adapter.calls] == ["script", "review-script"]
+    assert "Reviewer's blocking defects" in adapter.script_prompts[0]
+    assert defect["excerpt"] in adapter.script_prompts[0]
+    assert "previous_defects" in adapter.review_contexts[0]
+    record = VideoState.load(video).gates["g2"].cross_review
+    assert (record.rounds, record.runs) == (1, 4)
+
+
+def test_g2_interrupted_discard_does_not_replay_the_invalid_review(channel, short_video, monkeypatch):
+    runner, adapter = short_video
+    video, _ = restore_script_review(channel, short_video, mixed=True)
+    save = VideoState.save
+
+    def interrupt(state, path):
+        save(state, path)
+        if not state.gates["g2"].cross_review.round_pending:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VideoState, "save", interrupt)
+        interrupted = runner.invoke(main, ["tick", video.name])
+    assert interrupted.exit_code == 1, interrupted.output
+    state = VideoState.load(video)
+    record = state.gates["g2"].cross_review
+    assert (record.triggered_by, record.round_pending, record.runs, record.rounds) == (None, False, 2, 1)
+    assert state.stages["review-script"].status == "pending"
+
+    resumed = runner.invoke(main, ["tick", video.name])
+    assert resumed.exit_code == 0, resumed.output
+    assert [stage for stage, _ in adapter.calls] == ["review-script"]
+    assert "previous_defects" not in adapter.review_contexts[0]
+
+
+def test_g2_valid_exhausted_repair_keeps_its_retry_limit(channel, short_video):
+    runner, adapter = short_video
+    video, _ = restore_script_review(channel, short_video, valid=True)
+    state = VideoState.load(video)
+    script = state.stages["script"]
+    script.status = "failed"
+    script.failures = 10
+    script.attempt_fingerprint = script.fingerprint
+    state.save(video)
+
+    resumed = runner.invoke(main, ["tick", video.name])
+
+    assert resumed.exit_code == 1, resumed.output
+    assert "Stage 'script' retries exhausted" in resumed.output
+    assert adapter.calls == []
+    state = VideoState.load(video)
+    assert state.gates["g2"].cross_review.round_pending
+    assert state.stages["script"].failures == 10
+
+
+def test_g2_invalid_queued_repair_at_cap_does_not_reuse_its_verdict(channel, short_video):
+    runner, adapter = short_video
+    video, _ = restore_script_review(channel, short_video)
+    state = VideoState.load(video)
+    state.gates["g2"].cross_review.runs = 12
+    state.save(video)
+
+    resumed = runner.invoke(main, ["tick", video.name])
+
+    assert resumed.exit_code == 0, resumed.output
+    assert adapter.calls == []
+    state = VideoState.load(video)
+    record = state.gates["g2"].cross_review
+    assert (record.runs, record.rounds, record.escalation) == (12, 1, "run_cap")
+    assert not record.round_pending
+    assert record.triggered_by is None
+    assert state.stages["review-script"].status == "pending"
 
 
 NARRATION = "Vì sao ly lạnh bị ướt? Hơi nước trong không khí gặp lạnh. Nước ngưng tụ thành giọt."
