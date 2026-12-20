@@ -1,6 +1,7 @@
 import json
 import os
 from dataclasses import dataclass
+from hashlib import sha256
 from time import monotonic, sleep
 
 import pytest
@@ -52,6 +53,7 @@ class ReviewAdapter:
         self.tamper = None
         self.mode = "pass"
         self.maker_exit = 0
+        self.notes = None
         self.drafts = ["A script about rain.\n"]
         self.review_for = clear_review
 
@@ -62,6 +64,8 @@ class ReviewAdapter:
             draft = self.drafts[min(len(self.maker_prompts), len(self.drafts) - 1)]
             self.maker_prompts.append(prompt)
             (work / "script.md").write_text(draft)
+            if self.notes is not None:
+                (work / "notes.md").write_text(self.notes)
             return self.maker_exit
         scratch = work.parent
         context_json = prompt.split("Stage context (JSON):\n", 1)[1]
@@ -518,6 +522,20 @@ def test_new_defects_every_round_stop_at_the_round_cap(channel, tmp_path, review
     assert (record.rounds, record.runs, record.escalation) == (4, 10, "round_cap")
     assert status_lines(runner)["script-review (write)"] == "waiting"
 
+    # The old kit recorded the repair cap without persisting the review count.
+    video = channel / "videos/rain"
+    state_file = video / "state.json"
+    state = json.loads(state_file.read_text())
+    state["gates"]["script-review"]["cross_review"].pop("reviews", None)
+    state_file.write_text(json.dumps(state))
+    (video / "artifacts/write/script.md").write_text("An edited draft about rain.\n")
+
+    capped = runner.invoke(main, ["tick", "rain"])
+    assert capped.exit_code == 0, capped.output
+    assert "Waiting for gate 'script-review'" in capped.output
+    assert adapter.calls == ["maker", "reviewer"] * 5
+    assert "Review rounds: 4/4, reviews: 5/5, agent runs: 10/12" in gate_output(runner)
+
 
 def test_cache_failure_preserves_the_last_maker_run(channel, tmp_path, monkeypatch, review_pack, adapter):
     manifest = review_pack / "pack.yaml"
@@ -725,6 +743,8 @@ def test_an_interrupted_tick_neither_repeats_nor_skips_a_round(
         interrupted = runner.invoke(main, ["tick", "rain"])
     assert interrupted.exit_code == 1, interrupted.output
     assert adapter.calls == ["maker", "reviewer"]
+    if moment == "review_saved":
+        assert "blocking defects open; the stage runs again" in gate_output(runner)
 
     resumed = runner.invoke(main, ["tick", "rain"])
     assert resumed.exit_code == 0, resumed.output
@@ -781,6 +801,724 @@ def status_output(runner):
     result = runner.invoke(main, ["status", "rain"])
     assert result.exit_code == 0, result.output
     return result.output
+
+
+@pytest.mark.parametrize(
+    "stale_report",
+    [None, "intact", "removed", "modified"],
+    ids=["reject", "approve_intact", "approve_removed", "approve_modified"],
+)
+def test_draft_edits_spend_reviews_without_repairs_until_an_owner_decision(
+    channel, tmp_path, review_pack, adapter, stale_report
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    script = channel / "videos/rain/artifacts/write/script.md"
+    adapter.review_for = lambda number, copies: {
+        "defects": [defect("typo", "draft 5")] if number == 5 else []
+    }
+
+    for reviews in range(1, 6):
+        if reviews > 1:
+            script.write_text(f"Edited draft {reviews} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        assert "Waiting for gate 'script-review'" in tick.output
+        shown = gate_output(runner)
+        assert "Cross-review: clear" in shown
+        counts = f"Review rounds: 0/4, reviews: {reviews}/5, agent runs: {reviews + 1}/12"
+        assert counts in shown
+        assert counts in status_output(runner)
+
+    assert "Minor defect: [minor] typo at line 1: 'draft 5'" in shown
+    script.write_text("Edited draft 6 about rain.\n")
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    assert "Waiting for gate 'script-review'" in tick.output
+    assert adapter.calls == ["maker", *(["reviewer"] * 5)]
+    shown = gate_output(runner)
+    assert "(round_cap)" in shown
+    assert "Minor defect" not in shown
+    assert "Review rounds: 0/4, reviews: 5/5, agent runs: 6/12" in shown
+    revision = shown_revision(runner)
+    plain = runner.invoke(main, ["approve", "rain", "script-review", revision])
+    assert plain.exit_code == 1
+    assert "round_cap" in plain.output
+
+    if stale_report is not None:
+        report = adapter.video / "artifacts/check-script/review.json"
+        if stale_report == "removed":
+            report.unlink()
+        elif stale_report == "modified":
+            report.write_text('{"defects": []}\n')
+        approved = runner.invoke(
+            main, ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "Checked."]
+        )
+        assert approved.exit_code == 0, approved.output
+        for output in (gate_output(runner), status_output(runner)):
+            assert "script-review (write): approved" in output
+            assert "Cross-review: not reviewed yet" in output
+            assert "Review rounds: 0/4, reviews: 5/5, agent runs: 6/12" in output
+            assert "Accepted by owner: round_cap (Checked.)" in output
+            assert "Minor defect" not in output
+        if stale_report == "intact":
+            report.unlink()
+        finished = runner.invoke(main, ["tick", "rain"])
+        assert finished.exit_code == 0, finished.output
+        assert "is complete" in finished.output
+        assert adapter.calls == ["maker", *(["reviewer"] * 5)]
+        return
+
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", revision, "--note", "Restore the original."]
+    )
+    assert rejected.exit_code == 0, rejected.output
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert "Waiting for gate 'script-review'" in resumed.output
+    assert adapter.calls[-2:] == ["maker", "reviewer"]
+    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 2/12" in gate_output(runner)
+
+
+def test_legacy_upgrade_keeps_a_successful_review_after_a_failed_retry(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 0, first.output
+
+    script.write_text("An edited draft about rain.\n")
+    adapter.review_for = lambda number, copies: "not JSON"
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Stage 'check-script' failed" in failed.output
+
+    state_file = video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
+    adapter.review_for = clear_review
+    retry = runner.invoke(main, ["tick", "rain"])
+    assert retry.exit_code == 0, retry.output
+    counts = "Review rounds: 0/4, reviews: 2/5, agent runs: 4/12"
+    assert counts in gate_output(runner)
+    assert counts in status_output(runner)
+
+    for draft in range(3, 6):
+        script.write_text(f"Edited draft {draft} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        assert "Cross-review: clear" in gate_output(runner)
+
+    script.write_text("Edited draft 6 about rain.\n")
+    capped = runner.invoke(main, ["tick", "rain"])
+    assert capped.exit_code == 0, capped.output
+    assert adapter.calls == ["maker", *(["reviewer"] * 6)]
+    shown = gate_output(runner)
+    assert "(round_cap)" in shown
+    assert "Review rounds: 0/4, reviews: 5/5, agent runs: 7/12" in shown
+
+
+@pytest.mark.parametrize("repaired", [False, True], ids=["cached_blocker", "later_clear_review"])
+def test_legacy_upgrade_after_an_unrelated_maker_run_keeps_only_proven_reviews(
+    tmp_path, review_pack, adapter, repaired
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    if repaired:
+        adapter.drafts.append("A repaired script about rain.\n")
+    adapter.review_for = lambda number, copies: (
+        {"defects": [defect()]} if number == 1 else {"defects": [defect(status="resolved")]}
+    )
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 0, first.output
+    assert ("Cross-review: clear" if repaired else "(no_progress)") in gate_output(runner)
+
+    (adapter.video / "brief.md").write_text("Make another scene about rain.\n")
+    adapter.review_for = lambda number, copies: "not JSON"
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "Stage 'check-script' failed" in failed.output
+
+    state_file = adapter.video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
+
+    count = 2 if repaired else 1
+    assert f"Review rounds: 1/4, reviews: {count}/5, agent runs: {count + 4}/12" in gate_output(runner)
+    adapter.review_for = clear_review
+    retried = runner.invoke(main, ["tick", "rain"])
+    assert retried.exit_code == 0, retried.output
+    assert "Cross-review: clear" in gate_output(runner)
+    assert f"Review rounds: 1/4, reviews: {count + 1}/5, agent runs: {count + 5}/12" in status_output(runner)
+
+
+@pytest.mark.parametrize("failed_retry", [False, True], ids=["escalated", "failed_retry"])
+@pytest.mark.parametrize("blocker", ["resolved", "open"])
+def test_legacy_upgrade_counts_a_cannot_judge_review_after_repair(
+    channel, tmp_path, review_pack, adapter, failed_retry, blocker
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
+    adapter.drafts.append("A repaired script about rain.\n")
+    adapter.review_for = lambda number, copies: (
+        {"defects": [defect()]}
+        if number == 1
+        else {
+            "defects": [defect(status=blocker)],
+            "cannot_judge": [{"item": "sources", "reason": "No access."}],
+        }
+    )
+    escalated = runner.invoke(main, ["tick", "rain"])
+    assert escalated.exit_code == 0, escalated.output
+    assert "(cannot_judge)" in gate_output(runner)
+
+    if failed_retry:
+        script.write_text("An edited draft about rain.\n")
+        adapter.review_for = lambda number, copies: "not JSON"
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1
+        assert "Stage 'check-script' failed" in failed.output
+
+    state_file = video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
+    adapter.review_for = lambda number, copies: {
+        "defects": [defect(status="resolved")] if blocker == "open" and number == 3 + failed_retry else []
+    }
+
+    if failed_retry:
+        shown = gate_output(runner)
+        assert "Review rounds: 1/4, reviews: 2/5, agent runs: 5/12" in shown
+        assert "Cannot judge:" not in shown
+        report = video / "artifacts/check-script/review.json"
+        promoted = report.read_bytes()
+        report.write_bytes(promoted + b"\n")
+        assert "Review rounds: 1/4, reviews: 1/5, agent runs: 5/12" in gate_output(runner)
+        report.write_bytes(promoted)
+
+    for draft in range(3, 6):
+        script.write_text(f"Edited draft {draft} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        runs = draft + 2 + failed_retry
+        assert f"Review rounds: 1/4, reviews: {draft}/5, agent runs: {runs}/12" in gate_output(runner)
+
+    script.write_text("Edited draft 6 about rain.\n")
+    capped = runner.invoke(main, ["tick", "rain"])
+    assert capped.exit_code == 0, capped.output
+    assert "(round_cap)" in gate_output(runner)
+    assert len(adapter.reviews) == 5 + failed_retry
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["later_promotion", "already_counted"])
+def test_legacy_upgrade_counts_a_resolved_minor_only_when_it_proves_a_later_review(
+    tmp_path, review_pack, adapter, cached
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    adapter.drafts.append("A repaired script about rain in the city.\n")
+
+    def review_for(number, copies):
+        if number == 1:
+            return {"defects": [defect(), defect("typo", "rain")]}
+        resolved_minor = defect("typo", "rain", status="resolved")
+        if cached:
+            return {"defects": [defect(status="resolved"), resolved_minor, defect(excerpt="the city")]}
+        return {"defects": [defect(), resolved_minor]}
+
+    adapter.review_for = review_for
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "(no_progress)" in gate_output(runner)
+    assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"] + (["maker"] if cached else [])
+
+    state_file = adapter.video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
+
+    counts = (
+        "Review rounds: 2/4, reviews: 2/5, agent runs: 5/12"
+        if cached
+        else "Review rounds: 1/4, reviews: 2/5, agent runs: 4/12"
+    )
+    assert counts in gate_output(runner)
+    assert counts in status_output(runner)
+
+
+def test_reclassifying_a_cached_legacy_review_does_not_spend_another_review(
+    channel, tmp_path, review_pack, adapter
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    adapter.review_for = lambda number, copies: {"defects": [defect()]}
+    repaired = runner.invoke(main, ["tick", "rain"])
+    assert repaired.exit_code == 0, repaired.output
+    assert adapter.calls == ["maker", "reviewer", "maker"]
+
+    # Before #122, an unknown rubric item did not stop this report from
+    # triggering a repair. Keep the report that the unchanged repair reused.
+    path = video / "artifacts/check-script/review.json"
+    report = json.loads(path.read_text())
+    report["cannot_judge"] = [{"item": "unlisted", "reason": "No access."}]
+    contents = json.dumps(report).encode()
+    path.write_bytes(contents)
+    state_file = video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state["stages"]["check-script"]["artifacts"]["review"] = sha256(contents).hexdigest()
+    state_file.write_text(json.dumps(state))
+
+    # Today's required items cannot prove what the old reviewer was asked.
+    rubric = review_pack / "severities.yaml"
+    original = rubric.read_text()
+    rubric.write_text(original.replace("[sources]", "[sources, unlisted]"))
+    assert "Review rounds: 1/4, reviews: 1/5, agent runs: 3/12" in gate_output(runner)
+    rubric.write_text(original)
+
+    reclassified = runner.invoke(main, ["tick", "rain"])
+    assert reclassified.exit_code == 0, reclassified.output
+    assert adapter.calls == ["maker", "reviewer", "maker"]
+    shown = gate_output(runner)
+    assert "(cannot_judge)" in shown
+    assert "Review rounds: 1/4, reviews: 1/5, agent runs: 3/12" in shown
+
+    adapter.review_for = lambda number, copies: {
+        "defects": [defect(status="resolved")] if number == 2 else []
+    }
+    script = video / "artifacts/write/script.md"
+    for draft in range(2, 6):
+        script.write_text(f"Edited draft {draft} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        assert "Cross-review: clear" in gate_output(runner)
+
+    script.write_text("Edited draft 6 about rain.\n")
+    capped = runner.invoke(main, ["tick", "rain"])
+    assert capped.exit_code == 0, capped.output
+    assert "(round_cap)" in gate_output(runner)
+    assert len(adapter.reviews) == 5
+
+
+def test_legacy_approval_after_retry_exhaustion_freezes_the_known_review_count(
+    channel, tmp_path, review_pack, adapter
+):
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    adapter.review_for = lambda number, copies: {"defects": [defect("typo", "rain")]}
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 0, first.output
+    assert "Minor defect: [minor] typo" in gate_output(runner)
+
+    (video / "artifacts/write/script.md").write_text("An edited draft about rain.\n")
+    adapter.review_for = lambda number, copies: "not JSON"
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "retries exhausted" in failed.output
+    waiting = runner.invoke(main, ["tick", "rain"])
+    assert waiting.exit_code == 0, waiting.output
+    assert "(reviewer_failed)" in gate_output(runner)
+
+    state_file = video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
+    counts = "Review rounds: 0/4, reviews: 1/5, agent runs: 3/12"
+    shown = gate_output(runner)
+    assert "Minor defect" not in shown
+    accepted = runner.invoke(
+        main,
+        ["approve", "rain", "script-review", shown_revision(runner), "--accept-defects", "--reason", "OK."],
+    )
+    assert accepted.exit_code == 0, accepted.output
+    frozen = gate_output(runner)
+    assert "script-review (write): approved" in frozen
+    assert counts in frozen
+    assert counts in shown
+
+
+def test_legacy_approval_freezes_the_count_from_the_report_restored_by_a_blocking_check(
+    channel, tmp_path, review_pack, adapter
+):
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    adapter.drafts.append("A repaired script about rain.\n")
+    adapter.review_for = lambda number, copies: (
+        {"defects": [defect()]}
+        if number == 1
+        else {
+            "defects": [defect(status="resolved")],
+            "cannot_judge": [{"item": "sources", "reason": "No access."}],
+        }
+    )
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    assert "(cannot_judge)" in gate_output(runner)
+
+    (adapter.video / "artifacts/write/script.md").write_text("Edited draft about rain.\n")
+    adapter.review_for = lambda number, copies: "not JSON"
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    waiting = runner.invoke(main, ["tick", "rain"])
+    assert waiting.exit_code == 0, waiting.output
+    assert "(reviewer_failed)" in gate_output(runner)
+
+    state_file = adapter.video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
+    revision = shown_revision(runner)
+
+    report = adapter.video / "artifacts/check-script/review.json"
+    (adapter.video / "retained-report.json").write_bytes(report.read_bytes())
+    report.unlink()
+    assert "Review rounds: 1/4, reviews: 1/5, agent runs: 5/12" in gate_output(runner)
+    assert shown_revision(runner) == revision
+
+    # Restore the exact promoted bytes between the two approval inspections.
+    (review_pack / "restore.sh").write_text(
+        'video="$(dirname "$(dirname "$(dirname "$(dirname "$REEL_ARTIFACT")")")")"\n'
+        'cp -- "$video/retained-report.json" "$video/artifacts/check-script/review.json"\n'
+    )
+    declare_check(review_pack, "pack.yaml", "restore", "script", ["sh", "restore.sh"], uses=["restore.sh"])
+    approved = runner.invoke(
+        main, ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "Checked."]
+    )
+    assert approved.exit_code == 0, approved.output
+    shown = gate_output(runner)
+    assert "script-review (write): approved" in shown
+    assert "Review rounds: 1/4, reviews: 2/5, agent runs: 5/12" in shown
+
+
+def remove_legacy_review_counts(video):
+    path = video / "state.json"
+    state = json.loads(path.read_text())
+    record = state["gates"]["script-review"]["cross_review"]
+    del record["reviews"], record["approved_counts"]
+    path.write_text(json.dumps(state))
+
+
+@pytest.mark.parametrize("upgrade_after", ["failed_maker", "manual_edit", "chmod", "notes", "new_review"])
+def test_legacy_maker_retry_spends_only_reviews_after_approval(
+    channel, tmp_path, review_pack, adapter, upgrade_after
+):
+    if upgrade_after == "notes":
+        maker = maker_stage()
+        maker["produces"]["notes"] = {"path": "notes.md"}
+        adapter.notes = "Private notes.\n"
+        write_pack(channel, [maker, reviewer_stage(), finish_stage()])
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    report = adapter.video / "artifacts/check-script/review.json"
+    approved_report = report.read_bytes()
+
+    (review_pack / "write.md").write_text("Write a different script.\n")
+    adapter.drafts.append("A new script about rain.\n")
+    adapter.maker_exit = 5
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Stage 'write' failed" in failed.output
+    assert adapter.calls == ["maker", "reviewer", "maker"]
+
+    script = adapter.video / "artifacts/write/script.md"
+    if upgrade_after == "manual_edit":
+        script.write_text("An unreviewed edit about rain.\n")
+    elif upgrade_after == "chmod":
+        script.chmod(script.stat().st_mode ^ 0o100)
+    elif upgrade_after == "notes":
+        script.with_name("notes.md").write_text("New notes outside reviewer inputs.\n")
+    if upgrade_after != "new_review":
+        remove_legacy_review_counts(adapter.video)
+        assert "Review rounds: 0/4, reviews: 0/5, agent runs: 1/12" in status_output(runner)
+
+    adapter.maker_exit = 0
+    retry = runner.invoke(main, ["tick", "rain"])
+    assert retry.exit_code == 0, retry.output
+    assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer"]
+    assert report.read_bytes() == approved_report
+    if upgrade_after == "new_review":
+        remove_legacy_review_counts(adapter.video)
+    counts = "Review rounds: 0/4, reviews: 1/5, agent runs: 3/12"
+    assert counts in gate_output(runner)
+    if upgrade_after == "new_review":
+        assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+        assert counts in gate_output(runner)
+
+    for draft in range(2, 7):
+        script.write_text(f"Another draft {draft} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        shown = gate_output(runner)
+        if draft <= 5:
+            assert "Cross-review: clear" in shown
+            assert f"reviews: {draft}/5, agent runs: {draft + 2}/12" in shown
+    assert "(round_cap)" in shown
+    assert "reviews: 5/5, agent runs: 7/12" in shown
+    assert len(adapter.reviews) == 6  # Approved A plus five new promotions.
+
+
+def test_legacy_maker_retries_do_not_turn_chmod_into_a_review(channel, tmp_path, review_pack, adapter):
+    set_max_retries(channel, 3)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    (review_pack / "write.md").write_text("Try another draft.\n")
+    adapter.maker_exit = 5
+    for _ in range(2):
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1
+        assert "Stage 'write' failed" in failed.output
+    script = adapter.video / "artifacts/write/script.md"
+    script.chmod(script.stat().st_mode ^ 0o100)
+    remove_legacy_review_counts(adapter.video)
+    assert "reviews: 0/5, agent runs: 2/12" in status_output(runner)
+
+    (review_pack / "write.md").write_text("Start a fresh attempt.\n")
+    adapter.maker_exit = 0
+    adapter.drafts.append("Draft B about rain.\n")
+    for number in range(1, 7):
+        if number > 1:
+            script.write_text(f"New draft {number} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        shown = gate_output(runner)
+        if number <= 5:
+            assert "Cross-review: clear" in shown
+            assert f"reviews: {number}/5, agent runs: {number + 3}/12" in shown
+    assert "(round_cap)" in shown
+    assert "reviews: 5/5, agent runs: 8/12" in shown
+    assert len(adapter.reviews) == 6
+
+
+def test_legacy_review_of_an_in_place_edit_counts_after_approval(tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    script = adapter.video / "artifacts/write/script.md"
+    script.write_text("A hand-edited script about rain.\n")
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert adapter.calls == ["maker", "reviewer", "reviewer"]
+    remove_legacy_review_counts(adapter.video)
+    assert "reviews: 1/5, agent runs: 1/12" in gate_output(runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    script.write_text("Another hand-edited script about rain.\n")
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert "reviews: 2/5, agent runs: 2/12" in gate_output(runner)
+
+
+def test_legacy_maker_retry_keeps_a_new_review_before_a_later_failure(tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    prompt = review_pack / "write.md"
+    prompt.write_text("Write B.\n")
+    adapter.drafts.append("Draft B about rain.\n")
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert "reviews: 1/5, agent runs: 2/12" in gate_output(runner)
+    prompt.write_text("Write C.\n")
+    adapter.drafts.append("Draft C about rain.\n")
+    adapter.maker_exit = 5
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Stage 'write' failed" in failed.output
+
+    remove_legacy_review_counts(adapter.video)
+    assert "reviews: 1/5, agent runs: 3/12" in status_output(runner)
+    adapter.maker_exit = 0
+    retry = runner.invoke(main, ["tick", "rain"])
+    assert retry.exit_code == 0, retry.output
+    assert "reviews: 2/5, agent runs: 5/12" in gate_output(runner)
+
+
+@pytest.mark.parametrize("owner_action", ["approve", "reject"])
+def test_legacy_upgrade_does_not_count_a_review_from_before_an_owner_action(
+    channel, tmp_path, review_pack, adapter, owner_action
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    options = ["--note", "Revise the draft."] if owner_action == "reject" else []
+    decision = runner.invoke(main, [owner_action, "rain", "script-review", shown_revision(runner), *options])
+    assert decision.exit_code == 0, decision.output
+
+    adapter.drafts.append("A new draft about rain.\n")
+    (video / "brief.md").write_text("Make another scene about rain.\n")
+    adapter.review_for = lambda number, copies: "not JSON"
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Stage 'check-script' failed" in failed.output
+
+    state_file = video / "state.json"
+    state = json.loads(state_file.read_text())
+    record = state["gates"]["script-review"]["cross_review"]
+    del record["reviews"]
+    record.pop("approved_counts", None)
+    state_file.write_text(json.dumps(state))
+    adapter.review_for = clear_review
+    retry = runner.invoke(main, ["tick", "rain"])
+    assert retry.exit_code == 0, retry.output
+    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 3/12" in gate_output(runner)
+
+
+@pytest.mark.parametrize("outcome", ["round_cap", "cannot_judge", "changed_rubric"])
+def test_the_fifth_success_with_a_blocker_escalates_without_a_repair(
+    channel, tmp_path, monkeypatch, review_pack, adapter, outcome
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    script = channel / "videos/rain/artifacts/write/script.md"
+
+    for draft in range(1, 5):
+        if draft > 1:
+            script.write_text(f"Draft {draft} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+
+    findings = {"defects": [defect()]}
+    if outcome == "cannot_judge":
+        findings["cannot_judge"] = [{"item": "sources", "reason": "No access."}]
+    adapter.review_for = lambda number, copies: "not JSON" if number == 5 else findings
+    script.write_text("A changed script about rain.\n")
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Stage 'check-script' failed" in failed.output
+    assert "Review rounds: 0/4, reviews: 4/5, agent runs: 6/12" in gate_output(runner)
+
+    save = VideoState.save
+
+    def interrupt(state, path):
+        save(state, path)
+        if state.stages["check-script"].status == "complete":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VideoState, "save", interrupt)
+        interrupted = runner.invoke(main, ["tick", "rain"])
+    assert interrupted.exit_code == 1, interrupted.output
+    reason = "cannot_judge" if outcome == "cannot_judge" else "round_cap"
+    for output in (gate_output(runner), status_output(runner)):
+        assert "Review rounds: 0/4, reviews: 5/5, agent runs: 7/12" in output
+        assert f"({reason}). Run reel tick to settle the review." in output
+        assert "the stage runs again" not in output
+
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    assert "Waiting for gate 'script-review'" in tick.output
+    assert adapter.calls == ["maker", *(["reviewer"] * 6)]
+    shown = gate_output(runner)
+    assert f"({reason})" in shown
+    assert "Blocking defect: [blocker] factual-error" in shown
+    assert "Review rounds: 0/4, reviews: 5/5, agent runs: 7/12" in shown
+
+    args = ["approve", "rain", "script-review", shown_revision(runner), "--accept-defects", "--reason", "OK."]
+    if outcome == "changed_rubric":
+        (review_pack / "rubric.md").write_text("Check sources again.\n")
+        refused = runner.invoke(main, args)
+        assert refused.exit_code == 1, refused.output
+        assert "does not match the requested revision" in refused.output
+        args[3] = shown_revision(runner)
+        waived = runner.invoke(main, args)
+        assert waived.exit_code == 0, waived.output
+        assert "Accepted by owner: round_cap (OK.)" in gate_output(runner)
+        return
+
+    report = adapter.video / "artifacts/check-script/review.json"
+    promoted = report.read_bytes()
+    report.write_bytes(promoted + b"\n")
+    refused = runner.invoke(main, args)
+    assert refused.exit_code == 1, refused.output
+    if outcome == "cannot_judge":
+        assert "is not the gate waiting for review" in refused.output
+    else:
+        assert "The review changed during approval checks" in refused.output
+    report.write_bytes(promoted)
+
+    approved = runner.invoke(main, args)
+    assert approved.exit_code == 0, approved.output
+    frozen = gate_output(runner)
+    assert "Cross-review: frozen while the gate is approved" in frozen
+    assert "Accepted by owner: factual-error 'about rain' (OK.)" in frozen
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["recorded_count", "legacy_state"])
+def test_approval_preserves_review_history_but_reopens_with_a_fresh_budget(
+    channel, tmp_path, review_pack, adapter, legacy
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    script = video / "artifacts/write/script.md"
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+
+    if legacy:
+        # A v1 gate stored successful reviews only as a promoted file.
+        state_file = video / "state.json"
+        state = json.loads(state_file.read_text())
+        revision = shown_revision(runner)
+        state["gates"]["script-review"]["cross_review"].pop("reviews", None)
+        state_file.write_text(json.dumps(state))
+        assert shown_revision(runner) == revision
+        assert "Review rounds: 0/4, reviews: 1/5, agent runs: 2/12" in gate_output(runner)
+
+    for draft in range(2, 6):
+        script.write_text(f"Draft {draft} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    shown = gate_output(runner)
+    assert "Cross-review: frozen while the gate is approved" in shown
+    assert "Review rounds: 0/4, reviews: 5/5, agent runs: 6/12" in shown
+
+    if legacy:
+        state = json.loads(state_file.read_text())
+        record = state["gates"]["script-review"]["cross_review"]
+        del record["reviews"], record["approved_counts"]
+        state_file.write_text(json.dumps(state))
+        assert "script-review (write): approved" in gate_output(runner)
+
+    (video / "brief.md").write_text("Make another scene about rain.\n")
+    reopened = runner.invoke(main, ["tick", "rain"])
+    assert reopened.exit_code == 0, reopened.output
+    assert "Waiting for gate 'script-review'" in reopened.output
+    if legacy:
+        # The old harness could also have promoted a report after reopening.
+        state = json.loads(state_file.read_text())
+        del state["gates"]["script-review"]["cross_review"]["reviews"]
+        state_file.write_text(json.dumps(state))
+    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 2/12" in gate_output(runner)
+    if legacy:
+        # Upgrade while the promoted review still matches the live draft.
+        assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    script.write_text("Another draft about rain.\n")
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert "Review rounds: 0/4, reviews: 2/5, agent runs: 3/12" in gate_output(runner)
 
 
 def reach_no_progress(tmp_path, adapter, drafts=None):
@@ -1345,6 +2083,34 @@ def test_reject_gives_a_failed_reviewer_new_attempts(channel, tmp_path, review_p
     assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"]
     assert cross_review(channel).escalation is None
     assert "Cross-review: clear" in gate_output(runner)
+
+
+def test_legacy_retry_after_rejecting_a_gate_without_a_report(channel, tmp_path, review_pack, adapter):
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    adapter.mode = "exit"
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 1
+    assert "Waiting for gate" in runner.invoke(main, ["tick", "rain"]).output
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", shown_revision(runner), "--note", "Try again."]
+    )
+    assert rejected.exit_code == 0, rejected.output
+    adapter.mode = "pass"
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    (review_pack / "rubric.md").write_text("Check the sources.\n")
+    adapter.mode = "exit"
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 1
+
+    state_file = adapter.video / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["gates"]["script-review"]["cross_review"]["reviews"]
+    state_file.write_text(json.dumps(state))
+    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 3/12" in gate_output(runner)
+    (review_pack / "rubric.md").write_text("Check the sources and quotations.\n")
+    adapter.mode = "pass"
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert "Review rounds: 0/4, reviews: 2/5, agent runs: 4/12" in gate_output(runner)
 
 
 def test_an_approved_review_keeps_the_severities_it_was_judged_with(channel, tmp_path, review_pack, adapter):

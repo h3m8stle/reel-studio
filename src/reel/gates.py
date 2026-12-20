@@ -119,6 +119,9 @@ class GateReview:
     artifact_hashes: dict[str, ArtifactHashes] = field(default_factory=dict)
     playback: PlaybackReview | None = None
     playback_error: str | None = None
+    # A text-cap offer also binds the new reviewer inputs. Artifact checks and
+    # rejection recovery still use the underlying revision of the saved files.
+    unreviewed_text_cap_revision: str | None = None
 
     @property
     def is_active(self) -> bool:

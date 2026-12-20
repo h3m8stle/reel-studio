@@ -30,6 +30,8 @@ def stage_fingerprint(
     used_files: dict[str, Path],
     prompt: str,
     pack_dependencies: Mapping[str, ResolvedDependency],
+    *,
+    recorded_files: Mapping[str, str] | None = None,
 ) -> str:
     dependencies = {}
     for name, path in used_files.items():
@@ -43,6 +45,10 @@ def stage_fingerprint(
     # Distinguish an artifact directory from a file containing its hash inventory.
     artifacts = {}
     for name, path in inputs.items():
+        if recorded_files is not None and name in recorded_files:
+            # Reconstruct a historical text review after an in-place draft edit.
+            artifacts[name] = ["file", recorded_files[name]]
+            continue
         hashes = artifact_hashes(path)
         artifacts[name] = [hashes.kind, hashes.official]
     # A legacy artifact had no media field. Keep the fingerprints of text stages.

@@ -407,6 +407,7 @@ def test_g3_visual_finding_before_escalation_asks_to_tick(channel, tmp_path, mon
     assert "Revision: " not in shown
     assert "Cross-review: clear" not in shown
     assert "waiting for the owner" not in shown
+    assert "visual meaning findings need the owner's decision" in shown
     assert "Run reel tick to settle the review." in shown
     assert "Visual meaning — contradiction" in shown
 
