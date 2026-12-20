@@ -429,7 +429,8 @@ def test_init_creates_a_git_repo_in_a_dash_prefixed_directory(tmp_path, monkeypa
     assert not (tmp_path / "HEAD").exists()
 
 
-def test_tick_waits_for_a_stage_command_to_exit_after_the_cli_is_terminated(channel, tmp_path):
+@pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGKILL])
+def test_tick_waits_for_a_stage_command_to_exit_after_the_cli_is_terminated(channel, tmp_path, stop_signal):
     set_max_retries(channel, 0)
     pack = channel / "packs/demo"
     (pack / "write.sh").write_text(
@@ -457,8 +458,8 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
         while not (pack / "started").exists() and tick.poll() is None and monotonic() < deadline:
             sleep(0.03)
         assert (pack / "started").exists(), "The stage command did not start."
-        tick.terminate()
-        assert tick.wait(timeout=5) == -signal.SIGTERM
+        tick.send_signal(stop_signal)
+        assert tick.wait(timeout=5) == -stop_signal
 
         busy = runner.invoke(main, ["tick", "rain"])
         assert busy.exit_code == 1
@@ -477,6 +478,141 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
         resumed = runner.invoke(main, ["tick", "rain"])
     assert resumed.exit_code == 0, resumed.output
     assert (channel / "videos/rain/artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
+
+
+@pytest.fixture(scope="module")
+def private_fd_table():
+    # Probe in a disposable process, never unshare the test runner's FD table.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from ctypes import CDLL, c_uint; "
+            "close_range = getattr(CDLL(None), 'close_range', None); "
+            "raise SystemExit(0 if close_range and close_range(3, c_uint(-1), 2) == 0 else 1)",
+        ],
+        check=False,
+        shell=False,
+        timeout=5,
+    )
+    if probe.returncode != 0:
+        pytest.skip("Observer requires libc close_range with CLOSE_RANGE_UNSHARE")
+
+
+@pytest.mark.usefixtures("private_fd_table")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pre-exec descriptor inheritance")
+@pytest.mark.parametrize("operation", ["pack", "tick", "publication"])
+@pytest.mark.parametrize("kill_owner", [False, True])
+def test_stalled_observer_cannot_retain_locks(channel, tmp_path, operation, kill_owner):
+    from reel.stage_environment import command_pid_namespace
+
+    start_video(tmp_path, CliRunner())
+    staging = channel / "videos/rain/.staging"
+    staging.mkdir(exist_ok=True)
+    journal = staging / "pending-command"
+    marker = channel / "packs/demo/local-change"
+    marker.touch()
+    if operation != "publication":
+        scratch = staging / "command-pending"
+        scratch.mkdir()
+        (scratch / "partial").touch()
+        generation = "v1:76bb167a-f018-49d3-b549-6ad26eb60e9d:1"
+        record = f"12345 {command_pid_namespace()} command-pending {generation}\n"
+        journal.write_text(record)
+
+    # The observer's child stops after fork but before CPython closes FDs.
+    # Its parent cannot obtain a Popen handle until the handshake completes.
+    script = """\
+import os
+import select
+import subprocess
+import sys
+from click.testing import CliRunner
+from reel import stage_environment
+from reel.cli import main
+
+launch = subprocess.Popen
+def stall():
+    fd = os.open("release-observer", os.O_RDONLY)
+    os.close(os.open("observer-forked", os.O_CREAT | os.O_WRONLY, 0o600))
+    select.select([fd], [], [], 15)
+    os.close(os.open("observer-finished", os.O_CREAT | os.O_WRONLY, 0o600))
+    os._exit(1)
+
+def intercept(args, **kwargs):
+    if stage_environment._GENERATION_WORKER in args:
+        kwargs["preexec_fn"] = stall
+    return launch(args, **kwargs)
+
+def probe(group, sig):
+    assert group == 12345 and sig == 0
+
+subprocess.Popen = intercept
+os.killpg = probe
+result = CliRunner().invoke(main, sys.argv[1:])
+print(result.output, flush=True)
+sys.exit(result.exit_code)
+"""
+    command = ["pack", "update", "demo", "--force"] if operation == "pack" else ["tick", "rain"]
+    fifo = channel / "release-observer"
+    os.mkfifo(fifo)
+    release = os.open(fifo, os.O_RDWR)
+    output = tmp_path / "owner-output"
+    with output.open("wb") as log:
+        owner = subprocess.Popen(
+            [sys.executable, "-c", script, *command], cwd=channel, stdout=log, stderr=log, shell=False
+        )
+    try:
+        deadline = monotonic() + 6
+        while not (channel / "observer-forked").exists() and owner.poll() is None and monotonic() < deadline:
+            sleep(0.01)
+        assert (channel / "observer-forked").exists(), output.read_text()
+        if kill_owner:
+            # Do not trade the leak for an unlocked observation window.
+            with (staging / "tick.lock").open("a") as lock, pytest.raises(BlockingIOError):
+                flock(lock, LOCK_EX | LOCK_NB)
+            if operation == "pack":
+                packs = os.open(channel / "packs", os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with pytest.raises(BlockingIOError):
+                        flock(packs, LOCK_EX | LOCK_NB)
+                finally:
+                    os.close(packs)
+            owner.kill()
+            assert owner.wait(timeout=3) == -signal.SIGKILL
+        elif operation == "publication":
+            assert owner.wait(timeout=5) == 0, output.read_text()
+        else:
+            assert owner.wait(timeout=4) == 1, output.read_text()
+            assert "running" in output.read_text()
+        # This test process is independent of both the CLI and its observer.
+        # A waiting bootstrap must see EOF on owner death and drop tick.lock.
+        packs = os.open(channel / "packs", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            flock(packs, LOCK_EX | LOCK_NB)
+            with (staging / "tick.lock").open("a") as lock:
+                deadline = monotonic() + 2
+                while True:
+                    try:
+                        flock(lock, LOCK_EX | LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if monotonic() >= deadline:
+                            raise
+                        sleep(0.01)
+        finally:
+            os.close(packs)
+        assert not (channel / "observer-finished").exists()
+        assert marker.exists()
+        if operation != "publication":
+            assert journal.read_text() == record
+            assert (scratch / "partial").exists()
+    finally:
+        os.write(release, b"x")
+        os.close(release)
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=3)
 
 
 def install_generation_view(stage_environment, directory, case, recovering, ticks):
@@ -593,6 +729,7 @@ def install_generation_view(stage_environment, directory, case, recovering, tick
     os.read = read_proc
 
 
+@pytest.mark.usefixtures("private_fd_table")
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux command group generations")
 @pytest.mark.parametrize("consumer", ["tick", "pack"])
 @pytest.mark.parametrize(
@@ -603,6 +740,8 @@ def install_generation_view(stage_environment, directory, case, recovering, tick
         "blocked-publication-mountinfo",
         "blocked-publication-launch",
         "blocked-launch",
+        "no-private-table",
+        "denied-private-table",
         "blocked-stat",
         "blocked-statx",
         "blocked-mountinfo",
@@ -684,6 +823,14 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
         raise OSError("Observer exec unavailable")
 
     def observe(recovering, ticks):
+        if case in {"no-private-table", "denied-private-table"}:
+            from types import SimpleNamespace
+
+            libc = SimpleNamespace()
+            if case == "denied-private-table":
+                libc.close_range = lambda *args: -1
+            monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
+            monkeypatch.setattr(subprocess, "Popen", stalled_launch)
         if case == ("blocked-launch" if recovering else "blocked-publication-launch"):
             monkeypatch.setattr(subprocess, "Popen", stalled_launch)
         if case == "newer":
@@ -723,6 +870,9 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
         release.set()
         assert finished.wait(1)
     assert not (tmp_path / "parent-lookup").exists()
+    if case in {"no-private-table", "denied-private-table"}:
+        assert not (tmp_path / "entered").exists()
+        assert len(published[0].split()) == 3
     if case.startswith("blocked-publication"):
         assert (tmp_path / "entered").exists()
         assert not (tmp_path / "overdue").exists()

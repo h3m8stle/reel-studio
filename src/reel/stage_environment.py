@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from ctypes import CDLL, c_int, c_uint64, c_void_p, create_string_buffer, get_errno, set_errno, sizeof
+from ctypes import CDLL, c_int, c_uint, c_uint64, c_void_p, create_string_buffer, get_errno, set_errno, sizeof
 from dataclasses import dataclass
 from errno import ECONNRESET, EINTR, ENOTCONN, EPIPE
 from functools import cache
@@ -728,9 +728,23 @@ def _run_generation_observer(pgid: int, namespace: str, until: float) -> Command
     # Use only the absolute import path already supplied by Python. Resolving
     # symlinks here could itself stall on the module's backing filesystem.
     module = Path(__file__)
-    if not module.is_absolute() or monotonic() >= until:
+    if get_native_id() == os.getpid() or not module.is_absolute() or monotonic() >= until:
         return None
     try:
+        # Only the disposable launcher thread may do this. close_fds runs
+        # *after* fork and may block on /proc/self/fd. Give the launcher an
+        # empty private FD table first, so even a stalled pre-exec child
+        # cannot hold the owner's locks or keep a bootstrap socket alive.
+        close_range = getattr(CDLL(None), "close_range", None)
+        close_range_unshare = 1 << 1
+        if close_range is None or close_range(0, c_uint(-1), close_range_unshare) != 0:
+            return None
+        # Reserve stdio in the private table; the kernel drops it on thread exit.
+        for expected in range(3):
+            if os.open(os.devnull, os.O_RDWR) != expected:
+                return None
+        if monotonic() >= until:
+            return None
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -747,8 +761,6 @@ def _run_generation_observer(pgid: int, namespace: str, until: float) -> Command
             stdin=DEVNULL,
             stdout=subprocess.PIPE,
             stderr=DEVNULL,
-            # CPython closes non-stdio FDs before execve, including when
-            # exec itself stalls. Never pass the lock or bootstrap socket.
             close_fds=True,
             start_new_session=True,
             shell=False,
