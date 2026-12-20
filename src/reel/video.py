@@ -1092,15 +1092,34 @@ def _legacy_text_review_count(
     if progress.status != "complete" or gate.approved_revision is None:
         return 0
     try:
-        revision, _, _ = inspect_gate(video, maker, gate, recorded_review(state, maker))
+        revision, _, hashes = inspect_gate(video, maker, gate, recorded_review(state, maker))
         if revision is None or revision == gate.approved_revision:
             return 0
-        # Only the live draft can prove both facts. The maker's recorded
-        # output may still be the approved draft beneath a manual edit.
         live = stage_inputs(video, pipeline, reviewer, stage_input_paths(video, pipeline), video_params, {})
-        return int(live.fingerprint == progress.fingerprint)
     except (ReelError, OSError):
         return 0
+    if live.fingerprint != progress.fingerprint:
+        return 0
+
+    # Gate revisions include modes and outputs the reviewer never read.
+    # An in-place edit is evidence only when the promoted review matches
+    # changed content in a maker output that the reviewer actually consumed.
+    made = state.stages[maker.id]
+    if any(
+        name in reviewer.needs and name in made.artifacts and digest.official != made.artifacts[name]
+        for name, digest in hashes.items()
+    ):
+        return 1
+    # Otherwise require a matching maker promotion and room for both runs
+    # after known maker failures. Old state has no per-stage run ledger:
+    # retries cleared by an intervening success cannot be recovered.
+    if any(made.artifacts.get(name) != digest.official for name, digest in hashes.items()):
+        return 0
+    if isinstance(maker, AgentStage):
+        maker_runs = made.failures + (made.status == "running") + 1
+        return int(record.runs > maker_runs)
+    # Command makers do not spend agent runs. The reviewer is the only agent.
+    return 1
 
 
 def cross_review_summary(

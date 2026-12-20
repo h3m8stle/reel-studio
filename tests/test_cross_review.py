@@ -53,6 +53,7 @@ class ReviewAdapter:
         self.tamper = None
         self.mode = "pass"
         self.maker_exit = 0
+        self.notes = None
         self.drafts = ["A script about rain.\n"]
         self.review_for = clear_review
 
@@ -63,6 +64,8 @@ class ReviewAdapter:
             draft = self.drafts[min(len(self.maker_prompts), len(self.drafts) - 1)]
             self.maker_prompts.append(prompt)
             (work / "script.md").write_text(draft)
+            if self.notes is not None:
+                (work / "notes.md").write_text(self.notes)
             return self.maker_exit
         scratch = work.parent
         context_json = prompt.split("Stage context (JSON):\n", 1)[1]
@@ -1207,8 +1210,15 @@ def remove_legacy_review_counts(video):
     path.write_text(json.dumps(state))
 
 
-@pytest.mark.parametrize("upgrade_after", ["failed_maker", "manual_edit", "new_review"])
-def test_legacy_maker_retry_spends_only_reviews_after_approval(tmp_path, review_pack, adapter, upgrade_after):
+@pytest.mark.parametrize("upgrade_after", ["failed_maker", "manual_edit", "chmod", "notes", "new_review"])
+def test_legacy_maker_retry_spends_only_reviews_after_approval(
+    channel, tmp_path, review_pack, adapter, upgrade_after
+):
+    if upgrade_after == "notes":
+        maker = maker_stage()
+        maker["produces"]["notes"] = {"path": "notes.md"}
+        adapter.notes = "Private notes.\n"
+        write_pack(channel, [maker, reviewer_stage(), finish_stage()])
     runner = CliRunner()
     start_video(tmp_path, runner)
     assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
@@ -1228,6 +1238,10 @@ def test_legacy_maker_retry_spends_only_reviews_after_approval(tmp_path, review_
     script = adapter.video / "artifacts/write/script.md"
     if upgrade_after == "manual_edit":
         script.write_text("An unreviewed edit about rain.\n")
+    elif upgrade_after == "chmod":
+        script.chmod(script.stat().st_mode ^ 0o100)
+    elif upgrade_after == "notes":
+        script.with_name("notes.md").write_text("New notes outside reviewer inputs.\n")
     if upgrade_after != "new_review":
         remove_legacy_review_counts(adapter.video)
         assert "Review rounds: 0/4, reviews: 0/5, agent runs: 1/12" in status_output(runner)
@@ -1256,6 +1270,44 @@ def test_legacy_maker_retry_spends_only_reviews_after_approval(tmp_path, review_
     assert "(round_cap)" in shown
     assert "reviews: 5/5, agent runs: 7/12" in shown
     assert len(adapter.reviews) == 6  # Approved A plus five new promotions.
+
+
+def test_legacy_maker_retries_do_not_turn_chmod_into_a_review(channel, tmp_path, review_pack, adapter):
+    set_max_retries(channel, 3)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    (review_pack / "write.md").write_text("Try another draft.\n")
+    adapter.maker_exit = 5
+    for _ in range(2):
+        failed = runner.invoke(main, ["tick", "rain"])
+        assert failed.exit_code == 1
+        assert "Stage 'write' failed" in failed.output
+    script = adapter.video / "artifacts/write/script.md"
+    script.chmod(script.stat().st_mode ^ 0o100)
+    remove_legacy_review_counts(adapter.video)
+    assert "reviews: 0/5, agent runs: 2/12" in status_output(runner)
+
+
+def test_legacy_review_of_an_in_place_edit_counts_after_approval(tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    script = adapter.video / "artifacts/write/script.md"
+    script.write_text("A hand-edited script about rain.\n")
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert adapter.calls == ["maker", "reviewer", "reviewer"]
+    remove_legacy_review_counts(adapter.video)
+    assert "reviews: 1/5, agent runs: 1/12" in gate_output(runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    script.write_text("Another hand-edited script about rain.\n")
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert "reviews: 2/5, agent runs: 2/12" in gate_output(runner)
 
 
 def test_legacy_maker_retry_keeps_a_new_review_before_a_later_failure(tmp_path, review_pack, adapter):
