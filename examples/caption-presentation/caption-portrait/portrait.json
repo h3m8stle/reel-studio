@@ -1,0 +1,12 @@
+{
+  "style": "stable",
+  "language": "vie",
+  "raster": "native",
+  "canvas": [360, 640],
+  "art": [156, 224, 166],
+  "card": [24, 368, 290, 102],
+  "font": "Arial",
+  "font_size": 21,
+  "line_height": 32,
+  "frame_rate": 50
+}

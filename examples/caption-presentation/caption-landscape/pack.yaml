@@ -1,0 +1,30 @@
+pipelines:
+  sample:
+    stages:
+      - id: recording
+        executor: command
+        command: [python3, -B, caption_video.py, voice, voice.wav, reading.wav]
+        uses: [caption_video.py, voice.wav]
+        produces:
+          reading: {path: reading.wav, media: true}
+      - id: dialogue
+        executor: command
+        command: [python3, -B, caption_video.py, export, dialogue.srt]
+        uses: [caption_video.py]
+        needs: [brief]
+        produces:
+          dialogue: {path: dialogue.srt}
+      - id: screening
+        executor: command
+        command: [python3, -B, caption_video.py, preview, wide.json, wide.js, reading, screen]
+        uses: [caption_video.py, wide.json, wide.js]
+        needs: [brief, reading]
+        produces:
+          screening: {path: screen, media: true}
+      - id: release
+        executor: command
+        command: [python3, -B, caption_video.py, final, wide.json, wide.js, reading, screening, dialogue, feature.mp4]
+        uses: [caption_video.py, wide.json, wide.js]
+        needs: [brief, reading, screening, dialogue]
+        produces:
+          feature: {path: feature.mp4, media: true}

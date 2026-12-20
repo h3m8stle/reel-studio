@@ -1,0 +1,30 @@
+pipelines:
+  sample:
+    stages:
+      - id: voice
+        executor: command
+        command: [python3, -B, caption_video.py, voice, voice.wav, sample-voice.wav]
+        uses: [caption_video.py, voice.wav]
+        produces:
+          speech: {path: sample-voice.wav, media: true}
+      - id: captions
+        executor: command
+        command: [python3, -B, caption_video.py, export, short.srt]
+        uses: [caption_video.py]
+        needs: [brief]
+        produces:
+          subtitles: {path: short.srt}
+      - id: preview
+        executor: command
+        command: [python3, -B, caption_video.py, preview, portrait.json, portrait.js, speech, review]
+        uses: [caption_video.py, portrait.json, portrait.js]
+        needs: [brief, speech]
+        produces:
+          caption-preview: {path: review, media: true}
+      - id: final
+        executor: command
+        command: [python3, -B, caption_video.py, final, portrait.json, portrait.js, speech, caption-preview, subtitles, short.mp4]
+        uses: [caption_video.py, portrait.json, portrait.js]
+        needs: [brief, speech, caption-preview, subtitles]
+        produces:
+          short: {path: short.mp4, media: true}
