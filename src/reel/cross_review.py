@@ -28,7 +28,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from reel.channel import Name, ReelError, Sha256Hex
 from reel.integrity import ArtifactCopy, DirectoryCopy, read_copy, write_copy
 from reel.pipeline import BLOCKED_FILENAME, RubricSeverities, Severity, StrictModel, relative_path
-from reel.video_evidence import Evidence, MeaningText, VisualChecks, timestamp
+from reel.video_evidence import Evidence, Frame, MeaningText, VisualChecks, timestamp
 
 # Defaults to tune on real Shorts; making them channel settings needs the owner's approval.
 MAX_REVIEWS = 5
@@ -87,7 +87,7 @@ ESCALATION_TEXT: dict[Escalation, str] = {
     "no_progress": "the same defects came back after a rerun",
     "cannot_judge": "the reviewer could not judge a required or unknown rubric item",
     "reviewer_failed": "the reviewer failed past its retries",
-    "repair_failed": "the video repair failed past its retries",
+    "repair_failed": "the video repair could not continue",
 }
 
 
@@ -333,7 +333,7 @@ class ReviewerRun:
     final_digest: str | None = None
 
 
-def validate_video_anchor(defect: Defect, evidence: Evidence) -> None:
+def validate_video_anchor(defect: Defect, evidence: Evidence) -> Frame | None:
     kind, _, location = defect.location.partition(":")
     excerpt = normalize_whitespace(defect.excerpt)
     if kind in {"tile", "time"}:
@@ -349,7 +349,7 @@ def validate_video_anchor(defect: Defect, evidence: Evidence) -> None:
             raise InvalidReviewError(
                 f"The excerpt of video defect {defect.code!r} must quote {frame.timestamp}."
             )
-        return
+        return frame
     if kind not in {"narration", "subtitle"}:
         raise InvalidReviewError(f"Video defect {defect.code!r} has invalid location {defect.location!r}.")
     cues = evidence.narration if kind == "narration" else evidence.subtitles
@@ -358,6 +358,7 @@ def validate_video_anchor(defect: Defect, evidence: Evidence) -> None:
         raise InvalidReviewError(f"Video defect {defect.code!r} has invalid location {defect.location!r}.")
     if not any(excerpt in normalize_whitespace(cue.text) for cue in anchored):
         raise InvalidReviewError(f"The excerpt of video defect {defect.code!r} is absent at its location.")
+    return None
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -506,6 +507,38 @@ def bind_visual_meaning(review: Review, evidence: Evidence | None) -> Review:
     )
 
 
+def validate_video_target(
+    defect: Defect, evidence: Evidence, video_targets: dict[str, tuple[str, ...] | None]
+) -> None:
+    """Apply the same anchor and target rules to new and saved repairs."""
+    label = f"defect {defect.code!r} at {defect.location!r}"
+    stage_id, item = defect.repair_target
+    items = video_targets.get(stage_id)
+    allowed_item = item is None if items is None else item in items
+    if stage_id not in video_targets or not allowed_item:
+        raise InvalidReviewError(f"The review file has an invalid target {defect.target!r} for {label}.")
+    frame = validate_video_anchor(defect, evidence)
+    if frame is None and item is not None:
+        raise InvalidReviewError(
+            f"Scene repair requires an indexed frame for {label}; "
+            "report cannot_judge if the evidence cannot identify the scene."
+        )
+    if frame is not None and (
+        evidence.scene_spans is not None or any(items is not None for items in video_targets.values())
+    ):
+        mapped = evidence.scene_target(frame.time_ms)
+        if mapped is None or mapped in video_targets:
+            raise InvalidReviewError(
+                f"Cannot identify a unique repair scene at {frame.timestamp} for {label}; "
+                "report cannot_judge instead of guessing a target."
+            )
+        if defect.target != mapped:
+            raise InvalidReviewError(
+                f"The review file targets {defect.target!r} for {label}, "
+                f"but the frame at {frame.timestamp} belongs to {mapped!r}."
+            )
+
+
 def validate_review(
     review: Review,
     *,
@@ -533,14 +566,7 @@ def validate_review(
                 defect.status == "open"
                 or (*defect.identity(video=False), defect.location) not in carried_anchors
             ):
-                stage_id, item = defect.repair_target
-                items = video_targets.get(stage_id)
-                allowed_item = item is None if items is None else item in items
-                if stage_id not in video_targets or not allowed_item:
-                    raise InvalidReviewError(
-                        f"The review file has an invalid target {defect.target!r} for {label}."
-                    )
-                validate_video_anchor(defect, evidence)
+                validate_video_target(defect, evidence, video_targets)
         elif defect.target != target:
             raise InvalidReviewError(
                 f"The review file targets stage {defect.target!r} with {label}; use {target!r}."

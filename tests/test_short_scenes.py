@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
+from pipeline_helpers import set_max_retries
 from test_final_speech import ffmpeg
 from test_science_shorts import NARRATION, ShortAdapter, make_short, seed_recording, video_snapshot
 from test_video_review import defect
@@ -217,6 +218,11 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
         assert min(pixels[start * 12 + channel : end * 12 : 3]) > 230
         assert max(pixels[start * 12 + (channel + 1) % 3 : end * 12 : 3]) < 25
     evidence = artifacts / "extract/evidence"
+    assert json.loads((evidence / "index.json").read_bytes())["scene_spans"] == [
+        {"start_ms": 0, "end_ms": 1934, "target": "draw[scene-001]"},
+        {"start_ms": 1934, "end_ms": 4034, "target": "draw[scene-002]"},
+        {"start_ms": 4034, "end_ms": 6000, "target": "draw[scene-003]"},
+    ]
     heard = evidence / "narration.json"
     original = heard.read_bytes()
     assert json.loads(original)[0]["text"] == "Vì"
@@ -253,6 +259,117 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert len(adapter.judge.calls) == 1
 
 
+def retime_first_cut(final, tmp_path):
+    # Hold frame 57 through frame 65 and drop eight frames from scene 2.
+    ffmpeg(
+        tmp_path,
+        "-i",
+        str(final),
+        "-filter_complex",
+        "[0:v]trim=end_frame=58,tpad=stop_mode=clone:stop=8[a];"
+        "[0:v]trim=start_frame=66,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "0:a",
+        "-c:a",
+        "copy",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-video_track_timescale",
+        "30",
+        "retimed.mp4",
+    )
+    (tmp_path / "retimed.mp4").replace(final)
+    pixels = decode(final, "-vf", "crop=2:2:540:790")
+    assert len(pixels) == 180 * 12
+    assert pixels[60 * 12] > 230
+    assert pixels[65 * 12] > 230
+    assert pixels[66 * 12 + 1] > 230
+
+
+def test_retimed_final_has_no_scene_map_for_automatic_repair(scenes, tmp_path):
+    video, adapter, _ = scenes
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    artifacts = video / "artifacts"
+    final = artifacts / "final/final.mp4"
+    index = artifacts / "extract/evidence/index.json"
+    assert json.loads(index.read_bytes())["scene_spans"][0]["end_ms"] == 1934
+    retime_first_cut(final, tmp_path)
+
+    def review(number):
+        snapshot = Path(adapter.judge.calls[-1]["inputs"]["evidence"])
+        evidence = json.loads((snapshot / "index.json").read_bytes())
+        if "scene_spans" in evidence:
+            return [defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")]
+        adapter.judge.cannot_judge = [{"item": "visual-review", "reason": "00:02.000 has no verified scene"}]
+        return []
+
+    adapter.judge.defects = review
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    refreshed = json.loads(index.read_bytes())
+    assert refreshed["final_sha256"] == sha256(final.read_bytes()).hexdigest()
+    assert "scene_spans" not in refreshed
+    assert "cannot_judge" in invoke("gate", "show", video.name, "g3")
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
+
+
+@pytest.mark.parametrize("change", ["retime", "evidence", "unchanged"])
+def test_retry_draw_requires_the_reviewed_media(scenes, tmp_path, monkeypatch, change):
+    video, adapter, _ = scenes
+    set_max_retries(video.parents[1], 1)
+    approve_style(video)
+    problem = defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")
+    adapter.judge.defects = lambda number: [dict(problem, status="open" if number == 1 else "resolved")]
+    run = adapter.run
+
+    def fail_repair(model, prompt, *args, **kwargs):
+        if model == "gpt-6.2-sol" and "Use a blue image." in prompt:
+            return 7
+        return run(model, prompt, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "run", fail_repair)
+        assert "exited with status 7" in invoke("tick", video.name, success=False)
+    artifacts = video / "artifacts"
+    final = artifacts / "final/final.mp4"
+    if change == "unchanged":
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+        assert adapter.drawn == ["scene-001", "scene-002", "scene-003", "scene-002"]
+        assert "Cross-review: clear" in invoke("gate", "show", video.name, "g3")
+        return
+    if change == "retime":
+        retime_first_cut(final, tmp_path)
+    else:
+        with (artifacts / "extract/evidence/subtitles.srt").open("a") as stream:
+            stream.write("\n")
+    edited = sha256(final.read_bytes()).digest()
+    if change == "evidence":
+        blocked = invoke("tick", video.name, "--retry-item", "draw[scene-002]", success=False)
+        assert "Cannot retry draw[scene-002]" in blocked
+    else:
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
+    assert "Cannot retry" in invoke("tick", video.name, "--retry-item", "draw[scene-002]", success=False)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert sha256(final.read_bytes()).digest() == edited
+    assert len(adapter.judge.calls) == 1
+    gate = invoke("gate", "show", video.name, "g3")
+    assert "nothing to approve" in gate
+    revision = show_gate(video.parents[1], video.name, "g3").revision
+    denied = invoke(
+        "approve", video.name, "g3", revision, "--accept-defects", "--reason", "Checked.", success=False
+    )
+    assert "nothing to approve" in denied
+    invoke("reject", video.name, "g3", revision, "--note", "Reassemble and review.")
+    adapter.judge.defects = lambda number: []
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert "Cross-review: clear" in invoke("gate", "show", video.name, "g3")
+
+
 @pytest.mark.parametrize("code", ["bad-frame", "misleading-image"])
 def test_cross_review_repairs_only_the_second_drawing_and_clip(scenes, attempts, code):
     video, adapter, _ = scenes
@@ -267,6 +384,22 @@ def test_cross_review_repairs_only_the_second_drawing_and_clip(scenes, attempts,
     shown = invoke("gate", "show", video.name, "g3")
     assert "Cross-review: clear" in shown
     assert "Review rounds: 1/4, reviews: 2/5" in shown
+
+
+def test_cross_review_rejects_a_drawing_from_another_scene(scenes):
+    video, adapter, _ = scenes
+    set_max_retries(video.parents[1], 0)
+    approve_style(video)
+    problem = defect(target="draw[scene-001]", location="tile:1:2", excerpt="00:02.000")
+    problem["suggestion"] = "Use a yellow image."
+    adapter.judge.defects = lambda number: [dict(problem, status="open" if number == 1 else "resolved")]
+
+    failed = invoke("tick", video.name, success=False)
+    assert "00:02.000" in failed
+    assert "draw[scene-002]" in failed
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert "waiting for the owner" in invoke("gate", "show", video.name, "g3")
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
 
 
 def test_two_scene_repairs_preserve_earlier_approvals_and_freeze_reviewed_short(scenes, attempts, muxes):

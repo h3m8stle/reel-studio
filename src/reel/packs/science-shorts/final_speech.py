@@ -181,14 +181,73 @@ def recognize(wav: Path) -> str:
     return result.stdout.decode("utf-8")
 
 
+def _pictures(path: Path) -> list[str] | None:
+    """Hash decoded pictures without moving, dropping or duplicating frames."""
+    from reel.channel import ReelError
+    from reel.video_evidence import picture_time_base
+
+    try:
+        tick = picture_time_base(path)
+    except ReelError:
+        return None
+    result = run(
+        [
+            *"ffmpeg -nostdin -v error -xerror -copyts -protocol_whitelist file -i".split(),
+            str(path.absolute()),
+            *"-map 0:V:0 -fps_mode passthrough -enc_time_base".split(),
+            str(tick),
+            *"-threads 1 -f framehash -".split(),
+        ],
+        cwd=path.parent,
+        shell=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode or result.stderr:
+        return None
+    pictures: list[str] = []
+    for line in result.stdout.splitlines():
+        if not line.startswith("#"):
+            _, _, pts, _, _, digest = line.split(",")
+            if int(pts) * tick * 30 != len(pictures):
+                return None
+            pictures.append(digest.strip())
+    return pictures
+
+
+def _verified_scenes(final: Path, timing: Path, manifest: Path) -> list[tuple[str, int]] | None:
+    """Prove each cut against the ordered clips, not just the total duration."""
+    scenes = json.loads(timing.read_bytes())
+    clips = json.loads(manifest.read_bytes())["items"]
+    if not scenes or len(scenes) != len(clips):
+        return None
+    pictures = _pictures(final)
+    if not pictures:
+        return None
+    verified = []
+    remaining = iter(pictures)
+    for scene, clip in zip(scenes, clips, strict=True):
+        if scene["id"] != clip["id"]:
+            return None
+        with snapshot(Path(clip["path"]), final.parent) as private:
+            frames = _pictures(private)
+        if not frames or len(frames) != scene["data"]["frames"]:
+            return None
+        if any(next(remaining, None) != frame for frame in frames):
+            return None
+        verified.append((clip["id"], len(frames)))
+    return verified if next(remaining, None) is None else None
+
+
 def verify_final(
     final: Path,
     script: Path,
     *,
     max_seconds: int = VideoFormat.decoder_seconds,
     evidence: tuple[Path, Path] | None = None,
+    assembly: tuple[Path, Path] | None = None,
 ) -> None:
-    """Maker: verify before promotion. Extractor: verify again and supply (subtitles, destination)."""
+    """Verify the final mix; the extractor also writes its review evidence."""
     with TemporaryDirectory(dir=os.environ["REEL_STAGING"]) as work, snapshot(final, Path(work)) as private:
         wav = Path(work, "decoded.wav")
         # The maker's staged final is checked before promotion; recheck picture
@@ -196,12 +255,27 @@ def verify_final(
         duration_ms = decode_final(private, wav, max_seconds=max_seconds, check_picture=evidence is not None)
         cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav), duration_ms)
         if evidence is not None:
-            from reel.video_evidence import extract_evidence
+            from reel.video_evidence import SceneSpan, extract_evidence
 
+            scene_spans = None
+            if assembly is not None and (verified := _verified_scenes(private, *assembly)):
+                scene_spans = []
+                start = 0
+                for scene_id, frames in verified:
+                    end = start + frames
+                    # Round up to the first whole millisecond at or after each frame boundary.
+                    scene_spans.append(
+                        SceneSpan(
+                            start_ms=(start * 1000 + 29) // 30,
+                            end_ms=(end * 1000 + 29) // 30,
+                            target=f"draw[{scene_id}]",
+                        )
+                    )
+                    start = end
             subtitles, destination = evidence
             timed = Path(work, "narration.json")
             timed.write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
-            extract_evidence(private, timed, subtitles, destination)
+            extract_evidence(private, timed, subtitles, destination, scene_spans=scene_spans)
 
 
 if __name__ == "__main__":
@@ -213,6 +287,9 @@ if __name__ == "__main__":
             Path(inputs["script"]),
             max_seconds=profile.decoder_seconds,
             evidence=(Path(inputs["subtitles"]), Path(os.environ["REEL_STAGING"], "evidence")),
+            assembly=(Path(inputs["timing"]), Path(json.loads(os.environ["REEL_COLLECTIONS"])["clip"]))
+            if "timing" in inputs
+            else None,
         )
     except (OSError, ValueError, RuntimeError) as error:
         sys.exit(str(error))

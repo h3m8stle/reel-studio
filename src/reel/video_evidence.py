@@ -91,12 +91,37 @@ type VisualChecks = Annotated[
 VISUAL_CHECKS = TypeAdapter(VisualChecks)
 
 
+class SceneSpan(StrictModel):
+    """A rendered scene's half-open presentation interval and repair target."""
+
+    start_ms: int = Field(ge=0, strict=True)
+    end_ms: int = Field(gt=0, strict=True)
+    target: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_interval(self) -> Self:
+        if self.end_ms <= self.start_ms:
+            raise ValueError("A scene must end after its start.")
+        return self
+
+
 class Evidence(StrictModel):
     final_sha256: Sha256Hex
     frames: list[Frame] = Field(min_length=1)
     narration: list[Cue]
     subtitles: list[Cue]
     visual_checks: VisualChecks | None = None
+    scene_spans: list[SceneSpan] | None = None
+
+    def scene_target(self, time_ms: int) -> str | None:
+        """Return the scene covering this timestamp only when it is unambiguous."""
+        target = None
+        for span in self.scene_spans or ():
+            if span.start_ms <= time_ms < span.end_ms:
+                if target is not None:
+                    return None
+                target = span.target
+        return target
 
     @classmethod
     def read(cls, directory: Path) -> "Evidence":
@@ -197,7 +222,7 @@ def write_sheet(destination: Path, tiles: list[tuple[Frame, bytes]]) -> None:
     )
 
 
-def _picture_time_base(final: Path) -> Fraction:
+def picture_time_base(final: Path) -> Fraction:
     """Return the selected video stream's time base on the MP4 movie timeline."""
     command = [
         "ffprobe",
@@ -224,16 +249,22 @@ def _picture_time_base(final: Path) -> Fraction:
 
 
 def extract_evidence(
-    final: Path, narration: Path, subtitles: Path, destination: Path, *, visual_checks: Path | None = None
+    final: Path,
+    narration: Path,
+    subtitles: Path,
+    destination: Path,
+    *,
+    visual_checks: Path | None = None,
+    scene_spans: list[SceneSpan] | None = None,
 ) -> None:
-    """Pack command helper. Read timed text and optional visual checks, then index actual MP4 frames."""
+    """Index actual MP4 frames, timed text and any pack-declared visual checks and scene spans."""
     cues = CUES.validate_json(narration.read_bytes())
     checks = VISUAL_CHECKS.validate_json(visual_checks.read_bytes()) if visual_checks is not None else None
     subtitle_text = subtitles.read_text(encoding="utf-8-sig")
     with final.open("rb") as source:
         final_digest = file_digest(source, "sha256").hexdigest()
     final = final.resolve()
-    time_base = _picture_time_base(final)
+    time_base = picture_time_base(final)
     destination.mkdir()
     frames: list[Frame] = []
     tiles: list[tuple[Frame, bytes]] = []
@@ -312,6 +343,7 @@ def extract_evidence(
         narration=cues,
         subtitles=subtitle_cues(subtitle_text),
         visual_checks=checks,
+        scene_spans=scene_spans,
     )
     (destination / "index.json").write_text(
         evidence.model_dump_json(indent=2, exclude_none=True) + "\n", encoding="utf-8"

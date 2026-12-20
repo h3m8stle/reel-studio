@@ -353,7 +353,10 @@ def agent_prompt(
                 "Read index.json in the evidence directory. For a visual defect use "
                 "tile:SHEET:TILE or time:MM:SS.mmm and quote the frame timestamp as the excerpt. "
                 "For timed text use narration:START-END or subtitle:START-END in milliseconds "
-                "and quote text from the corresponding cue. "
+                "and quote text from the corresponding cue. Cue repairs require a whole stage. "
+                "If review_targets includes items or index.json has scene_spans, a frame repair "
+                "requires the unique item covering that timestamp in scene_spans (start inclusive, "
+                "end exclusive). Report cannot_judge rather than guessing a target. "
                 "Preserve the old location for resolved defects.\n\n"
             )
         if review_task.visual_meaning:

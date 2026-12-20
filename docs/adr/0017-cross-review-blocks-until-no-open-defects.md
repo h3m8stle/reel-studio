@@ -153,11 +153,24 @@ clone; the approval of G3 is void in that case already.
   supply earlier picture evidence.
   Extraction fails if it cannot establish the first decoded picture's timestamp or
   if a picture format change resets sampling.
+  For scene repairs, the pack also passes `scene_spans` derived from the assembled
+  visual timeline, not from captions. Each span gives `start_ms`, `end_ms` and
+  `target` (a stage and item). The index binds these spans to the final's digest.
+  The science pack compares the final's decoded pictures and presentation times
+  with the ordered scene clips before supplying spans. If a manual edit prevents
+  that verification, it still extracts fresh evidence but omits the scene map.
 - A video reviewer's `rubric.targets` lists the stage IDs allowed to receive repairs.
   A defect's `target` is one of these IDs, with `[item-id]` required for a foreach
   stage. Targets can include the final maker and stages it depends on. Stages whose
   outputs also determine a preceding gate's approval are ineligible. Each target
   receives only its own blocking defects.
+  When scene spans are supplied or a foreach repair target is declared, a frame
+  defect must target the unique scene span covering the sampled timestamp (start
+  inclusive, end exclusive), not an entire stage. If that scene cannot be
+  determined, report the required rubric item as `cannot_judge`; the harness rejects
+  guesses instead of running a repair. Item repairs always need an indexed frame
+  anchor, even without a scene map. Narration and subtitle cues can anchor repairs
+  only to permitted whole stages.
 - Visual locations are `tile:SHEET:TILE` (one-based, row-major) or `time:MM:SS.mmm`.
   The excerpt quotes the corresponding timestamp from the index. Both visual forms
   identify the same defect when they refer to the same frame. Text locations are
@@ -175,6 +188,11 @@ clone; the approval of G3 is void in that case already.
   retries on the pending repair path, including extraction. `tick --retry-item`
   blocked by a stopped repair reports that it did not retry the item and asks the
   owner to reject before ticking again.
+  Before a saved repair runs, including on `tick --retry-item`, its target must
+  still match the evidence and both the final and evidence must match the reviewed
+  revision. Missing or changed proof stops the repair without replacing the final.
+  Reject G3 with a note to start a new cycle. Downstream stages that receive no
+  repair instructions can still resume after a repair changes the media.
   The promoted review file stays bound to the media it judged. If the owner waives a
   failed review of other media, the waiver records the reason without carrying over
   defects from the earlier review.
