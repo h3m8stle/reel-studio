@@ -479,84 +479,34 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
     assert (channel / "videos/rain/artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux command group generations")
-@pytest.mark.parametrize("consumer", ["tick", "pack"])
-@pytest.mark.parametrize(
-    "case",
-    [
-        "newer",
-        "same",
-        "older",
-        "leader-gone",
-        "denied",
-        "unreadable",
-        "other-pid",
-        "other-group",
-        "other-session",
-        "bad-stat",
-        "other-boot",
-        "other-namespace",
-        "other-thread",
-        "time-for-children",
-        "clock-offset",
-        "duplicate-offset",
-        "boot-mount",
-        "ancestor-mount",
-        "reader-mount",
-        "ns-mount",
-        "visible-mount",
-        "stat-mount",
-        "no-statx",
-        "no-mount-id",
-        "restricted",
-        "legacy",
-        "legacy-gone",
-        "bad-token",
-        "truncated",
-        "extra",
-        "locked",
-        "killed",
-    ],
-)
-def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
+def install_generation_view(stage_environment, directory, case, recovering, ticks):
+    # Runs inside the isolated interpreter. Vary the kernel inputs while keeping
+    # real descriptors, process lifetimes and the production journal writer.
+    import os
     from ctypes import CDLL
+    from pathlib import Path
     from struct import pack_into
     from types import SimpleNamespace
 
-    from reel import stage_environment
-
-    if os.uname().machine not in {"x86_64", "aarch64"} or sys.maxsize < 2**32:
-        pytest.skip("No command generation support on this Linux ABI")
-
-    runner = CliRunner()
-    start_video(tmp_path, runner)
-    video = channel / "videos/rain"
-    staging = video / ".staging"
-    journal = staging / "pending-command"
-    pack = channel / "packs/demo"
-    marker = pack / "local-change"
-    marker.touch()
-    published = []
-    replace = Path.replace
-
-    def capture_record(path, target):
-        result = replace(path, target)
-        if target == journal:
-            published.append(journal.read_bytes())
-        return result
-
-    # Supply kernel capabilities at the OS boundary: libc, time namespaces and
-    # overmounts vary across Linux hosts. Keep real descriptors and FD lifetimes.
+    tmp_path = Path(directory)
+    for entry in Path("/proc/self/fd").iterdir():
+        if int(entry.name) > 2 and entry.exists():
+            (tmp_path / "inherited").touch()
     mounts = tmp_path / "mountinfo"
-    mounts.write_text("22 20 0:7 / /proc rw - proc proc rw\n")
     covered = tmp_path / "covered"
-    covered.mkdir()
     open_fd, read_fd = os.open, os.read
     replies = {}
-    ticks = 100
-    recovering = False
+
+    def stall():
+        from threading import Event
+
+        (tmp_path / "entered").touch()
+        Event().wait(3)
+        (tmp_path / "overdue").touch()
 
     def statx(fd, path, flags, mask, result):
+        if recovering and case == "blocked-statx" and fd in leaders:
+            stall()
         stat = os.fstat(fd)
         foreign = os.path.samestat(stat, covered.stat()) or os.path.samestat(stat, os.stat("/dev/null"))
         pack_into("=I", result, 0, 0 if recovering and case == "no-mount-id" else 0x1000)
@@ -564,13 +514,22 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
         return 0
 
     libc = SimpleNamespace(fstatfs=CDLL(None).fstatfs, statx=statx)
-    monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
+    if recovering and case == "no-statx":
+        del libc.statx
+    stage_environment.CDLL = lambda name: libc
 
     leaders = {}
 
     def open_proc(path, flags, *args, **kwargs):
         fault = case if recovering else None
         source = "/proc/version"
+        if (
+            (case == "blocked-publication" and not recovering and path == "stat")
+            or (case == "blocked-publication-mountinfo" and not recovering and path == "mountinfo")
+            or (fault == "blocked-stat" and path == "stat")
+            or (fault == "blocked-mountinfo" and path == "mountinfo")
+        ):
+            stall()
         # A covering directory can redirect a child back onto the correct
         # procfs mount. A check of only the final file will miss the switch.
         if (path == str(os.getpid()) and fault == "reader-mount") or (path == "ns" and fault == "ns-mount"):
@@ -584,11 +543,11 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
                 raise PermissionError
             return open_fd(mounts, flags, *args, **kwargs)
         if path == "sys" and fault == "visible-mount":
-            pytest.fail("Opened a known covering mount")
+            (tmp_path / "unsafe-descent").touch()
         if path == "kernel" and fault == "ancestor-mount":
             return open_fd(covered, flags, *args, **kwargs)
         if path == "random" and fault == "ancestor-mount":
-            pytest.fail("Descended into a racing covering mount")
+            (tmp_path / "unsafe-descent").touch()
         if path == "boot_id":
             if case in {"legacy", "legacy-gone"} and not recovering:
                 raise PermissionError
@@ -630,17 +589,100 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
             return replies.pop(fd)
         return read_fd(fd, size)
 
-    monkeypatch.setattr(os, "open", open_proc)
-    monkeypatch.setattr(os, "read", read_proc)
+    os.open = open_proc
+    os.read = read_proc
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux command group generations")
+@pytest.mark.parametrize("consumer", ["tick", "pack"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "newer",
+        "blocked-publication",
+        "blocked-publication-mountinfo",
+        "blocked-stat",
+        "blocked-statx",
+        "blocked-mountinfo",
+        "same",
+        "older",
+        "leader-gone",
+        "denied",
+        "unreadable",
+        "other-pid",
+        "other-group",
+        "other-session",
+        "bad-stat",
+        "other-boot",
+        "other-namespace",
+        "other-thread",
+        "time-for-children",
+        "clock-offset",
+        "duplicate-offset",
+        "boot-mount",
+        "ancestor-mount",
+        "reader-mount",
+        "ns-mount",
+        "visible-mount",
+        "stat-mount",
+        "no-statx",
+        "no-mount-id",
+        "restricted",
+        "legacy",
+        "legacy-gone",
+        "bad-token",
+        "truncated",
+        "extra",
+        "locked",
+        "killed",
+    ],
+)
+def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
+    from inspect import getsource
+
+    from reel import stage_environment
+
+    if os.uname().machine not in {"x86_64", "aarch64"} or sys.maxsize < 2**32:
+        pytest.skip("No command generation support on this Linux ABI")
+
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    staging = video / ".staging"
+    journal = staging / "pending-command"
+    pack = channel / "packs/demo"
+    marker = pack / "local-change"
+    marker.touch()
+    published = []
+    replace = Path.replace
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text("22 20 0:7 / /proc rw - proc proc rw\n")
+    covered = tmp_path / "covered"
+    covered.mkdir()
+    worker = stage_environment._GENERATION_WORKER
+
+    def observe(recovering, ticks):
+        setup = getsource(install_generation_view)
+        setup += f"\ninstall_generation_view(stage_environment, {str(tmp_path)!r}, {case!r}, "
+        setup += f"{recovering}, {ticks})\n"
+        anchor = "from reel import stage_environment\n"
+        monkeypatch.setattr(stage_environment, "_GENERATION_WORKER", worker.replace(anchor, anchor + setup))
+
+    def capture_record(path, target):
+        result = replace(path, target)
+        if target == journal:
+            published.append(journal.read_bytes())
+        return result
+
+    observe(False, 100)
     with monkeypatch.context() as patch:
         patch.setattr(Path, "replace", capture_record)
         if case == "killed":
             waitid = os.waitid
 
             def interrupt(*args):
-                nonlocal ticks
                 os.waitid = waitid
-                ticks = 150
+                observe(False, 150)
                 raise KeyboardInterrupt
 
             patch.setattr(os, "waitid", interrupt)
@@ -651,8 +693,12 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     else:
         assert first.exit_code == 0, first.output
 
+    if case.startswith("blocked-publication"):
+        assert (tmp_path / "entered").exists()
+        assert not (tmp_path / "overdue").exists()
+        assert len(published[0].split()) == 3
+
     # Replay the actual atomic publication as left by termination before SIGKILL.
-    recovering = True
     record = published[1] if case == "killed" else published[0]
     pid, namespace, scratch_name, *_ = record.split()
     if case == "other-namespace":
@@ -669,12 +715,10 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     scratch.mkdir()
     (scratch / "partial").touch()
     journal.write_bytes(record)
-    ticks = {"same": 100, "older": 99, "killed": 100}.get(case, 200)
+    observe(True, {"same": 100, "older": 99, "killed": 100}.get(case, 200))
     if case == "visible-mount":
         with mounts.open("a") as stream:
             stream.write("23 22 0:8 / /proc/sys/kernel ro - proc proc ro\n")
-    elif case == "no-statx":
-        del libc.statx
     elif case == "killed":
         # The group is present but has no live members. Only a recorded
         # SIGKILL permits this scan; the leader's start ticks have not changed.
@@ -698,6 +742,11 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
         if case == "locked":
             flock(lock, LOCK_EX | LOCK_NB)
         result = runner.invoke(main, command)
+    assert not (tmp_path / "unsafe-descent").exists()
+    assert not (tmp_path / "inherited").exists()
+    if case in {"blocked-stat", "blocked-mountinfo", "blocked-statx"}:
+        assert (tmp_path / "entered").exists()
+        assert not (tmp_path / "overdue").exists()
     if case not in {"newer", "legacy-gone", "killed"}:
         assert result.exit_code == 1, result.output
         if case in {"bad-token", "truncated", "extra"}:

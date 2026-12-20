@@ -164,7 +164,9 @@ def run_command_process(
 
 
 @contextmanager
-def _track_command(scratch: Path) -> Iterator[tuple[Callable[[int, str], None], Callable[[], None]]]:
+def _track_command(
+    scratch: Path, deadline: float
+) -> Iterator[tuple[Callable[[int, str], None], Callable[[], None]]]:
     journal = scratch.parent / PENDING_COMMAND_FILE
     draft = scratch / journal.name
     identity = b""
@@ -177,7 +179,7 @@ def _track_command(scratch: Path) -> Iterator[tuple[Callable[[int, str], None], 
     def record_pid(pid: int, namespace: str) -> None:
         nonlocal identity
         record = f"{pid} {namespace} {scratch.name}".encode("ascii")
-        if generation := _command_generation(pid, namespace):
+        if generation := _command_generation(pid, namespace, deadline):
             record += b" " + generation.encode()
         record += b"\n"
         # Do not send the target request until its complete identity is visible.
@@ -225,7 +227,7 @@ def _run_command(
             supervisor,
             bootstrap,
             TemporaryFile() as start_error,
-            _track_command(scratch) as (record_pid, record_signal),
+            _track_command(scratch, deadline) as (record_pid, record_signal),
             ExitStack() as interrupts,
         ):
             interrupted = interrupts.enter_context(_defer_sigint())
@@ -676,21 +678,78 @@ def _mount_id(libc: CDLL, fd: int) -> int:
     return int(mount)
 
 
-def _command_generation(pgid: int, namespace: str) -> CommandGeneration | None:
+_GENERATION_WORKER = """\
+import sys
+sys.path.insert(0, sys.argv[1])
+from reel import stage_environment
+
+generation = stage_environment._observe_generation(int(sys.argv[3]), sys.argv[4])
+if generation is not None:
+    sys.stdout.buffer.write(generation.encode())
+"""
+
+
+def _command_generation(pgid: int, namespace: str, deadline: float | None = None) -> CommandGeneration | None:
     if sys.platform != "linux" or get_native_id() != os.getpid():
         return None
-    try:
-        # Only use the verified 64-bit Linux statfs/statx layouts.
-        if sizeof(c_void_p) != 8 or os.uname().machine not in {"x86_64", "aarch64"}:
+    # Even O_PATH followed by statx can stall on a transient FUSE overmount.
+    # Isolate *all* optional procfs I/O. Never pass the video/pack locks or
+    # bootstrap socket, or wait for a stuck observer's teardown.
+    now = monotonic()
+    until = now + 1.0
+    if deadline is not None:
+        if deadline <= now:
             return None
-        root = os.open("/proc", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        until = min(until, now + (deadline - now) / 2)
+    try:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                _GENERATION_WORKER,
+                str(Path(__file__).resolve().parents[1]),
+                "--",
+                str(pgid),
+                namespace,
+            ],
+            env=_bootstrap_environment(),
+            stdin=DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+            shell=False,
+        )
         try:
-            return _read_generation(root, pgid, namespace)
+            output, _ = process.communicate(timeout=max(0.0, until - monotonic()))
+        except (TimeoutExpired, KeyboardInterrupt, OSError) as error:
+            process.kill()
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            return None
         finally:
-            os.close(root)
-    except (OSError, ValueError, IndexError):
-        # Additional evidence is optional, not a new command prerequisite.
+            if process.stdout is not None:
+                process.stdout.close()
+        if process.returncode != 0 or not output:
+            return None
+        return CommandGeneration.parse(namespace.encode("ascii"), output)
+    except (OSError, ValueError):
         return None
+
+
+def _observe_generation(pgid: int, namespace: str) -> CommandGeneration | None:
+    # Only use the verified 64-bit Linux statfs/statx layouts.
+    if sizeof(c_void_p) != 8 or os.uname().machine not in {"x86_64", "aarch64"}:
+        return None
+    if get_native_id() != os.getpid() or command_pid_namespace() != namespace:
+        return None
+    root = os.open("/proc", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        return _read_generation(root, pgid, namespace)
+    finally:
+        os.close(root)
 
 
 def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration | None:
