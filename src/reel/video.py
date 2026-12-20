@@ -74,6 +74,7 @@ from reel.cross_review import (
     parse_review,
     summarize_cross_review,
     validate_review,
+    validate_video_target,
 )
 from reel.dependencies import prepare_dependencies
 from reel.fingerprint import VideoParam, digest_payload, stage_fingerprint, stage_params
@@ -695,24 +696,34 @@ def stage_gate_review(
         if later.id not in stage.review_chain
     )
     reviewed = recorded_review(state, stage)
+    record = gate_record(state, stage)
     media_current = False
     if isinstance(stage.review, list) and reviewed is not None:
         # Freeze a review only for the actual media it judged, independently of the rubric.
-        media_current = (
-            reviewed.media is not None and video_review_media(video, pipeline, stage) == reviewed.media
-        )
+        if record is not None and record.pending_defects:
+            media_current = repair_media_matches(video, pipeline, stage, record)
+        else:
+            media_current = (
+                reviewed.media is not None and video_review_media(video, pipeline, stage) == reviewed.media
+            )
         review_clear = review_clear and media_current
         if not media_current:
             current = False
-    record = gate_record(state, stage)
     capped = run_capped(state, stage, current=current)
     retained_review = isinstance(stage.review, list) and video_repair_retains_review(record)
-    retained = retained_review and media_current
+    retained = (
+        retained_review
+        and media_current
+        and record is not None
+        and valid_repair_targets(video, pipeline, state, stage, record.pending_defects or ())
+    )
     approval_block = None
     if video_repair_needs_rejection(stage, record):
         approval_block = "The promoted video repair has no successful review"
     elif retained_review and not media_current:
         approval_block = "The current media no longer matches the reviewed revision"
+    elif retained_review and not retained:
+        approval_block = "The saved video repair cannot be verified against the reviewed evidence"
     elif capped and not retained:
         approval_block = (
             f"The cap of agent runs was reached before stage {stage.id!r} made anything to review"
@@ -815,6 +826,42 @@ def video_review_media(video: Path, pipeline: ResolvedPipeline, maker: Stage) ->
     if missing_artifacts(video, paths):
         return None
     return digest_payload([artifact_hashes(video / path).official for path in paths])
+
+
+def repair_media_matches(
+    video: Path, pipeline: ResolvedPipeline, maker: Stage, record: CrossReviewState
+) -> bool:
+    if record.media_revision is None or record.waived_media_revision is not None:
+        return False
+    try:
+        return video_review_media(video, pipeline, maker) == record.media_revision
+    except (ReelError, OSError):
+        # Unreadable proof must not prevent the owner from rejecting the repair.
+        return False
+
+
+def video_targets(state: VideoState, targets: list[Name]) -> dict[str, tuple[str, ...] | None]:
+    return {
+        target: tuple(items) if (items := state.stages[target].active_items) is not None else None
+        for target in targets
+    }
+
+
+def valid_repair_targets(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage, defects: tuple[Defect, ...]
+) -> bool:
+    """A matching media digest can still carry targets saved before scene validation."""
+    reviewer = review_stage_of(pipeline, maker)
+    if not isinstance(reviewer, AgentStage) or not reviewer.rubric:
+        return False
+    targets = video_targets(state, reviewer.rubric.targets)
+    try:
+        evidence = Evidence.read(stage_input_paths(video, pipeline)[reviewer.needs[0]])
+        for defect in defects:
+            validate_video_target(defect, evidence, targets)
+    except ReelError:
+        return False
+    return True
 
 
 def cross_review_record(state: VideoState, stage: Stage) -> CrossReviewState:
@@ -1276,7 +1323,7 @@ def run_foreach(
     checks: StageChecks,
     warn: Callable[[str], None],
     *,
-    retry_item: tuple[str, str] | None,
+    retry: list[tuple[str, str]],
     earlier_gates: list[int],
     video_repair: VideoRepair | None = None,
 ) -> tuple[GateReview | None, dict[str, Collection]]:
@@ -1284,7 +1331,16 @@ def run_foreach(
     gate = state.gates.get(stage.gate) if stage.gate is not None else None
     plan = foreach_plan(video, pipeline, stage, progress, paths, video_params)
     active = list(plan.plans)
-    target = retry_item[1] if retry_item is not None and retry_item[0] == stage.id else None
+    if (
+        video_repair is not None
+        and video_repair.maker.gate
+        and any(name == stage.id and item not in plan.plans for name, item in video_repair.defects)
+    ):
+        # No item attempt would see this payload. Do not fall through to assembly.
+        progress.active_items = active
+        escalate(video, state, video_repair.maker, "repair_failed")
+        raise VideoRepairStoppedError(video_repair.maker.gate)
+    target = retry[0][1] if retry and retry[0][0] == stage.id else None
     if target is not None:
         selected = plan.plans.get(target)
         if selected is None:
@@ -1349,8 +1405,11 @@ def run_foreach(
         )
         if decision is None:
             continue
+        defects: tuple[Defect, ...] = ()
         if video_repair is not None:
-            video_repair.prepare_attempt(stage, video, state, exhausted=decision == "exhausted")
+            defects = video_repair.prepare_attempt(
+                stage, video, pipeline, state, item=item, exhausted=decision == "exhausted"
+            )
         if decision == "exhausted":
             if attempt.status == "running":
                 attempt.status = progress.status = "failed"
@@ -1360,6 +1419,8 @@ def run_foreach(
                 f"{stage.id}[{item}]: retries exhausted ({attempt.failures}/{max_retries + 1}): "
                 f"{attempt.error}"
             )
+        if target == item:
+            retry.pop()
         if item in progress.unverified_items:
             progress.unverified_items.remove(item)
         attempt.failures = decision
@@ -1388,7 +1449,7 @@ def run_foreach(
                 lock_fd=lock_fd,
                 checks=scoped_checks,
                 warn=warn,
-                defects=video_repair.defects.get(f"{stage.id}[{item}]", ()) if video_repair else (),
+                defects=defects,
             )
         except CommandCleanupError as error:
             progress.status = "failed"
@@ -2475,8 +2536,7 @@ def run_pipeline(
     warn: Callable[[str], None],
     retry_item: tuple[str, str] | None = None,
 ) -> str | None:
-    # The pass that reaches the foreach stage takes the retry, so a later round
-    # does not retry an item that is already complete again.
+    # Consume a retry only when its item is authorized to run.
     retry = [retry_item] if retry_item is not None else []
     # Each round is bounded by the cross-review caps, so this loop ends.
     while True:
@@ -2485,6 +2545,12 @@ def run_pipeline(
                 root, video, pipeline, state, video_params, max_retries, lock_fd, checks, warn, retry=retry
             )
         except VideoRepairStoppedError as error:
+            if retry:
+                stage_id, item = retry[0]
+                raise ReelError(
+                    f"Cannot retry {stage_id}[{item}]: gate {error.gate!r} is waiting after "
+                    "a stopped video repair. Reject the gate, then run reel tick again."
+                ) from error
             return error.gate
         if not isinstance(outcome, RoundStarted):
             return outcome
@@ -2506,18 +2572,35 @@ class VideoRepairStoppedError(Exception):
 class VideoRepair:
     maker: Stage
     record: CrossReviewState
-    defects: dict[str, tuple[Defect, ...]]
+    defects: dict[tuple[str, str | None], list[Defect]]
 
-    def prepare_attempt(self, stage: Stage, video: Path, state: VideoState, *, exhausted: bool) -> None:
-        agent = isinstance(stage, AgentStage)
+    def prepare_attempt(
+        self,
+        stage: Stage,
+        video: Path,
+        pipeline: ResolvedPipeline,
+        state: VideoState,
+        *,
+        exhausted: bool,
+        item: str | None = None,
+    ) -> tuple[Defect, ...]:
+        defects = tuple(self.defects.get((stage.id, item), ()))
+        # Only the saved payload needs authorization. Downstream assembly and
+        # extraction legitimately replace the media before the next review.
         reason: Escalation | None = None
-        if (agent or exhausted) and self.record.runs >= MAX_RUNS:
+        if defects and (
+            not repair_media_matches(video, pipeline, self.maker, self.record)
+            or not valid_repair_targets(video, pipeline, state, self.maker, defects)
+        ):
+            reason = "repair_failed"
+        elif (isinstance(stage, AgentStage) or exhausted) and self.record.runs >= MAX_RUNS:
             reason = "run_cap"
         elif exhausted:
             reason = "repair_failed"
         if reason is not None and self.maker.gate is not None:
             escalate(video, state, self.maker, reason)
             raise VideoRepairStoppedError(self.maker.gate)
+        return defects
 
 
 def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict[str, VideoRepair]:
@@ -2531,11 +2614,10 @@ def pending_video_repairs(pipeline: ResolvedPipeline, state: VideoState) -> dict
         record = gate_record(state, maker)
         if record is None or not record.pending_defects:
             continue
-        by_target = {
-            target: tuple(defect for defect in record.pending_defects if defect.target == target)
-            for target in {defect.target for defect in record.pending_defects}
-        }
-        target_stages = {defect.repair_target[0] for defect in record.pending_defects}
+        by_target: dict[tuple[str, str | None], list[Defect]] = {}
+        for defect in record.pending_defects:
+            by_target.setdefault(defect.repair_target, []).append(defect)
+        target_stages = {name for name, _ in by_target}
         repair = VideoRepair(maker, record, by_target)
         for name in ancestors(maker.id, deps):
             if target_stages.intersection(ancestors(name, deps)):
@@ -2635,16 +2717,9 @@ def run_pipeline_pass(
             continue
         progress = state.stages[stage.id]
         video_repair = repairs.get(stage.id)
-        if video_repair is not None and video_repair.record.repair_stopped:
-            if retry:
-                stage_id, item = retry[0]
-                raise ReelError(
-                    f"Cannot retry {stage_id}[{item}]: gate {video_repair.maker.gate!r} is waiting after "
-                    "a stopped video repair. Reject the gate, then run reel tick again."
-                )
-            return video_repair.maker.gate
+        if video_repair is not None and video_repair.record.repair_stopped and video_repair.maker.gate:
+            raise VideoRepairStoppedError(video_repair.maker.gate)
         if stage.foreach:
-            retry_item = retry.pop() if retry and retry[0][0] == stage.id else None
             review, made = run_foreach(
                 root,
                 video,
@@ -2657,7 +2732,7 @@ def run_pipeline_pass(
                 lock_fd,
                 checks,
                 warn,
-                retry_item=retry_item,
+                retry=retry,
                 earlier_gates=approved_gates,
                 video_repair=video_repair,
             )
@@ -2730,8 +2805,11 @@ def run_pipeline_pass(
             # does not run the review stage again, and a failed one is not escalated
             # again after the owner accepted it (ADR-0017).
             action = "skip"
+        defects: tuple[Defect, ...] = ()
         if video_repair is not None and action in {"run", "exhausted"}:
-            video_repair.prepare_attempt(stage, video, state, exhausted=action == "exhausted")
+            defects = video_repair.prepare_attempt(
+                stage, video, pipeline, state, exhausted=action == "exhausted"
+            )
         if action == "exhausted":
             if progress.status == "running":
                 progress.status = "failed"
@@ -2773,11 +2851,8 @@ def run_pipeline_pass(
                     return capped_review.id
                 raise ReelError(f"Stage {stage.id!r} reached the cap of {MAX_RUNS} agent runs.")
         if action == "run":
-            defects: tuple[Defect, ...] = ()
             review_task = None
             review_media = None
-            if video_repair is not None:
-                defects = video_repair.defects.get(stage.id, ())
             if (
                 record is not None
                 and video_repair is None
@@ -2945,10 +3020,7 @@ def cross_review_inputs(
     severities = review_severities(pipeline.pack_dir, stage)
     if not stage.rubric or not stage.rubric.targets:
         return (), ReviewerRun(severities, maker.id, previous, note)
-    targets = {
-        target: tuple(items) if (items := state.stages[target].active_items) is not None else None
-        for target in stage.rubric.targets
-    }
+    targets = video_targets(state, stage.rubric.targets)
     final_path = video / next(iter(official_paths(maker).values()))
     return (), ReviewerRun(
         severities, maker.id, previous, note, targets, artifact_hashes(final_path).official

@@ -219,6 +219,7 @@ def scene_repairs(tmp_path, channel, video_review):
                 "item = json.loads(Path(environ['REEL_ITEM']).read_text())['id']; "
                 "Path(sys.argv[1]).open('a').write(item + '\\n'); "
                 "fix = environ.get('REEL_REVIEW_DEFECTS'); "
+                "sys.exit(7) if fix and environ.get('FAIL_SCENE_REPAIR') else None; "
                 "assert not fix or json.loads(Path(fix).read_text())[0]['target'] == 'scene[two]'; "
                 "Path(environ['REEL_STAGING'], 'color').write_text('blue' if fix else 'red')"
             ),
@@ -240,6 +241,82 @@ def scene_repairs(tmp_path, channel, video_review):
     stages = [*stages, scene, scenes]
     write_pack(channel, stages)
     return adapter, count, stages
+
+
+@pytest.mark.parametrize("proof", ["missing", "wrong-scene", "waiver", "unreadable", "removed"])
+def test_retry_item_rechecks_saved_authorization(tmp_path, channel, scene_repairs, monkeypatch, proof):
+    adapter, count, _ = scene_repairs
+    write_scene_spans(channel, (0, 2000, "scene[one]"), (2000, 3000, "scene[two]"))
+    monkeypatch.setenv("FAIL_SCENE_REPAIR", "1")
+    adapter.defects = lambda number: [defect(target="scene[two]", location="tile:1:2", excerpt="00:02.000")]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert "status 7" in failed.output
+    before = count.read_bytes()
+    monkeypatch.delenv("FAIL_SCENE_REPAIR")
+
+    # Simulate older saved batches without proof or with an unvalidated anchor.
+    path = channel / "videos/rain/state.json"
+    state = json.loads(path.read_bytes())
+    record = state["gates"]["g3"]["cross_review"]
+    if proof == "unreadable":
+        sheet = path.parent / "artifacts/extract/evidence/sheet-1.png"
+        sheet.rename(tmp_path / "sheet.png")
+        sheet.symlink_to(tmp_path / "sheet.png")
+    elif proof == "removed":
+        items = path.parent / "artifacts/scenes/scenes.json"
+        items.write_text('[{"id":"one","data":{}},{"id":"three","data":{}}]')
+    elif proof == "wrong-scene":
+        record["pending_defects"][0].update(location="tile:1:1", excerpt="00:00.000")
+    elif proof == "waiver":
+        record["waived_media_revision"] = record.pop("media_revision")
+    else:
+        del record["media_revision"]
+    path.write_text(json.dumps(state))
+    retry = runner.invoke(main, ["tick", "rain", "--retry-item", "scene[two]"])
+    assert retry.exit_code == 1
+    assert "Cannot retry scene[two]" in retry.output
+    assert count.read_bytes() == before
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "nothing to approve" in shown
+    assert "Reject the gate" in shown
+
+
+def test_resume_extraction_after_repair_replaced_final(tmp_path, channel, scene_repairs, monkeypatch):
+    adapter, count, stages = scene_repairs
+    write_scene_spans(channel, (0, 2000, "scene[one]"), (2000, 3000, "scene[two]"))
+    set_max_retries(channel, 1)
+    extract = next(stage for stage in stages if stage["id"] == "extract")
+    extract["command"] = [
+        sys.executable,
+        "-c",
+        "import os, runpy, sys; sys.exit(7) if os.getenv('FAIL_EXTRACT') else runpy.run_path('extract.py')",
+    ]
+    write_pack(channel, stages)
+
+    def judge(number):
+        if number == 1:
+            monkeypatch.setenv("FAIL_EXTRACT", "1")
+        return [
+            defect(
+                target="scene[two]",
+                location="tile:1:2",
+                excerpt="00:02.000",
+                status="open" if number == 1 else "resolved",
+            )
+        ]
+
+    adapter.defects = judge
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert "Stage 'extract' failed" in failed.output
+    monkeypatch.delenv("FAIL_EXTRACT")
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    assert "Cross-review: clear" in invoke(runner, "gate", "show", "rain", "g3")
+    assert count.read_text().splitlines() == ["one", "two", "two"]
+    assert len(adapter.calls) == 2
 
 
 @pytest.mark.parametrize("kind", ["narration", "subtitle"])

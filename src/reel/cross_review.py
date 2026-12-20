@@ -87,7 +87,7 @@ ESCALATION_TEXT: dict[Escalation, str] = {
     "no_progress": "the same defects came back after a rerun",
     "cannot_judge": "the reviewer could not judge a required or unknown rubric item",
     "reviewer_failed": "the reviewer failed past its retries",
-    "repair_failed": "the video repair failed past its retries",
+    "repair_failed": "the video repair could not continue",
 }
 
 
@@ -507,6 +507,38 @@ def bind_visual_meaning(review: Review, evidence: Evidence | None) -> Review:
     )
 
 
+def validate_video_target(
+    defect: Defect, evidence: Evidence, video_targets: dict[str, tuple[str, ...] | None]
+) -> None:
+    """Apply the same anchor and target rules to new and saved repairs."""
+    label = f"defect {defect.code!r} at {defect.location!r}"
+    stage_id, item = defect.repair_target
+    items = video_targets.get(stage_id)
+    allowed_item = item is None if items is None else item in items
+    if stage_id not in video_targets or not allowed_item:
+        raise InvalidReviewError(f"The review file has an invalid target {defect.target!r} for {label}.")
+    frame = validate_video_anchor(defect, evidence)
+    if frame is None and item is not None:
+        raise InvalidReviewError(
+            f"Scene repair requires an indexed frame for {label}; "
+            "report cannot_judge if the evidence cannot identify the scene."
+        )
+    if frame is not None and (
+        evidence.scene_spans is not None or any(items is not None for items in video_targets.values())
+    ):
+        mapped = evidence.scene_target(frame.time_ms)
+        if mapped is None or mapped in video_targets:
+            raise InvalidReviewError(
+                f"Cannot identify a unique repair scene at {frame.timestamp} for {label}; "
+                "report cannot_judge instead of guessing a target."
+            )
+        if defect.target != mapped:
+            raise InvalidReviewError(
+                f"The review file targets {defect.target!r} for {label}, "
+                f"but the frame at {frame.timestamp} belongs to {mapped!r}."
+            )
+
+
 def validate_review(
     review: Review,
     *,
@@ -520,11 +552,6 @@ def validate_review(
     review = bind_visual_meaning(review, evidence)
     texts = [normalize_whitespace(text) for text in artifact_texts]
     video = evidence is not None and video_targets is not None
-    scene_repairs = (
-        evidence is not None
-        and video_targets is not None
-        and (evidence.scene_spans is not None or any(items is not None for items in video_targets.values()))
-    )
     seen: set[tuple[str, ...]] = set()
     carried = {defect.identity(video=video) for defect in previous or ()}
     carried_anchors = (
@@ -539,31 +566,7 @@ def validate_review(
                 defect.status == "open"
                 or (*defect.identity(video=False), defect.location) not in carried_anchors
             ):
-                stage_id, item = defect.repair_target
-                items = video_targets.get(stage_id)
-                allowed_item = item is None if items is None else item in items
-                if stage_id not in video_targets or not allowed_item:
-                    raise InvalidReviewError(
-                        f"The review file has an invalid target {defect.target!r} for {label}."
-                    )
-                frame = validate_video_anchor(defect, evidence)
-                if frame is None and item is not None:
-                    raise InvalidReviewError(
-                        f"Scene repair requires an indexed frame for {label}; "
-                        "report cannot_judge if the evidence cannot identify the scene."
-                    )
-                if frame is not None and scene_repairs:
-                    mapped = evidence.scene_target(frame.time_ms)
-                    if mapped is None or mapped in video_targets:
-                        raise InvalidReviewError(
-                            f"Cannot identify a unique repair scene at {frame.timestamp} for {label}; "
-                            "report cannot_judge instead of guessing a target."
-                        )
-                    if defect.target != mapped:
-                        raise InvalidReviewError(
-                            f"The review file targets {defect.target!r} for {label}, "
-                            f"but the frame at {frame.timestamp} belongs to {mapped!r}."
-                        )
+                validate_video_target(defect, evidence, video_targets)
         elif defect.target != target:
             raise InvalidReviewError(
                 f"The review file targets stage {defect.target!r} with {label}; use {target!r}."

@@ -188,6 +188,11 @@ clone; the approval of G3 is void in that case already.
   retries on the pending repair path, including extraction. `tick --retry-item`
   blocked by a stopped repair reports that it did not retry the item and asks the
   owner to reject before ticking again.
+  Before a saved repair runs, including on `tick --retry-item`, its target must
+  still match the evidence and both the final and evidence must match the reviewed
+  revision. Missing or changed proof stops the repair without replacing the final.
+  Reject G3 with a note to start a new cycle. Downstream stages that receive no
+  repair instructions can still resume after a repair changes the media.
   The promoted review file stays bound to the media it judged. If the owner waives a
   failed review of other media, the waiver records the reason without carrying over
   defects from the earlier review.

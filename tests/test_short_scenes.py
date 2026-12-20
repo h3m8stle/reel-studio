@@ -259,15 +259,7 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert len(adapter.judge.calls) == 1
 
 
-def test_retimed_final_has_no_scene_map_for_automatic_repair(scenes, tmp_path):
-    video, adapter, _ = scenes
-    approve_style(video)
-    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
-    artifacts = video / "artifacts"
-    final = artifacts / "final/final.mp4"
-    index = artifacts / "extract/evidence/index.json"
-    assert json.loads(index.read_bytes())["scene_spans"][0]["end_ms"] == 1934
-
+def retime_first_cut(final, tmp_path):
     # Hold frame 57 through frame 65 and drop eight frames from scene 2.
     ffmpeg(
         tmp_path,
@@ -297,6 +289,17 @@ def test_retimed_final_has_no_scene_map_for_automatic_repair(scenes, tmp_path):
     assert pixels[65 * 12] > 230
     assert pixels[66 * 12 + 1] > 230
 
+
+def test_retimed_final_has_no_scene_map_for_automatic_repair(scenes, tmp_path):
+    video, adapter, _ = scenes
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    artifacts = video / "artifacts"
+    final = artifacts / "final/final.mp4"
+    index = artifacts / "extract/evidence/index.json"
+    assert json.loads(index.read_bytes())["scene_spans"][0]["end_ms"] == 1934
+    retime_first_cut(final, tmp_path)
+
     def review(number):
         snapshot = Path(adapter.judge.calls[-1]["inputs"]["evidence"])
         evidence = json.loads((snapshot / "index.json").read_bytes())
@@ -312,6 +315,59 @@ def test_retimed_final_has_no_scene_map_for_automatic_repair(scenes, tmp_path):
     assert "scene_spans" not in refreshed
     assert "cannot_judge" in invoke("gate", "show", video.name, "g3")
     assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
+
+
+@pytest.mark.parametrize("change", ["retime", "evidence", "unchanged"])
+def test_retry_draw_requires_the_reviewed_media(scenes, tmp_path, monkeypatch, change):
+    video, adapter, _ = scenes
+    set_max_retries(video.parents[1], 1)
+    approve_style(video)
+    problem = defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")
+    adapter.judge.defects = lambda number: [dict(problem, status="open" if number == 1 else "resolved")]
+    run = adapter.run
+
+    def fail_repair(model, prompt, *args, **kwargs):
+        if model == "gpt-6.2-sol" and "Use a blue image." in prompt:
+            return 7
+        return run(model, prompt, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "run", fail_repair)
+        assert "exited with status 7" in invoke("tick", video.name, success=False)
+    artifacts = video / "artifacts"
+    final = artifacts / "final/final.mp4"
+    if change == "unchanged":
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+        assert adapter.drawn == ["scene-001", "scene-002", "scene-003", "scene-002"]
+        assert "Cross-review: clear" in invoke("gate", "show", video.name, "g3")
+        return
+    if change == "retime":
+        retime_first_cut(final, tmp_path)
+    else:
+        with (artifacts / "extract/evidence/subtitles.srt").open("a") as stream:
+            stream.write("\n")
+    edited = sha256(final.read_bytes()).digest()
+    if change == "evidence":
+        blocked = invoke("tick", video.name, "--retry-item", "draw[scene-002]", success=False)
+        assert "Cannot retry draw[scene-002]" in blocked
+    else:
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
+    assert "Cannot retry" in invoke("tick", video.name, "--retry-item", "draw[scene-002]", success=False)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert sha256(final.read_bytes()).digest() == edited
+    assert len(adapter.judge.calls) == 1
+    gate = invoke("gate", "show", video.name, "g3")
+    assert "nothing to approve" in gate
+    revision = show_gate(video.parents[1], video.name, "g3").revision
+    denied = invoke(
+        "approve", video.name, "g3", revision, "--accept-defects", "--reason", "Checked.", success=False
+    )
+    assert "nothing to approve" in denied
+    invoke("reject", video.name, "g3", revision, "--note", "Reassemble and review.")
+    adapter.judge.defects = lambda number: []
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert "Cross-review: clear" in invoke("gate", "show", video.name, "g3")
 
 
 @pytest.mark.parametrize("code", ["bad-frame", "misleading-image"])
