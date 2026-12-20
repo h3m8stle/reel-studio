@@ -20,7 +20,7 @@ from socket import MSG_NOSIGNAL, SHUT_WR, socket, socketpair
 from struct import Struct
 from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
 from tempfile import TemporaryFile
-from threading import current_thread, get_native_id, main_thread
+from threading import Event, Thread, current_thread, get_native_id, main_thread
 from time import monotonic, sleep
 from types import FrameType
 from typing import TextIO, cast
@@ -701,6 +701,35 @@ def _command_generation(pgid: int, namespace: str, deadline: float | None = None
         if deadline <= now:
             return None
         until = min(until, now + (deadline - now) / 2)
+
+    # Popen waits for exec before returning a handle. Keep that handshake
+    # off the lock owner as well as bounding the worker's own I/O. The
+    # launcher owns any late child; its result cannot change the journal.
+    finished = Event()
+    result: CommandGeneration | None = None
+
+    def observe() -> None:
+        nonlocal result
+        try:
+            result = _run_generation_observer(pgid, namespace, until)
+        finally:
+            finished.set()
+
+    try:
+        Thread(target=observe, daemon=True).start()
+    except (OSError, RuntimeError):
+        return None
+    if not finished.wait(max(0.0, until - monotonic())) or monotonic() >= until:
+        return None
+    return result
+
+
+def _run_generation_observer(pgid: int, namespace: str, until: float) -> CommandGeneration | None:
+    # Use only the absolute import path already supplied by Python. Resolving
+    # symlinks here could itself stall on the module's backing filesystem.
+    module = Path(__file__)
+    if not module.is_absolute() or monotonic() >= until:
+        return None
     try:
         process = subprocess.Popen(
             [
@@ -709,7 +738,7 @@ def _command_generation(pgid: int, namespace: str, deadline: float | None = None
                 "-S",
                 "-c",
                 _GENERATION_WORKER,
-                str(Path(__file__).resolve().parents[1]),
+                str(module.parents[1]),
                 "--",
                 str(pgid),
                 namespace,
@@ -718,6 +747,8 @@ def _command_generation(pgid: int, namespace: str, deadline: float | None = None
             stdin=DEVNULL,
             stdout=subprocess.PIPE,
             stderr=DEVNULL,
+            # CPython closes non-stdio FDs before execve, including when
+            # exec itself stalls. Never pass the lock or bootstrap socket.
             close_fds=True,
             start_new_session=True,
             shell=False,

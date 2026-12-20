@@ -601,6 +601,8 @@ def install_generation_view(stage_environment, directory, case, recovering, tick
         "newer",
         "blocked-publication",
         "blocked-publication-mountinfo",
+        "blocked-publication-launch",
+        "blocked-launch",
         "blocked-stat",
         "blocked-statx",
         "blocked-mountinfo",
@@ -639,6 +641,7 @@ def install_generation_view(stage_environment, directory, case, recovering, tick
 )
 def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     from inspect import getsource
+    from threading import Event
 
     from reel import stage_environment
 
@@ -660,8 +663,31 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     covered = tmp_path / "covered"
     covered.mkdir()
     worker = stage_environment._GENERATION_WORKER
+    resolve = Path.resolve
+    launch = subprocess.Popen
+    release = Event()
+    finished = Event()
+
+    def guard_lookup(path, *args, **kwargs):
+        if path == Path(stage_environment.__file__):
+            (tmp_path / "parent-lookup").touch()
+        return resolve(path, *args, **kwargs)
+
+    def stalled_launch(args, **kwargs):
+        if stage_environment._GENERATION_WORKER not in args:
+            return launch(args, **kwargs)
+        # Model the blocking exec handshake, not a stall after communicate starts.
+        (tmp_path / "entered").touch()
+        if not release.wait(3):
+            (tmp_path / "overdue").touch()
+        finished.set()
+        raise OSError("Observer exec unavailable")
 
     def observe(recovering, ticks):
+        if case == ("blocked-launch" if recovering else "blocked-publication-launch"):
+            monkeypatch.setattr(subprocess, "Popen", stalled_launch)
+        if case == "newer":
+            monkeypatch.setattr(Path, "resolve", guard_lookup)
         setup = getsource(install_generation_view)
         setup += f"\ninstall_generation_view(stage_environment, {str(tmp_path)!r}, {case!r}, "
         setup += f"{recovering}, {ticks})\n"
@@ -693,6 +719,10 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     else:
         assert first.exit_code == 0, first.output
 
+    if case == "blocked-publication-launch":
+        release.set()
+        assert finished.wait(1)
+    assert not (tmp_path / "parent-lookup").exists()
     if case.startswith("blocked-publication"):
         assert (tmp_path / "entered").exists()
         assert not (tmp_path / "overdue").exists()
@@ -742,9 +772,13 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
         if case == "locked":
             flock(lock, LOCK_EX | LOCK_NB)
         result = runner.invoke(main, command)
+    if case == "blocked-launch":
+        release.set()
+        assert finished.wait(1)
+    assert not (tmp_path / "parent-lookup").exists()
     assert not (tmp_path / "unsafe-descent").exists()
     assert not (tmp_path / "inherited").exists()
-    if case in {"blocked-stat", "blocked-mountinfo", "blocked-statx"}:
+    if case in {"blocked-stat", "blocked-mountinfo", "blocked-statx", "blocked-launch"}:
         assert (tmp_path / "entered").exists()
         assert not (tmp_path / "overdue").exists()
     if case not in {"newer", "legacy-gone", "killed"}:
