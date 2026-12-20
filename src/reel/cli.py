@@ -10,6 +10,7 @@ from reel.cross_review import describe_cross_review
 from reel.gates import GateReview, gate_text_artifacts
 from reel.pack import add_pack, check_installed_pack_digests, update_pack
 from reel.pipeline import check_channel
+from reel.playback import PlaybackResult
 from reel.positioning import read_active_g1_revision, read_g1_draft
 from reel.upgrade import upgrade_video
 from reel.video import (
@@ -18,6 +19,7 @@ from reel.video import (
     decide_gate,
     handoff_video,
     new_video,
+    record_gate_playback,
     review_boundary_videos,
     show_gate,
     switch_video_g1,
@@ -244,11 +246,16 @@ def show_review(review: GateReview, *, detailed: bool = False) -> None:
     if review.cross_review is not None:
         for line in describe_cross_review(review.cross_review, detailed=detailed):
             click.echo(f"  {line}")
+    if detailed and review.playback_error is not None:
+        click.echo(f"Playback issue: {review.playback_error}")
+    if detailed and review.playback is not None:
+        for line in review.playback.describe(waiting=review.status == "waiting"):
+            click.echo(line)
 
 
 @main.group()
 def gate() -> None:
-    """Inspect pipeline gates."""
+    """Inspect pipeline gates and record owner playback."""
 
 
 @gate.command("show")
@@ -266,6 +273,18 @@ def show_pipeline_gate(video: str, gate_id: str | None, content: bool, full_cont
     if content:
         for name, text in gate_text_artifacts(root, review, full_content=full_content).items():
             click.echo(f"\n--- {name} ---\n{text}")
+
+
+@gate.command("playback")
+@click.argument("video")
+@click.argument("revision", metavar="PLAYBACK_REVISION")
+@click.argument("criterion")
+@click.argument("result", type=click.Choice(["pass", "finding", "unavailable"]))
+@click.option("--reason", required=True, help="What was heard or seen, or why playback was unavailable.")
+def record_playback(video: str, revision: str, criterion: str, result: PlaybackResult, reason: str) -> None:
+    """Record owner playback with sound (or unavailability) for one G3 criterion."""
+    record_gate_playback(find_channel(), video, revision, criterion, result, reason)
+    click.echo(f"Recorded G3 playback {result} for {criterion!r}. The gate decision is separate.")
 
 
 @main.command()

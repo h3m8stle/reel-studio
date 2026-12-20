@@ -296,3 +296,69 @@ Today the harness gives an agent stage the official path of every artifact it ne
 runs Codex with `danger-full-access`, and checks a changed official artifact only for gates
 already approved. The review stage must therefore work on copies and verify hashes as
 described above; fixing the same gap for every agent stage is tracked in #51.
+
+## Owner review by continuous playback at G3
+
+A contact sheet samples instants and ASR checks words; neither records what a
+listener heard or whether a comparison holds as the final plays. A pack can opt
+in by listing `reel-g3-playback.txt` in the `uses` of the stage that makes the
+G3 final. The first line must be `reel:g3-playback:v1` (LF or CRLF), followed by
+a JSON object. Both the `uses` entry and the header are required; packs and
+videos without this opt-in keep their gate behavior. Reel validates an opted-in
+declaration when it loads the pipeline, before any stage runs. Only a G3 stage
+without `foreach` can opt in. No agent review declaration is required.
+
+```text
+reel:g3-playback:v1
+{
+  "final": "final-video",
+  "criteria": [
+    {
+      "id": "room-comparison",
+      "intervals": [
+        {"start_ms": 94000, "end_ms": 98000},
+        {"start_ms": 106000, "end_ms": 110000}
+      ],
+      "keep": "Keep the camera, speaker and listener positions fixed.",
+      "change": "Show that only the absorbing material was added."
+    }
+  ]
+}
+```
+
+`final` names an MP4 media artifact produced at the gate. Give each criterion a
+unique ID, one interval (or a pair to compare), what must stay constant and
+what must change over time. Times are millisecond offsets on the final timeline,
+with the start included and the end excluded. A criterion about one sound or
+motion does not need an A/B example.
+
+Run `reel gate show VIDEO g3` for the promoted MP4 path, SHA-256, G3 revision,
+playback revision and each criterion. Open the file in a player; play at normal
+speed with sound, then check the specified spans. Record the result separately
+from the gate decision:
+
+```sh
+reel gate playback VIDEO PLAYBACK_REVISION room-comparison finding \
+  --reason "The camera angle changed between the two spans."
+```
+
+Use `pass` or `finding` only after actual playback with sound, and describe
+what you observed. If you could not check the criterion that way, use
+`unavailable` and say why. The harness records the owner's report, not a
+claim inferred from ASR, technical checks or agent findings. Stages cannot
+record an owner's result. On opted-in G3s every criterion needs an explicit
+result before approval, but no result by itself approves, rejects or triggers
+repair. The owner can reject without recording playback.
+
+Owner playback receipts are separate from the agent's review file and
+`state.json`. Each receipt is keyed by a playback revision that binds the G3
+revision, MP4 bytes and pack declaration. A changed playback revision needs
+its own receipt. If the declaration changes but G3 remains approved for
+the identical MP4, the owner can record the missing playback results without
+changing that approval. Completed receipts for an approved G3 cannot be
+rewritten, and receipts for other revisions are kept. Earlier gates must be
+resolved before recording at G3.
+
+Accepting agent defects can change the final approval revision without
+changing what was played; in that case the receipt still shows the G3
+revision that the owner played before approval.

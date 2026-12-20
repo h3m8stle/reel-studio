@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from hashlib import file_digest, sha256
 from json import dumps
 from os import fstat
 from pathlib import Path
 from stat import S_ISREG
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 from unicodedata import category, normalize
 
 import yaml
@@ -18,6 +18,9 @@ from yaml.nodes import MappingNode, Node
 
 from reel._dependency_setup import executable_error
 from reel.channel import Name, ReelError, StagePrerequisiteError, channel_path, validate_name
+
+if TYPE_CHECKING:
+    from reel.playback import PlaybackPlan
 
 
 class UniqueKeysLoader(yaml.SafeLoader):
@@ -453,7 +456,10 @@ class Pipeline(StrictModel):
         pack_dir: Path,
         pack_dependencies: Mapping[str, ResolvedDependency] | None = None,
     ) -> ResolvedPipeline:
+        from reel.playback import PLAYBACK_DECLARATION, read_playback_plan
+
         available_dependencies = {} if pack_dependencies is None else dict(pack_dependencies)
+        playback = None
         stages: dict[str, Stage] = {}
         agent_prompts: dict[str, str] = {}
         producers: dict[str, str] = {}
@@ -475,7 +481,9 @@ class Pipeline(StrictModel):
             elif not stage.command[0] or any("\x00" in argument for argument in stage.command):
                 raise ReelError(f"Stage {stage.id!r} has an invalid command.")
             for name in stage.uses:
-                resolve_used_file(pack_dir, f"Stage {stage.id!r}", name)
+                used = resolve_used_file(pack_dir, f"Stage {stage.id!r}", name)
+                if stage.gate == "g3" and name == PLAYBACK_DECLARATION:
+                    playback = read_playback_plan(used, stage)
             select_dependencies(f"Stage {stage.id!r}", stage.dependencies, available_dependencies)
 
             if any(artifact.media for artifact in stage.produces.values()):
@@ -549,7 +557,9 @@ class Pipeline(StrictModel):
             if name not in participants:
                 ordered.append(stages[name])
                 ordered.extend(stages[step] for step in reviews.get(name, ()))
-        return ResolvedPipeline(pack_dir, tuple(ordered), agent_prompts, dependencies=available_dependencies)
+        return ResolvedPipeline(
+            pack_dir, tuple(ordered), agent_prompts, dependencies=available_dependencies, playback=playback
+        )
 
 
 class Pack(Config):
@@ -707,6 +717,7 @@ class ResolvedPipeline:
     agent_prompts: dict[str, str]
     checks: tuple[DeclaredCheck, ...] = ()
     dependencies: dict[str, ResolvedDependency] = field(default_factory=dict)
+    playback: PlaybackPlan | None = None
 
 
 def relative_path(value: str) -> Path:
@@ -785,7 +796,7 @@ def load_pipeline(root: Path, qualified_name: str, *, validate_checks: bool = Tr
     checks = pack_checks(pack_dir, manifest, dependencies)
     if validate_checks:
         validate_pack_checks(manifest, checks)
-    return ResolvedPipeline(pack_dir, resolved.stages, resolved.agent_prompts, checks, dependencies)
+    return replace(resolved, checks=checks)
 
 
 def check_channel(root: Path) -> list[str]:
