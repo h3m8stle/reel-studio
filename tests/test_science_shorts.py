@@ -430,6 +430,44 @@ def test_g2_review_anchors_must_quote_the_script(channel, short_video, excerpt, 
         assert (video / "artifacts/script/script.md").read_text() == SCRIPT
 
 
+@pytest.mark.parametrize("queued", [False, True], ids=["promoted", "repair-queued"])
+def test_g2_resumes_legacy_research_only_review_without_repair(channel, short_video, queued):
+    runner, adapter = short_video
+    video = channel / "videos/cold-glass"
+    first = runner.invoke(main, ["tick", video.name])
+    assert first.exit_code == 0, first.output
+
+    # Restore an older kit's promoted blocker, before or after it queued the writer.
+    review = video / "artifacts/review-script/review.json"
+    defect = {
+        "code": "factual-error",
+        "severity": "blocker",
+        "location": "line 2",
+        "excerpt": "Research:",
+        "suggestion": "Correct the quoted text.",
+        "target": "script",
+        "status": "open",
+    }
+    review.write_text(json.dumps({"defects": [defect]}))
+    state = VideoState.load(video)
+    state.stages["review-script"].artifacts["review"] = sha256(review.read_bytes()).hexdigest()
+    if queued:
+        record = state.gates["g2"].cross_review
+        record.rounds = 1
+        record.round_pending = True
+        record.triggered_by = sha256(b"legacy verdict").hexdigest()
+        state.stages["script"].status = "pending"
+    state.save(video)
+    adapter.calls.clear()
+
+    resumed = runner.invoke(main, ["tick", video.name])
+
+    assert resumed.exit_code == 0, resumed.output
+    assert [stage for stage, _ in adapter.calls] == ["review-script"]
+    assert json.loads(review.read_bytes())["defects"] == []
+    assert "Waiting for gate 'g2'" in resumed.output
+
+
 NARRATION = "Vì sao ly lạnh bị ướt? Hơi nước trong không khí gặp lạnh. Nước ngưng tụ thành giọt."
 
 

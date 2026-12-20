@@ -71,8 +71,10 @@ from reel.cross_review import (
     decide_review,
     defects_json,
     freeze_review,
+    normalize_whitespace,
     parse_review,
     summarize_cross_review,
+    text_anchor_matches,
     validate_review,
     validate_video_target,
 )
@@ -2860,6 +2862,27 @@ def run_pipeline_pass(
             ):
                 defects, review_task = cross_review_inputs(video, pipeline, state, index, maker, record, warn)
                 record.escalation = None
+                if defects and current and record.round_pending:
+                    # An older kit may already have queued a repair against a reference.
+                    reviewer = review_stage_of(pipeline, stage)
+                    outputs = official_paths(stage)
+                    if (
+                        not missing_artifacts(video, outputs.values())
+                        and all(
+                            artifact_hashes(video / path).official == progress.artifacts.get(name)
+                            for name, path in outputs.items()
+                        )
+                        and not _text_anchors_match(stage, reviewer, paths, defects)
+                    ):
+                        progress.status = "complete"
+                        progress.failures = 0
+                        progress.error = None
+                        progress.attempt_fingerprint = None
+                        record.finish_repair()
+                        record.triggered_by = None
+                        reset_review_attempts(state, stage, rerun=True)
+                        state.save(video)
+                        return ROUND_STARTED
                 if maker is not None and isinstance(maker.review, list):
                     review_media = video_review_media(video, pipeline, maker)
                     if record.reviews is None:
@@ -2953,7 +2976,14 @@ def run_pipeline_pass(
                 not frozen
                 and reviewer_current
                 and record is not None
-                and start_round(video, pipeline, state, maker, record)
+                and start_round(
+                    video,
+                    pipeline,
+                    state,
+                    maker,
+                    record,
+                    cached_inputs=inputs.paths if action == "skip" else None,
+                )
             ):
                 return ROUND_STARTED
             settled = frozen or review_settled(
@@ -3019,7 +3049,7 @@ def cross_review_inputs(
     note = gate.active_rejection_note() if gate is not None else None
     severities = review_severities(pipeline.pack_dir, stage)
     if not stage.rubric or not stage.rubric.targets:
-        reviewed_artifacts = tuple(name for name in stage.needs if name in maker.produces)
+        reviewed_artifacts = _reviewed_artifacts(maker, stage)
         return (), ReviewerRun(severities, maker.id, previous, note, reviewed_artifacts=reviewed_artifacts)
     targets = video_targets(state, stage.rubric.targets)
     final_path = video / next(iter(official_paths(maker).values()))
@@ -3050,8 +3080,26 @@ def escalate_reviewer(
         state.save(video)
 
 
+def _reviewed_artifacts(maker: Stage, reviewer: Stage) -> tuple[str, ...]:
+    return tuple(name for name in reviewer.needs if name in maker.produces)
+
+
+def _text_anchors_match(
+    maker: Stage, reviewer: Stage, paths: dict[str, Path], defects: tuple[Defect, ...]
+) -> bool:
+    texts = artifact_texts(paths[name] for name in _reviewed_artifacts(maker, reviewer))
+    normalized = [normalize_whitespace(text) for text in texts]
+    return all(text_anchor_matches(defect, normalized) for defect in defects)
+
+
 def start_round(
-    video: Path, pipeline: ResolvedPipeline, state: VideoState, maker: Stage, record: CrossReviewState
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    maker: Stage,
+    record: CrossReviewState,
+    *,
+    cached_inputs: dict[str, Path] | None,
 ) -> bool:
     """Act on a current review: send blocking defects back to the maker or settle the gate.
 
@@ -3059,9 +3107,18 @@ def start_round(
     round is recorded with the maker's reset in one save, so a tick interrupted
     on either side of that save neither skips nor repeats a round.
     """
-    review, _ = official_review(
-        video, pipeline.pack_dir, state, review_stage_of(pipeline, maker), record.accepted
-    )
+    reviewer = review_stage_of(pipeline, maker)
+    review, _ = official_review(video, pipeline.pack_dir, state, reviewer, record.accepted)
+    if (
+        cached_inputs is not None
+        and not review.video
+        and review.open_defects
+        and not _text_anchors_match(maker, reviewer, cached_inputs, review.open_defects)
+    ):
+        record.triggered_by = None
+        reset_review_attempts(state, maker, rerun=True)
+        state.save(video)
+        return True
     decision = decide_review(record, review, runs_per_round(pipeline, review))
     if decision == "clear" and record.triggered_by is not None:
         # A settled review ends the run of rounds; the next review starts afresh.

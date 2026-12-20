@@ -540,6 +540,11 @@ def validate_video_target(
             )
 
 
+def text_anchor_matches(defect: Defect, normalized_texts: list[str]) -> bool:
+    excerpt = normalize_whitespace(defect.excerpt)
+    return any(excerpt in text for text in normalized_texts)
+
+
 def validate_review(
     review: Review,
     *,
@@ -582,11 +587,7 @@ def validate_review(
                 )
             if previous is not None and defect.severity != "blocker":
                 raise InvalidReviewError(f"After the first review, new {label} must be a blocker.")
-        if (
-            evidence is None
-            and defect.status == "open"
-            and not any(normalize_whitespace(defect.excerpt) in text for text in texts)
-        ):
+        if evidence is None and defect.status == "open" and not text_anchor_matches(defect, texts):
             raise InvalidReviewError(f"The excerpt of {label} does not occur in the reviewed artifacts.")
     missing = carried - seen
     if missing:
