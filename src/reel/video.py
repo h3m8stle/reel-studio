@@ -1027,6 +1027,8 @@ def _legacy_text_review_count(
     gate: GateState,
     record: CrossReviewState,
     video_params: dict[str, VideoParam],
+    *,
+    maker_failures: int | None = None,
 ) -> int:
     """Count only the promotions that can be attributed to this legacy gate cycle."""
     if record.escalation == "round_cap":
@@ -1111,12 +1113,14 @@ def _legacy_text_review_count(
     ):
         return 1
     # Otherwise require a matching maker promotion and room for both runs
-    # after known maker failures. Old state has no per-stage run ledger:
-    # retries cleared by an intervening success cannot be recovered.
+    # after known maker failures. This is a bounded inference: legacy state
+    # cannot distinguish two successful runs changing only unread outputs
+    # from one maker run and a fresh review with identical report bytes.
     if any(made.artifacts.get(name) != digest.official for name, digest in hashes.items()):
         return 0
     if isinstance(maker, AgentStage):
-        maker_runs = made.failures + (made.status == "running") + 1
+        failures = made.failures if maker_failures is None else maker_failures
+        maker_runs = failures + (made.status == "running") + 1
         return int(record.runs > maker_runs)
     # Command makers do not spend agent runs. The reviewer is the only agent.
     return 1
@@ -2966,6 +2970,9 @@ def run_pipeline_pass(
             raise ReelError(f"Gate {candidate.id!r} is blocked. {candidate.error}")
         missing = progress.status == "complete" and missing_artifacts(video, official_paths(stage).values())
         attempt_fingerprint = progress.attempt_fingerprint
+        # Resetting retries for new inputs must not erase known maker runs
+        # before the legacy review count is seeded below.
+        maker_failures = progress.failures if maker is None else None
         # A reviewer needs a fresh attempt if it inherited a legacy failure with no known inputs.
         if (
             progress.failures
@@ -3014,7 +3021,14 @@ def run_pipeline_pass(
             cached = action == "skip" and candidate is not None and not frozen and not record.rounds
             if action == "run" or cached:
                 count = _legacy_text_review_count(
-                    video, pipeline, state, cycle_stage, state.gates[cycle_stage.gate], record, video_params
+                    video,
+                    pipeline,
+                    state,
+                    cycle_stage,
+                    state.gates[cycle_stage.gate],
+                    record,
+                    video_params,
+                    maker_failures=maker_failures,
                 )
                 if action == "run" or count:
                     record.reviews = count

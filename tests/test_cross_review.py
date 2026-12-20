@@ -1291,6 +1291,22 @@ def test_legacy_maker_retries_do_not_turn_chmod_into_a_review(channel, tmp_path,
     remove_legacy_review_counts(adapter.video)
     assert "reviews: 0/5, agent runs: 2/12" in status_output(runner)
 
+    (review_pack / "write.md").write_text("Start a fresh attempt.\n")
+    adapter.maker_exit = 0
+    adapter.drafts.append("Draft B about rain.\n")
+    for number in range(1, 7):
+        if number > 1:
+            script.write_text(f"New draft {number} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        shown = gate_output(runner)
+        if number <= 5:
+            assert "Cross-review: clear" in shown
+            assert f"reviews: {number}/5, agent runs: {number + 3}/12" in shown
+    assert "(round_cap)" in shown
+    assert "reviews: 5/5, agent runs: 8/12" in shown
+    assert len(adapter.reviews) == 6
+
 
 def test_legacy_review_of_an_in_place_edit_counts_after_approval(tmp_path, review_pack, adapter):
     runner = CliRunner()
