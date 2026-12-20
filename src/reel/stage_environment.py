@@ -7,6 +7,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from ctypes import CDLL, c_int, c_uint64, c_void_p, create_string_buffer, get_errno, set_errno, sizeof
+from dataclasses import dataclass
 from errno import ECONNRESET, EINTR, ENOTCONN, EPIPE
 from functools import cache
 from json import JSONDecodeError
@@ -22,7 +23,7 @@ from tempfile import TemporaryFile
 from threading import current_thread, get_native_id, main_thread
 from time import monotonic, sleep
 from types import FrameType
-from typing import NamedTuple, TextIO, cast
+from typing import TextIO, cast
 
 IN_STAGE_ENV = "REEL_IN_STAGE"
 COMMAND_CLEANUP_SECONDS = 5.0
@@ -631,7 +632,14 @@ def command_pid_namespace() -> str:
     return f"{identity.st_dev}:{identity.st_ino}"
 
 
-class CommandGeneration(NamedTuple):
+def _start_ticks(value: bytes) -> int:
+    if not re.fullmatch(rb"[1-9][0-9]{0,19}", value) or int(value) >= 2**64:
+        raise ValueError("Invalid command start ticks.")
+    return int(value)
+
+
+@dataclass(frozen=True)
+class CommandGeneration:
     namespace: str
     boot: bytes
     start_ticks: int
@@ -643,29 +651,18 @@ class CommandGeneration(NamedTuple):
     def parse(cls, namespace: bytes, token: bytes) -> CommandGeneration:
         version, _, rest = token.partition(b":")
         boot, _, ticks = rest.partition(b":")
-        if (
-            version != b"v1"
-            or not re.fullmatch(rb"[0-9]+:[0-9]+", namespace)
-            or not _BOOT_ID.fullmatch(boot)
-            or not re.fullmatch(rb"[1-9][0-9]{0,19}", ticks)
-            or int(ticks) >= 2**64
-        ):
+        if version != b"v1" or not re.fullmatch(rb"[0-9]+:[0-9]+", namespace) or not _BOOT_ID.fullmatch(boot):
             raise ValueError("Invalid Linux command generation.")
-        return cls(namespace.decode("ascii"), boot, int(ticks))
+        return cls(namespace.decode("ascii"), boot, _start_ticks(ticks))
 
 
 _BOOT_ID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
-@cache
-def _linux_libc() -> CDLL:
-    return CDLL(None)
-
-
-def _mount_id(fd: int) -> int:
+def _mount_id(libc: CDLL, fd: int) -> int:
     # Linux statx(AT_EMPTY_PATH) identifies the actual open file, even if
     # a covering mount disappears before the next mountinfo observation.
-    statx = getattr(_linux_libc(), "statx", None)
+    statx = getattr(libc, "statx", None)
     if statx is None:
         raise OSError("statx unavailable")
     result = create_string_buffer(256)
@@ -683,6 +680,9 @@ def _command_generation(pgid: int, namespace: str) -> CommandGeneration | None:
     if sys.platform != "linux" or get_native_id() != os.getpid():
         return None
     try:
+        # Only use the verified 64-bit Linux statfs/statx layouts.
+        if sizeof(c_void_p) != 8 or os.uname().machine not in {"x86_64", "aarch64"}:
+            return None
         root = os.open("/proc", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
         try:
             return _read_generation(root, pgid, namespace)
@@ -695,23 +695,28 @@ def _command_generation(pgid: int, namespace: str) -> CommandGeneration | None:
 
 def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration | None:
     # Verify the root independently of the mountinfo file we are about to trust.
+    libc = CDLL(None)
     filesystem = create_string_buffer(256)
-    if _linux_libc().fstatfs(root, filesystem) != 0 or Struct("@l").unpack_from(filesystem)[0] != 0x9FA0:
+    fstatfs = getattr(libc, "fstatfs", None)
+    path_only = getattr(os, "O_PATH", 0)
+    if not path_only or fstatfs is None or fstatfs(root, filesystem) != 0:
         return None
-    mount = _mount_id(root)
+    if Struct("@l").unpack_from(filesystem)[0] != 0x9FA0:
+        return None
+    mount = _mount_id(libc, root)
 
-    def verified_open(path: str, flags: int) -> int:
-        fd = os.open(path.removeprefix("/proc/"), flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+    def verified_open(path: str, flags: int, parent: int) -> int:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
-            if _mount_id(fd) != mount:
+            if _mount_id(libc, fd) != mount:
                 raise OSError("Evidence is on another mount")
             return fd
         except BaseException:
             os.close(fd)
             raise
 
-    def read(path: str) -> bytes:
-        fd = verified_open(path, os.O_RDONLY)
+    def read(path: str, parent: int) -> bytes:
+        fd = verified_open(path, os.O_RDONLY, parent)
         try:
             data = os.read(fd, 4096)
             if len(data) == 4096 or not data.endswith(b"\n"):
@@ -720,44 +725,58 @@ def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration 
         finally:
             os.close(fd)
 
-    def namespace_link(name: str) -> str:
+    def link(name: str, parent: int) -> str:
         # O_PATH | O_NOFOLLOW pins the procfs symlink, not its nsfs target.
-        fd = verified_open(f"self/ns/{name}", getattr(os, "O_PATH", 0))
+        fd = verified_open(name, path_only, parent)
         try:
             return os.readlink("", dir_fd=fd)
         finally:
             os.close(fd)
 
-    if _require_visible_procfs(verified_open) != str(mount):
-        return None
-    if namespace_link("pid") != f"pid:[{namespace.partition(':')[2]}]":
-        return None
-    # stat starttime uses the reader's clock; timens_offsets describes the
-    # namespace for children. Only compare clocks known to have zero offset.
-    if namespace_link("time") != namespace_link("time_for_children"):
-        return None
-    offsets = [line.split() for line in read("self/timens_offsets").splitlines()]
-    if [row for row in offsets if row[:1] == [b"boottime"]] != [[b"boottime", b"0", b"0"]]:
-        return None
-    boot = read("sys/kernel/random/boot_id")
-    if not _BOOT_ID.fullmatch(boot):
-        return None
-    stat = read(f"{pgid}/stat")
+    # Pin every directory before descending. A transient covering directory
+    # could otherwise redirect an intermediate lookup back onto this mount.
+    with ExitStack() as stack:
+
+        def directory(name: str, parent: int) -> int:
+            fd = verified_open(name, path_only | os.O_DIRECTORY, parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        pid_name = str(os.getpid())
+        if link("self", root) != pid_name:
+            return None
+        reader = directory(pid_name, root)
+
+        def reader_open(path: str, flags: int) -> int:
+            return verified_open(path.removeprefix("/proc/self/"), flags, reader)
+
+        if _require_visible_procfs(reader_open) != str(mount):
+            return None
+        namespaces = directory("ns", reader)
+        if link("pid", namespaces) != f"pid:[{namespace.partition(':')[2]}]":
+            return None
+        # stat uses the reader's clock; timens_offsets describes its children.
+        if link("time", namespaces) != link("time_for_children", namespaces):
+            return None
+        offsets = [line.split() for line in read("timens_offsets", reader).splitlines()]
+        if [row for row in offsets if row[:1] == [b"boottime"]] != [[b"boottime", b"0", b"0"]]:
+            return None
+        parent = root
+        for part in ("sys", "kernel", "random"):
+            parent = directory(part, parent)
+        boot = read("boot_id", parent)
+        if not _BOOT_ID.fullmatch(boot):
+            return None
+        stat = read("stat", directory(str(pgid), root))
+        if _require_visible_procfs(reader_open) != str(mount):
+            return None
     pid = str(pgid).encode("ascii")
     # comm may itself contain ')' and newlines. Fields 5, 6 and 22 follow
     # state (field 3). setsid made this command both group and session leader.
     fields = stat.rpartition(b") ")[2].split(maxsplit=20)
-    if (
-        not stat.startswith(pid + b" (")
-        or len(fields) < 21
-        or fields[2] != pid
-        or fields[3] != pid
-        or not re.fullmatch(rb"[1-9][0-9]{0,19}", fields[19])
-        or int(fields[19]) >= 2**64
-        or _require_visible_procfs(verified_open) != str(mount)
-    ):
+    if not stat.startswith(pid + b" (") or len(fields) < 21 or fields[2] != pid or fields[3] != pid:
         return None
-    return CommandGeneration(namespace, boot, int(fields[19]))
+    return CommandGeneration(namespace, boot, _start_ticks(fields[19]))
 
 
 def command_group_is_drained(
@@ -854,6 +873,16 @@ def _require_visible_procfs(opener: Callable[[str, int], int] | None = None) -> 
                 # In a mount stack the lower mount is the parent of the
                 # mount above it; only the topmost mount is visible.
                 covered_roots.add(fields[1])
+            elif opener is not None and path in {
+                "/proc/sys",
+                "/proc/sys/kernel",
+                "/proc/sys/kernel/random",
+                "/proc/sys/kernel/random/boot_id",
+                "/proc/self/ns/time",
+                "/proc/self/ns/time_for_children",
+                "/proc/self/timens_offsets",
+            }:
+                break
             elif path in {
                 "/proc/self",
                 "/proc/self/mountinfo",

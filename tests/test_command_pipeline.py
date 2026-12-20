@@ -501,7 +501,13 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
         "clock-offset",
         "duplicate-offset",
         "boot-mount",
+        "ancestor-mount",
+        "reader-mount",
+        "ns-mount",
+        "visible-mount",
         "stat-mount",
+        "no-statx",
+        "no-mount-id",
         "restricted",
         "legacy",
         "legacy-gone",
@@ -513,7 +519,14 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
     ],
 )
 def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
+    from ctypes import CDLL
+    from struct import pack_into
+    from types import SimpleNamespace
+
     from reel import stage_environment
+
+    if os.uname().machine not in {"x86_64", "aarch64"} or sys.maxsize < 2**32:
+        pytest.skip("No command generation support on this Linux ABI")
 
     runner = CliRunner()
     start_video(tmp_path, runner)
@@ -532,17 +545,51 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
             published.append(journal.read_bytes())
         return result
 
-    # Keep real procfs descriptors and mount checks. Supply deterministic kernel
-    # values, including on hosts with /proc/sys on a separate read-only mount.
+    # Supply kernel capabilities at the OS boundary: libc, time namespaces and
+    # overmounts vary across Linux hosts. Keep real descriptors and FD lifetimes.
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text("22 20 0:7 / /proc rw - proc proc rw\n")
+    covered = tmp_path / "covered"
+    covered.mkdir()
     open_fd, read_fd = os.open, os.read
     replies = {}
     ticks = 100
     recovering = False
 
+    def statx(fd, path, flags, mask, result):
+        stat = os.fstat(fd)
+        foreign = os.path.samestat(stat, covered.stat()) or os.path.samestat(stat, os.stat("/dev/null"))
+        pack_into("=I", result, 0, 0 if recovering and case == "no-mount-id" else 0x1000)
+        pack_into("=Q", result, 144, 23 if foreign else 22)
+        return 0
+
+    libc = SimpleNamespace(fstatfs=CDLL(None).fstatfs, statx=statx)
+    monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
+
+    leaders = {}
+
     def open_proc(path, flags, *args, **kwargs):
         fault = case if recovering else None
-        source = "version"
-        if path == "sys/kernel/random/boot_id":
+        source = "/proc/version"
+        # A covering directory can redirect a child back onto the correct
+        # procfs mount. A check of only the final file will miss the switch.
+        if (path == str(os.getpid()) and fault == "reader-mount") or (path == "ns" and fault == "ns-mount"):
+            return open_fd(covered, flags, *args, **kwargs)
+        if isinstance(path, str) and path.isdecimal() and path != str(os.getpid()) and "dir_fd" in kwargs:
+            fd = open_fd("self", flags & ~os.O_NOFOLLOW, *args, **kwargs)
+            leaders[fd] = path
+            return fd
+        if path == "mountinfo":
+            if fault == "restricted":
+                raise PermissionError
+            return open_fd(mounts, flags, *args, **kwargs)
+        if path == "sys" and fault == "visible-mount":
+            pytest.fail("Opened a known covering mount")
+        if path == "kernel" and fault == "ancestor-mount":
+            return open_fd(covered, flags, *args, **kwargs)
+        if path == "random" and fault == "ancestor-mount":
+            pytest.fail("Descended into a racing covering mount")
+        if path == "boot_id":
             if case in {"legacy", "legacy-gone"} and not recovering:
                 raise PermissionError
             data = b"76bb167a-f018-49d3-b549-6ad26eb60e9d\n"
@@ -550,20 +597,21 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
                 data = b"8" + data[1:]
             if fault == "boot-mount":
                 source = "/dev/null"
-        elif path == "self/ns/time_for_children" and fault == "time-for-children":
-            return open_fd("self/ns/pid", flags, *args, **kwargs)
-        elif path == "self/timens_offsets" and fault in {"clock-offset", "duplicate-offset"}:
-            data = b"boottime 1 0\n" if fault == "clock-offset" else b"boottime 0 0\n" * 2
-        elif path == "self/mountinfo" and fault == "restricted":
-            raise PermissionError
-        elif isinstance(path, str) and path.endswith("/stat") and path.split("/")[0].isdigit():
+        elif path in ("time", "time_for_children"):
+            different = path == "time_for_children" and fault == "time-for-children"
+            return open_fd("mnt" if different else "pid", flags, *args, **kwargs)
+        elif path == "timens_offsets":
+            data = b"boottime 1 0\n" if fault == "clock-offset" else b"boottime 0 0\n"
+            if fault == "duplicate-offset":
+                data *= 2
+        elif path == "stat" and kwargs.get("dir_fd") in leaders:
             if fault == "leader-gone":
                 raise FileNotFoundError
             if fault == "unreadable":
                 raise PermissionError
             if fault == "stat-mount":
                 source = "/dev/null"
-            leader = path.split("/")[0]
+            leader = leaders[kwargs["dir_fd"]]
             process = "1" if fault == "other-pid" else leader
             group = "1" if fault == "other-group" else leader
             session = "1" if fault == "other-session" else leader
@@ -621,7 +669,17 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     scratch.mkdir()
     (scratch / "partial").touch()
     journal.write_bytes(record)
-    ticks = {"same": 100, "older": 99}.get(case, 200)
+    ticks = {"same": 100, "older": 99, "killed": 100}.get(case, 200)
+    if case == "visible-mount":
+        with mounts.open("a") as stream:
+            stream.write("23 22 0:8 / /proc/sys/kernel ro - proc proc ro\n")
+    elif case == "no-statx":
+        del libc.statx
+    elif case == "killed":
+        # The group is present but has no live members. Only a recorded
+        # SIGKILL permits this scan; the leader's start ticks have not changed.
+        scandir = os.scandir
+        monkeypatch.setattr(os, "scandir", lambda path: scandir(covered if path == "/proc" else path))
     probes = []
 
     def probe(group, sig):
@@ -630,7 +688,7 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
         probes.append(group)
         if case == "denied":
             raise PermissionError
-        if case in {"legacy-gone", "killed"}:
+        if case == "legacy-gone":
             raise ProcessLookupError
 
     monkeypatch.setattr(os, "killpg", probe)
