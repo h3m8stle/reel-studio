@@ -1199,6 +1199,86 @@ def test_legacy_approval_freezes_the_count_from_the_report_restored_by_a_blockin
     assert "Review rounds: 1/4, reviews: 2/5, agent runs: 5/12" in shown
 
 
+def remove_legacy_review_counts(video):
+    path = video / "state.json"
+    state = json.loads(path.read_text())
+    record = state["gates"]["script-review"]["cross_review"]
+    del record["reviews"], record["approved_counts"]
+    path.write_text(json.dumps(state))
+
+
+@pytest.mark.parametrize("upgrade_after", ["failed_maker", "new_review"])
+def test_legacy_maker_retry_spends_only_reviews_after_approval(tmp_path, review_pack, adapter, upgrade_after):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    report = adapter.video / "artifacts/check-script/review.json"
+    approved_report = report.read_bytes()
+
+    (review_pack / "write.md").write_text("Write a different script.\n")
+    adapter.drafts.append("A new script about rain.\n")
+    adapter.maker_exit = 5
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Stage 'write' failed" in failed.output
+    assert adapter.calls == ["maker", "reviewer", "maker"]
+
+    if upgrade_after == "failed_maker":
+        remove_legacy_review_counts(adapter.video)
+        assert "Review rounds: 0/4, reviews: 0/5, agent runs: 1/12" in status_output(runner)
+
+    adapter.maker_exit = 0
+    retry = runner.invoke(main, ["tick", "rain"])
+    assert retry.exit_code == 0, retry.output
+    assert adapter.calls == ["maker", "reviewer", "maker", "maker", "reviewer"]
+    assert report.read_bytes() == approved_report
+    if upgrade_after == "new_review":
+        remove_legacy_review_counts(adapter.video)
+    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 3/12" in gate_output(runner)
+
+    script = adapter.video / "artifacts/write/script.md"
+    for draft in range(2, 7):
+        script.write_text(f"Another draft {draft} about rain.\n")
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 0, tick.output
+        shown = gate_output(runner)
+        if draft <= 5:
+            assert "Cross-review: clear" in shown
+            assert f"reviews: {draft}/5, agent runs: {draft + 2}/12" in shown
+    assert "(round_cap)" in shown
+    assert "reviews: 5/5, agent runs: 7/12" in shown
+    assert len(adapter.reviews) == 6  # Approved A plus five new promotions.
+
+
+def test_legacy_maker_retry_keeps_a_new_review_before_a_later_failure(tmp_path, review_pack, adapter):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+
+    prompt = review_pack / "write.md"
+    prompt.write_text("Write B.\n")
+    adapter.drafts.append("Draft B about rain.\n")
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert "reviews: 1/5, agent runs: 2/12" in gate_output(runner)
+    prompt.write_text("Write C.\n")
+    adapter.drafts.append("Draft C about rain.\n")
+    adapter.maker_exit = 5
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1
+    assert "Stage 'write' failed" in failed.output
+
+    remove_legacy_review_counts(adapter.video)
+    assert "reviews: 1/5, agent runs: 3/12" in status_output(runner)
+    adapter.maker_exit = 0
+    retry = runner.invoke(main, ["tick", "rain"])
+    assert retry.exit_code == 0, retry.output
+    assert "reviews: 2/5, agent runs: 5/12" in gate_output(runner)
+
+
 @pytest.mark.parametrize("owner_action", ["approve", "reject"])
 def test_legacy_upgrade_does_not_count_a_review_from_before_an_owner_action(
     channel, tmp_path, review_pack, adapter, owner_action

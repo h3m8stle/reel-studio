@@ -1086,11 +1086,18 @@ def _legacy_text_review_count(
             g1_generation=rejection.g1_generation,
         )
         return int(rejection.revision == without_report)
-    # An edited approval can reopen without rejection. Do not count a report
-    # cached before the owner action when the new reviewer has only failed.
+    # A failed maker spends a run but leaves the last promotion intact.
+    # Compare the retained revision independently of gate readiness: the
+    # report alone may be byte-identical for two different drafts.
+    if progress.status != "complete" or gate.approved_revision is None:
+        return 0
+    try:
+        revision, _, _ = inspect_gate(video, maker, gate, recorded_review(state, maker))
+    except (ReelError, OSError):
+        return 0
     return int(
-        progress.status == "complete"
-        and gate.approved_revision is not None
+        revision is not None
+        and revision != gate.approved_revision
         and _legacy_review_inputs_match(video, pipeline, state, maker, reviewer, video_params)
     )
 
