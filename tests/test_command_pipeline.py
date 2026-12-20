@@ -1260,6 +1260,34 @@ from reel.cli import main
 before = sys.argv[1]
 fault = r'''
 import subprocess
+from pathlib import Path
+from socket import SO_SNDBUF, SOL_SOCKET
+
+stalled = Path("packs/demo/exec-stalled").resolve()
+monotonic = stage_environment.monotonic
+send_request = stage_environment._send_command_request
+backpressure = False
+buffer_limited = False
+timed_out = False
+
+def observe_backpressure(supervisor, pending, *, finish=True):
+    global backpressure, buffer_limited
+    if before == "request" and finish and not buffer_limited:
+        supervisor.setsockopt(SOL_SOCKET, SO_SNDBUF, 4096)
+        buffer_limited = True
+    remaining = send_request(supervisor, pending, finish=finish)
+    backpressure |= finish and remaining is pending
+    return remaining
+
+def expire_at_the_stall():
+    global timed_out
+    # Expire only after the injected stall, not during Python startup.
+    if not timed_out:
+        timed_out = (before == "exec" or backpressure) and stalled.is_file()
+    return monotonic() + (30 if timed_out else 0)
+
+stage_environment._send_command_request = observe_backpressure
+stage_environment.monotonic = expire_at_the_stall
 
 launch = subprocess.Popen
 def block_target_exec(args, *other, **kwargs):
@@ -1299,7 +1327,7 @@ if sys.platform == "darwin":
     )
 else:
     exec(fault)
-video.COMMAND_TIMEOUT_SECONDS = 1.5
+video.COMMAND_TIMEOUT_SECONDS = 30
 result = CliRunner().invoke(main, ["tick", "rain"])
 sys.stdout.write(result.output)
 sys.exit(result.exit_code)
@@ -1311,11 +1339,11 @@ sys.exit(result.exit_code)
         stderr=subprocess.STDOUT,
         text=True,
         check=False,
-        timeout=4,
+        timeout=7,
         shell=False,
     )
     assert result.returncode == 1, result.stdout
-    assert "Command timed out after 1.5 seconds" in result.stdout
+    assert "Command timed out after 30 seconds" in result.stdout
     assert (pack / "exec-stalled").is_file(), result.stdout
     assert not (pack / "target-started").exists()
     resumed = runner.invoke(main, ["tick", "rain"])
