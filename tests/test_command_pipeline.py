@@ -429,7 +429,8 @@ def test_init_creates_a_git_repo_in_a_dash_prefixed_directory(tmp_path, monkeypa
     assert not (tmp_path / "HEAD").exists()
 
 
-def test_tick_waits_for_a_stage_command_to_exit_after_the_cli_is_terminated(channel, tmp_path):
+@pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGKILL])
+def test_tick_waits_for_a_stage_command_to_exit_after_the_cli_is_terminated(channel, tmp_path, stop_signal):
     set_max_retries(channel, 0)
     pack = channel / "packs/demo"
     (pack / "write.sh").write_text(
@@ -457,8 +458,8 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
         while not (pack / "started").exists() and tick.poll() is None and monotonic() < deadline:
             sleep(0.03)
         assert (pack / "started").exists(), "The stage command did not start."
-        tick.terminate()
-        assert tick.wait(timeout=5) == -signal.SIGTERM
+        tick.send_signal(stop_signal)
+        assert tick.wait(timeout=5) == -stop_signal
 
         busy = runner.invoke(main, ["tick", "rain"])
         assert busy.exit_code == 1
@@ -477,6 +478,478 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
         resumed = runner.invoke(main, ["tick", "rain"])
     assert resumed.exit_code == 0, resumed.output
     assert (channel / "videos/rain/artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
+
+
+@pytest.fixture(scope="module")
+def private_fd_table():
+    # Probe in a disposable process, never unshare the test runner's FD table.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from ctypes import CDLL, c_uint; "
+            "close_range = getattr(CDLL(None), 'close_range', None); "
+            "raise SystemExit(0 if close_range and close_range(3, c_uint(-1), 2) == 0 else 1)",
+        ],
+        check=False,
+        shell=False,
+        timeout=5,
+    )
+    if probe.returncode != 0:
+        pytest.skip("Observer requires libc close_range with CLOSE_RANGE_UNSHARE")
+
+
+@pytest.mark.usefixtures("private_fd_table")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pre-exec descriptor inheritance")
+@pytest.mark.parametrize("operation", ["pack", "tick", "publication"])
+@pytest.mark.parametrize("kill_owner", [False, True])
+def test_stalled_observer_cannot_retain_locks(channel, tmp_path, operation, kill_owner):
+    from reel.stage_environment import command_pid_namespace
+
+    start_video(tmp_path, CliRunner())
+    staging = channel / "videos/rain/.staging"
+    staging.mkdir(exist_ok=True)
+    journal = staging / "pending-command"
+    marker = channel / "packs/demo/local-change"
+    marker.touch()
+    if operation != "publication":
+        scratch = staging / "command-pending"
+        scratch.mkdir()
+        (scratch / "partial").touch()
+        generation = "v1:76bb167a-f018-49d3-b549-6ad26eb60e9d:1"
+        record = f"12345 {command_pid_namespace()} command-pending {generation}\n"
+        journal.write_text(record)
+
+    # The observer's child stops after fork but before CPython closes FDs.
+    # Its parent cannot obtain a Popen handle until the handshake completes.
+    script = """\
+import os
+import select
+import subprocess
+import sys
+from click.testing import CliRunner
+from reel import stage_environment
+from reel.cli import main
+
+launch = subprocess.Popen
+def stall():
+    fd = os.open("release-observer", os.O_RDONLY)
+    os.close(os.open("observer-forked", os.O_CREAT | os.O_WRONLY, 0o600))
+    select.select([fd], [], [], 15)
+    os.close(os.open("observer-finished", os.O_CREAT | os.O_WRONLY, 0o600))
+    os._exit(1)
+
+def intercept(args, **kwargs):
+    if stage_environment._GENERATION_WORKER in args:
+        kwargs["preexec_fn"] = stall
+    return launch(args, **kwargs)
+
+def probe(group, sig):
+    assert group == 12345 and sig == 0
+
+subprocess.Popen = intercept
+os.killpg = probe
+result = CliRunner().invoke(main, sys.argv[1:])
+print(result.output, flush=True)
+sys.exit(result.exit_code)
+"""
+    command = ["pack", "update", "demo", "--force"] if operation == "pack" else ["tick", "rain"]
+    fifo = channel / "release-observer"
+    os.mkfifo(fifo)
+    release = os.open(fifo, os.O_RDWR)
+    output = tmp_path / "owner-output"
+    with output.open("wb") as log:
+        owner = subprocess.Popen(
+            [sys.executable, "-c", script, *command], cwd=channel, stdout=log, stderr=log, shell=False
+        )
+    try:
+        deadline = monotonic() + 6
+        while not (channel / "observer-forked").exists() and owner.poll() is None and monotonic() < deadline:
+            sleep(0.01)
+        assert (channel / "observer-forked").exists(), output.read_text()
+        if kill_owner:
+            # Do not trade the leak for an unlocked observation window.
+            with (staging / "tick.lock").open("a") as lock, pytest.raises(BlockingIOError):
+                flock(lock, LOCK_EX | LOCK_NB)
+            if operation == "pack":
+                packs = os.open(channel / "packs", os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with pytest.raises(BlockingIOError):
+                        flock(packs, LOCK_EX | LOCK_NB)
+                finally:
+                    os.close(packs)
+            owner.kill()
+            assert owner.wait(timeout=3) == -signal.SIGKILL
+        elif operation == "publication":
+            assert owner.wait(timeout=5) == 0, output.read_text()
+        else:
+            assert owner.wait(timeout=4) == 1, output.read_text()
+            assert "running" in output.read_text()
+        # This test process is independent of both the CLI and its observer.
+        # A waiting bootstrap must see EOF on owner death and drop tick.lock.
+        packs = os.open(channel / "packs", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            flock(packs, LOCK_EX | LOCK_NB)
+            with (staging / "tick.lock").open("a") as lock:
+                deadline = monotonic() + 2
+                while True:
+                    try:
+                        flock(lock, LOCK_EX | LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if monotonic() >= deadline:
+                            raise
+                        sleep(0.01)
+        finally:
+            os.close(packs)
+        assert not (channel / "observer-finished").exists()
+        assert marker.exists()
+        if operation != "publication":
+            assert journal.read_text() == record
+            assert (scratch / "partial").exists()
+    finally:
+        os.write(release, b"x")
+        os.close(release)
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=3)
+
+
+def install_generation_view(stage_environment, directory, case, recovering, ticks):
+    # Runs inside the isolated interpreter. Vary the kernel inputs while keeping
+    # real descriptors, process lifetimes and the production journal writer.
+    import os
+    from ctypes import CDLL
+    from pathlib import Path
+    from struct import pack_into
+    from types import SimpleNamespace
+
+    tmp_path = Path(directory)
+    for entry in Path("/proc/self/fd").iterdir():
+        if int(entry.name) > 2 and entry.exists():
+            (tmp_path / "inherited").touch()
+    mounts = tmp_path / "mountinfo"
+    covered = tmp_path / "covered"
+    open_fd, read_fd = os.open, os.read
+    replies = {}
+
+    def stall():
+        from threading import Event
+
+        (tmp_path / "entered").touch()
+        Event().wait(3)
+        (tmp_path / "overdue").touch()
+
+    def statx(fd, path, flags, mask, result):
+        if recovering and case == "blocked-statx" and fd in leaders:
+            stall()
+        stat = os.fstat(fd)
+        foreign = os.path.samestat(stat, covered.stat()) or os.path.samestat(stat, os.stat("/dev/null"))
+        pack_into("=I", result, 0, 0 if recovering and case == "no-mount-id" else 0x1000)
+        pack_into("=Q", result, 144, 23 if foreign else 22)
+        return 0
+
+    libc = SimpleNamespace(fstatfs=CDLL(None).fstatfs, statx=statx)
+    if recovering and case == "no-statx":
+        del libc.statx
+    stage_environment.CDLL = lambda name: libc
+
+    leaders = {}
+
+    def open_proc(path, flags, *args, **kwargs):
+        fault = case if recovering else None
+        source = "/proc/version"
+        if (
+            (case == "blocked-publication" and not recovering and path == "stat")
+            or (case == "blocked-publication-mountinfo" and not recovering and path == "mountinfo")
+            or (fault == "blocked-stat" and path == "stat")
+            or (fault == "blocked-mountinfo" and path == "mountinfo")
+        ):
+            stall()
+        # A covering directory can redirect a child back onto the correct
+        # procfs mount. A check of only the final file will miss the switch.
+        if (path == str(os.getpid()) and fault == "reader-mount") or (path == "ns" and fault == "ns-mount"):
+            return open_fd(covered, flags, *args, **kwargs)
+        if isinstance(path, str) and path.isdecimal() and path != str(os.getpid()) and "dir_fd" in kwargs:
+            fd = open_fd("self", flags & ~os.O_NOFOLLOW, *args, **kwargs)
+            leaders[fd] = path
+            return fd
+        if path == "mountinfo":
+            if fault == "restricted":
+                raise PermissionError
+            return open_fd(mounts, flags, *args, **kwargs)
+        if path == "sys" and fault == "visible-mount":
+            (tmp_path / "unsafe-descent").touch()
+        if path == "kernel" and fault == "ancestor-mount":
+            return open_fd(covered, flags, *args, **kwargs)
+        if path == "random" and fault == "ancestor-mount":
+            (tmp_path / "unsafe-descent").touch()
+        if path == "boot_id":
+            if case in {"legacy", "legacy-gone"} and not recovering:
+                raise PermissionError
+            data = b"76bb167a-f018-49d3-b549-6ad26eb60e9d\n"
+            if fault == "other-boot":
+                data = b"8" + data[1:]
+            if fault == "boot-mount":
+                source = "/dev/null"
+        elif path in ("time", "time_for_children"):
+            different = path == "time_for_children" and fault == "time-for-children"
+            return open_fd("mnt" if different else "pid", flags, *args, **kwargs)
+        elif path == "timens_offsets":
+            data = b"boottime 1 0\n" if fault == "clock-offset" else b"boottime 0 0\n"
+            if fault == "duplicate-offset":
+                data *= 2
+        elif path == "stat" and kwargs.get("dir_fd") in leaders:
+            if fault == "leader-gone":
+                raise FileNotFoundError
+            if fault == "unreadable":
+                raise PermissionError
+            if fault == "stat-mount":
+                source = "/dev/null"
+            leader = leaders[kwargs["dir_fd"]]
+            process = "1" if fault == "other-pid" else leader
+            group = "1" if fault == "other-group" else leader
+            session = "1" if fault == "other-session" else leader
+            data = f"{process} (a ) tricky\nname) S 1 {group} {session} ".encode()
+            data += b"0 " * 15 + f"{ticks} 0\n".encode()
+            if fault == "bad-stat":
+                data = data[:10]
+        else:
+            return open_fd(path, flags, *args, **kwargs)
+        fd = open_fd(source, flags, *args, **kwargs)
+        replies[fd] = data
+        return fd
+
+    def read_proc(fd, size):
+        if fd in replies:
+            return replies.pop(fd)
+        return read_fd(fd, size)
+
+    os.open = open_proc
+    os.read = read_proc
+
+
+@pytest.mark.usefixtures("private_fd_table")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux command group generations")
+@pytest.mark.parametrize("consumer", ["tick", "pack"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "newer",
+        "blocked-publication",
+        "blocked-publication-mountinfo",
+        "blocked-publication-launch",
+        "blocked-launch",
+        "no-private-table",
+        "denied-private-table",
+        "blocked-stat",
+        "blocked-statx",
+        "blocked-mountinfo",
+        "same",
+        "older",
+        "leader-gone",
+        "denied",
+        "unreadable",
+        "other-pid",
+        "other-group",
+        "other-session",
+        "bad-stat",
+        "other-boot",
+        "other-namespace",
+        "other-thread",
+        "time-for-children",
+        "clock-offset",
+        "duplicate-offset",
+        "boot-mount",
+        "ancestor-mount",
+        "reader-mount",
+        "ns-mount",
+        "visible-mount",
+        "stat-mount",
+        "no-statx",
+        "no-mount-id",
+        "restricted",
+        "legacy",
+        "legacy-gone",
+        "bad-token",
+        "truncated",
+        "extra",
+        "locked",
+        "killed",
+    ],
+)
+def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
+    from inspect import getsource
+    from threading import Event
+
+    from reel import stage_environment
+
+    if os.uname().machine not in {"x86_64", "aarch64"} or sys.maxsize < 2**32:
+        pytest.skip("No command generation support on this Linux ABI")
+
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    staging = video / ".staging"
+    journal = staging / "pending-command"
+    pack = channel / "packs/demo"
+    marker = pack / "local-change"
+    marker.touch()
+    published = []
+    replace = Path.replace
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text("22 20 0:7 / /proc rw - proc proc rw\n")
+    covered = tmp_path / "covered"
+    covered.mkdir()
+    worker = stage_environment._GENERATION_WORKER
+    resolve = Path.resolve
+    launch = subprocess.Popen
+    release = Event()
+    finished = Event()
+
+    def guard_lookup(path, *args, **kwargs):
+        if path == Path(stage_environment.__file__):
+            (tmp_path / "parent-lookup").touch()
+        return resolve(path, *args, **kwargs)
+
+    def stalled_launch(args, **kwargs):
+        if stage_environment._GENERATION_WORKER not in args:
+            return launch(args, **kwargs)
+        # Model the blocking exec handshake, not a stall after communicate starts.
+        (tmp_path / "entered").touch()
+        if not release.wait(3):
+            (tmp_path / "overdue").touch()
+        finished.set()
+        raise OSError("Observer exec unavailable")
+
+    def observe(recovering, ticks):
+        if case in {"no-private-table", "denied-private-table"}:
+            from types import SimpleNamespace
+
+            libc = SimpleNamespace()
+            if case == "denied-private-table":
+                libc.close_range = lambda *args: -1
+            monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
+            monkeypatch.setattr(subprocess, "Popen", stalled_launch)
+        if case == ("blocked-launch" if recovering else "blocked-publication-launch"):
+            monkeypatch.setattr(subprocess, "Popen", stalled_launch)
+        if case == "newer":
+            monkeypatch.setattr(Path, "resolve", guard_lookup)
+        setup = getsource(install_generation_view)
+        setup += f"\ninstall_generation_view(stage_environment, {str(tmp_path)!r}, {case!r}, "
+        setup += f"{recovering}, {ticks})\n"
+        anchor = "from reel import stage_environment\n"
+        monkeypatch.setattr(stage_environment, "_GENERATION_WORKER", worker.replace(anchor, anchor + setup))
+
+    def capture_record(path, target):
+        result = replace(path, target)
+        if target == journal:
+            published.append(journal.read_bytes())
+        return result
+
+    observe(False, 100)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", capture_record)
+        if case == "killed":
+            waitid = os.waitid
+
+            def interrupt(*args):
+                os.waitid = waitid
+                observe(False, 150)
+                raise KeyboardInterrupt
+
+            patch.setattr(os, "waitid", interrupt)
+        first = runner.invoke(main, ["tick", "rain"])
+    if case == "killed":
+        assert first.exit_code == 1, first.output
+        assert published[1] == published[0] + b"killed\n"
+    else:
+        assert first.exit_code == 0, first.output
+
+    if case == "blocked-publication-launch":
+        release.set()
+        assert finished.wait(1)
+    assert not (tmp_path / "parent-lookup").exists()
+    if case in {"no-private-table", "denied-private-table"}:
+        assert not (tmp_path / "entered").exists()
+        assert len(published[0].split()) == 3
+    if case.startswith("blocked-publication"):
+        assert (tmp_path / "entered").exists()
+        assert not (tmp_path / "overdue").exists()
+        assert len(published[0].split()) == 3
+
+    # Replay the actual atomic publication as left by termination before SIGKILL.
+    record = published[1] if case == "killed" else published[0]
+    pid, namespace, scratch_name, *_ = record.split()
+    if case == "other-namespace":
+        record = record.replace(namespace, b"1:1", 1)
+    elif case == "other-thread":
+        monkeypatch.setattr(stage_environment, "get_native_id", lambda: os.getpid() + 1)
+    elif case == "bad-token":
+        record = record.replace(b"v1:", b"v2:")
+    elif case == "truncated":
+        record = record[:-1]
+    elif case == "extra":
+        record += b"killed\nextra"
+    scratch = staging / scratch_name.decode()
+    scratch.mkdir()
+    (scratch / "partial").touch()
+    journal.write_bytes(record)
+    observe(True, {"same": 100, "older": 99, "killed": 100}.get(case, 200))
+    if case == "visible-mount":
+        with mounts.open("a") as stream:
+            stream.write("23 22 0:8 / /proc/sys/kernel ro - proc proc ro\n")
+    elif case == "killed":
+        # The group is present but has no live members. Only a recorded
+        # SIGKILL permits this scan; the leader's start ticks have not changed.
+        scandir = os.scandir
+        monkeypatch.setattr(os, "scandir", lambda path: scandir(covered if path == "/proc" else path))
+    probes = []
+
+    def probe(group, sig):
+        assert group == int(pid)
+        assert sig == 0
+        probes.append(group)
+        if case == "denied":
+            raise PermissionError
+        if case == "legacy-gone":
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", probe)
+    monkeypatch.setattr(stage_environment, "killpg", probe)
+    command = ["tick", "rain"] if consumer == "tick" else ["pack", "update", "demo", "--force"]
+    with (staging / "tick.lock").open("a") as lock:
+        if case == "locked":
+            flock(lock, LOCK_EX | LOCK_NB)
+        result = runner.invoke(main, command)
+    if case == "blocked-launch":
+        release.set()
+        assert finished.wait(1)
+    assert not (tmp_path / "parent-lookup").exists()
+    assert not (tmp_path / "unsafe-descent").exists()
+    assert not (tmp_path / "inherited").exists()
+    if case in {"blocked-stat", "blocked-mountinfo", "blocked-statx", "blocked-launch"}:
+        assert (tmp_path / "entered").exists()
+        assert not (tmp_path / "overdue").exists()
+    if case not in {"newer", "legacy-gone", "killed"}:
+        assert result.exit_code == 1, result.output
+        if case in {"bad-token", "truncated", "extra"}:
+            assert "Cannot confirm the pending command stopped" in result.output
+        else:
+            assert ("already running" if consumer == "tick" else "is running") in result.output
+        assert journal.read_bytes() == record
+        assert (scratch / "partial").exists()
+        assert marker.exists()
+        assert (video / "artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
+        return
+    assert result.exit_code == 0, result.output
+    assert probes
+    assert not journal.exists()
+    assert not scratch.exists()
+    if consumer == "pack":
+        assert not marker.exists()
+    else:
+        assert (video / "artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
 
 
 def test_tick_recovers_after_termination_during_command_record_publication(channel, tmp_path):

@@ -140,6 +140,7 @@ from reel.stage_environment import (
     IN_STAGE_ENV,
     PENDING_COMMAND_FILE,
     CommandCleanupError,
+    CommandGeneration,
     CompletedCommandInterrupt,
     command_group_is_drained,
     command_pid_namespace,
@@ -2074,12 +2075,18 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
     with fdopen(descriptor, "rb") as stream:
         if not S_ISREG(fstat(stream.fileno()).st_mode):
             raise ReelError("Pending command recovery record must be a regular file.")
-        record = stream.read(256)
+        record = stream.read(257)
     identity, newline, signal_record = record.partition(b"\n")
     pid, _, rest = identity.partition(b" ")
-    namespace, _, name = rest.partition(b" ")
+    namespace, _, rest = rest.partition(b" ")
+    name, separator, token = rest.partition(b" ")
+    try:
+        generation = CommandGeneration.parse(namespace, token) if separator else None
+    except ValueError as error:
+        raise ReelError("Cannot confirm the pending command stopped: invalid generation.") from error
     if (
-        not newline
+        len(record) > 256
+        or not newline
         or signal_record not in (b"", b"killed\n")
         or not pid.isdigit()
         or len(pid) > 10
@@ -2094,7 +2101,9 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
     try:
         if namespace != command_pid_namespace().encode("ascii"):
             raise ReelError("The pending command belongs to a different PID namespace.")
-        drained = command_group_is_drained(int(pid), signalled=signal_record == b"killed\n")
+        drained = command_group_is_drained(
+            int(pid), signalled=signal_record == b"killed\n", generation=generation
+        )
     except (ReelError, OSError) as error:
         raise _VideoBusyError(
             f"Video {video.name!r} is already running or cannot be confirmed stopped: {error}"
