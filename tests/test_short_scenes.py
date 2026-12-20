@@ -107,7 +107,12 @@ def test_upgrade_g2_only_short_rollback_then_add_recording_without_reopening_g2(
         "script.md",
         "severities.yaml",
     )
+    frozen_prompts = Path(__file__).parent / "fixtures/science-shorts-g2"
     for name in names:
+        frozen = frozen_prompts / name
+        if frozen.is_file():
+            # An append-only upgrade must retain the original prompt bytes.
+            shutil.copyfile(frozen, pack / name)
         shutil.copyfile(pack / name, original / name)
     digest = sha256(b"".join((original / name).read_bytes() for name in names))
     assert digest.hexdigest() == "f561025c1408014ed40af420fe83d594541ee62927cbb79c3427300bff696e5c"

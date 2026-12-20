@@ -270,7 +270,11 @@ Run `reel check` to validate declarations without executing commands.
 ## Run a science Short to G2
 
 In a channel with an approved G1 that supports sourced science explainers,
-save your brief as `brief.md`. Run `reel pack add science-shorts` only if
+save your brief as `brief.md`. Use the [example Short brief](examples/science-short-brief.md)
+to describe one viewer segment within the channel's audience, what they already
+know, a relevant opening, and what they should be able to explain afterward.
+The audience section is optional: a topic-only brief still works and the pack
+uses the video's pinned G1 audience. Run `reel pack add science-shorts` only if
 you did not already install the pack at initialization.
 
 ```sh
@@ -283,8 +287,20 @@ reel gate show cold-glass g2
 The pack researches the brief first and writes a Short script in the language
 set by G1. The script has claim markers in its narration and a source entry for
 each marker. A blocking check validates those links. The reviewer checks whether
-each source actually supports its claim and whether the script fits G1.
-At G2, read the narration and follow the links before deciding on the script.
+each source actually supports its claim and whether the opening, assumed
+knowledge, vocabulary, and takeaway fit G1 and the brief. Material audience
+mismatches are reported as `positioning-mismatch` with a narration excerpt
+and a suggested fix. At G2, read the narration aloud, check it against the
+brief, and follow the source links before approving or rejecting it.
+
+This review checks the script, not the rendered Short or actual viewer
+comprehension. For an audience check, ask an intended viewer to watch the
+finished Short once and explain the takeaway in their own words. See the
+[research notes](docs/research/short-audience-fit.md) for the rationale.
+
+If you already installed `science-shorts`, review the pack update before
+applying it. Updated prompts and rubrics can make existing G2 work stale;
+this update is not the append-only legacy migration below.
 
 ### Preview Vietnamese narration and style after G2
 
