@@ -791,6 +791,63 @@ def test_a_command_maker_receives_defects_as_a_file(channel, tmp_path, monkeypat
     assert (record.rounds, record.runs) == (1, 2)
 
 
+def test_command_writer_gets_the_owner_note_only_in_its_rejected_cycle(
+    channel, tmp_path, monkeypatch, review_pack, adapter
+):
+    set_max_retries(channel, 0)
+    monkeypatch.setenv("REEL_REJECTION_NOTE_FILE", str(tmp_path / "inherited"))
+    writer = {
+        "id": "write",
+        "executor": "command",
+        "gate": "script-review",
+        "review": "check-script",
+        "needs": ["brief"],
+        "produces": {"script": {"path": "script.md"}},
+        "command": [
+            "sh",
+            "-ec",
+            """
+            if [ -n "$REEL_REJECTION_NOTE_FILE" ]; then
+                cat "$REEL_REJECTION_NOTE_FILE" > "$REEL_STAGING/script.md"
+                if [ -n "$REEL_REVIEW_DEFECTS" ]; then echo ' Fixed.' >> "$REEL_STAGING/script.md"; fi
+            elif [ -n "$REEL_REVIEW_DEFECTS" ]; then
+                exit 3
+            else
+                echo 'A script about rain.' > "$REEL_STAGING/script.md"
+            fi
+            """,
+        ],
+    }
+    finish = finish_stage()
+    finish["command"][2] = 'test -z "$REEL_REJECTION_NOTE_FILE" && ' + finish["command"][2]
+    write_pack(channel, [writer, reviewer_stage(), finish])
+    adapter.review_for = lambda number, copies: (
+        {"defects": [defect()]} if number <= 2 else {"defects": [defect(status="resolved")]}
+    )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "Last repair error: Command exited with status 3" in gate_output(runner)
+    script = channel / "videos/rain/artifacts/write/script.md"
+    assert script.read_text() == "A script about rain.\n"
+
+    note = "Keep the story about rain."
+    rejected = runner.invoke(
+        main, ["reject", "rain", "script-review", shown_revision(runner), "--note", note]
+    )
+    assert rejected.exit_code == 0, rejected.output
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert adapter.reviews[1].copies["inputs/script/script.md"] == note
+    assert script.read_text() == f"{note} Fixed.\n"
+    approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    finished = runner.invoke(main, ["tick", "rain"])
+    assert finished.exit_code == 0, finished.output
+    assert (channel / "videos/rain/artifacts/finish/final.md").read_text() == script.read_text()
+
+
 def gate_output(runner):
     result = runner.invoke(main, ["gate", "show", "rain", "script-review"])
     assert result.exit_code == 0, result.output
@@ -1859,6 +1916,49 @@ def test_exhausted_writer_repair_can_be_rejected_with_unchanged_inputs(
     assert new_revision != revision
     approved = runner.invoke(main, ["approve", "rain", "script-review", new_revision])
     assert approved.exit_code == 0, approved.output
+
+
+def test_failed_repair_stays_reject_only_after_a_rubric_change_at_the_run_cap(
+    channel, tmp_path, monkeypatch, review_pack, adapter
+):
+    shrink_run_cap(monkeypatch, 4)
+    set_max_retries(channel, 0)
+
+    def block_first_draft(number, copies):
+        adapter.maker_exit = 3
+        return {"defects": [defect()]}
+
+    adapter.review_for = block_first_draft
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    assert "retries exhausted" in runner.invoke(main, ["tick", "rain"]).output
+    revision = shown_revision(runner)
+
+    # Retry without feeding the writer a defect code the new rubric no longer knows.
+    (review_pack / "severities.yaml").write_text("severities:\n  typo: minor\n")
+    set_max_retries(channel, 1)
+    adapter.maker_exit = 4
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    assert "Reviewer's blocking defects" not in adapter.maker_prompts[-1]
+
+    for limit in (1, 2):
+        set_max_retries(channel, limit)
+        waiting = runner.invoke(main, ["tick", "rain"])
+        assert waiting.exit_code == 0, waiting.output
+        assert "Waiting for gate 'script-review'" in waiting.output
+        assert shown_revision(runner) == revision
+        for output in (status_output(runner), gate_output(runner)):
+            assert "(repair_failed)" in output
+            assert "Blocking defect: [blocker] factual-error" in output
+            assert "Last repair error: Agent 'codex' exited with status 4" in output
+        refused = runner.invoke(
+            main, ["approve", "rain", "script-review", revision, "--accept-defects", "--reason", "OK"]
+        )
+        assert refused.exit_code == 1, refused.output
+        assert "nothing to approve" in refused.output
+    assert adapter.calls == ["maker", "reviewer", "maker", "maker"]
 
 
 @pytest.mark.parametrize("changed", ["brief", "prompt", "retry limit"])

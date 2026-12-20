@@ -3087,6 +3087,9 @@ def run_pipeline_pass(
                 reason: Escalation = "run_cap" if record.runs >= MAX_RUNS else "round_cap"
                 escalate_reviewer(video, pipeline, state, maker, reason)
                 action = "capped"
+            elif text_repair_failed(stage, record) and review is not None and review.status == "waiting":
+                # Raising retries cannot buy another agent run or make the retained draft approvable.
+                return review.id
             elif record.round_pending and current and not missing and progress.artifacts:
                 # Failed maker runs promote nothing, so the official outputs are still
                 # the ones last reviewed; the review stage reports the run cap.
@@ -3645,9 +3648,16 @@ def run_stage(
                     "REEL_ITEM": str(item_path) if item_path is not None else "",
                     "REEL_REJECTION_NOTE_FILE": "",
                 }
+                command_note = None
                 if promotion.item is not None and gate is not None and gate.last_rejection is not None:
+                    command_note = gate.last_rejection.note
+                elif (
+                    gate is not None and isinstance(stage.review, str) and (gate.rejection_pending or defects)
+                ):
+                    command_note = gate.active_rejection_note()
+                if command_note is not None:
                     note_path = scratch / "rejection-note.txt"
-                    note_path.write_text(gate.last_rejection.note, encoding="utf-8")
+                    note_path.write_text(command_note, encoding="utf-8")
                     context["REEL_REJECTION_NOTE_FILE"] = str(note_path)
                 env = {
                     **environ,
