@@ -187,8 +187,9 @@ def verify_final(
     *,
     max_seconds: int = VideoFormat.decoder_seconds,
     evidence: tuple[Path, Path] | None = None,
+    timing: Path | None = None,
 ) -> None:
-    """Maker: verify before promotion. Extractor: verify again and supply (subtitles, destination)."""
+    """Verify the final mix; the extractor also writes its review evidence."""
     with TemporaryDirectory(dir=os.environ["REEL_STAGING"]) as work, snapshot(final, Path(work)) as private:
         wav = Path(work, "decoded.wav")
         # The maker's staged final is checked before promotion; recheck picture
@@ -196,12 +197,28 @@ def verify_final(
         duration_ms = decode_final(private, wav, max_seconds=max_seconds, check_picture=evidence is not None)
         cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav), duration_ms)
         if evidence is not None:
-            from reel.video_evidence import extract_evidence
+            from reel.video_evidence import SceneSpan, extract_evidence
 
+            scene_spans = None
+            if timing is not None:
+                scene_spans = []
+                start = 0
+                for scene in json.loads(timing.read_bytes()):
+                    end = start + scene["data"]["frames"]
+                    # These are the same concatenated 30 fps clips the final stage verifies.
+                    # Round up to the first whole millisecond at or after each frame boundary.
+                    scene_spans.append(
+                        SceneSpan(
+                            start_ms=(start * 1000 + 29) // 30,
+                            end_ms=(end * 1000 + 29) // 30,
+                            target=f"draw[{scene['id']}]",
+                        )
+                    )
+                    start = end
             subtitles, destination = evidence
             timed = Path(work, "narration.json")
             timed.write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
-            extract_evidence(private, timed, subtitles, destination)
+            extract_evidence(private, timed, subtitles, destination, scene_spans=scene_spans)
 
 
 if __name__ == "__main__":
@@ -213,6 +230,7 @@ if __name__ == "__main__":
             Path(inputs["script"]),
             max_seconds=profile.decoder_seconds,
             evidence=(Path(inputs["subtitles"]), Path(os.environ["REEL_STAGING"], "evidence")),
+            timing=Path(inputs["timing"]) if "timing" in inputs else None,
         )
     except (OSError, ValueError, RuntimeError) as error:
         sys.exit(str(error))

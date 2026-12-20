@@ -28,7 +28,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from reel.channel import Name, ReelError, Sha256Hex
 from reel.integrity import ArtifactCopy, DirectoryCopy, read_copy, write_copy
 from reel.pipeline import BLOCKED_FILENAME, RubricSeverities, Severity, StrictModel, relative_path
-from reel.video_evidence import Evidence, MeaningText, VisualChecks, timestamp
+from reel.video_evidence import Evidence, Frame, MeaningText, VisualChecks, timestamp
 
 # Defaults to tune on real Shorts; making them channel settings needs the owner's approval.
 MAX_REVIEWS = 5
@@ -333,7 +333,7 @@ class ReviewerRun:
     final_digest: str | None = None
 
 
-def validate_video_anchor(defect: Defect, evidence: Evidence) -> None:
+def validate_video_anchor(defect: Defect, evidence: Evidence) -> Frame | None:
     kind, _, location = defect.location.partition(":")
     excerpt = normalize_whitespace(defect.excerpt)
     if kind in {"tile", "time"}:
@@ -349,7 +349,7 @@ def validate_video_anchor(defect: Defect, evidence: Evidence) -> None:
             raise InvalidReviewError(
                 f"The excerpt of video defect {defect.code!r} must quote {frame.timestamp}."
             )
-        return
+        return frame
     if kind not in {"narration", "subtitle"}:
         raise InvalidReviewError(f"Video defect {defect.code!r} has invalid location {defect.location!r}.")
     cues = evidence.narration if kind == "narration" else evidence.subtitles
@@ -358,6 +358,7 @@ def validate_video_anchor(defect: Defect, evidence: Evidence) -> None:
         raise InvalidReviewError(f"Video defect {defect.code!r} has invalid location {defect.location!r}.")
     if not any(excerpt in normalize_whitespace(cue.text) for cue in anchored):
         raise InvalidReviewError(f"The excerpt of video defect {defect.code!r} is absent at its location.")
+    return None
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -519,6 +520,11 @@ def validate_review(
     review = bind_visual_meaning(review, evidence)
     texts = [normalize_whitespace(text) for text in artifact_texts]
     video = evidence is not None and video_targets is not None
+    scene_repairs = (
+        evidence is not None
+        and video_targets is not None
+        and (evidence.scene_spans is not None or any(items is not None for items in video_targets.values()))
+    )
     seen: set[tuple[str, ...]] = set()
     carried = {defect.identity(video=video) for defect in previous or ()}
     carried_anchors = (
@@ -540,7 +546,24 @@ def validate_review(
                     raise InvalidReviewError(
                         f"The review file has an invalid target {defect.target!r} for {label}."
                     )
-                validate_video_anchor(defect, evidence)
+                frame = validate_video_anchor(defect, evidence)
+                if frame is None and item is not None:
+                    raise InvalidReviewError(
+                        f"Scene repair requires an indexed frame for {label}; "
+                        "report cannot_judge if the evidence cannot identify the scene."
+                    )
+                if frame is not None and scene_repairs:
+                    mapped = evidence.scene_target(frame.time_ms)
+                    if mapped is None or mapped in video_targets:
+                        raise InvalidReviewError(
+                            f"Cannot identify a unique repair scene at {frame.timestamp} for {label}; "
+                            "report cannot_judge instead of guessing a target."
+                        )
+                    if defect.target != mapped:
+                        raise InvalidReviewError(
+                            f"The review file targets {defect.target!r} for {label}, "
+                            f"but the frame at {frame.timestamp} belongs to {mapped!r}."
+                        )
         elif defect.target != target:
             raise InvalidReviewError(
                 f"The review file targets stage {defect.target!r} with {label}; use {target!r}."

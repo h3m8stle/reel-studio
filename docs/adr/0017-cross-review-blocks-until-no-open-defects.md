@@ -153,11 +153,21 @@ clone; the approval of G3 is void in that case already.
   supply earlier picture evidence.
   Extraction fails if it cannot establish the first decoded picture's timestamp or
   if a picture format change resets sampling.
+  For scene repairs, the pack also passes `scene_spans` derived from the assembled
+  visual timeline, not from captions. Each span gives `start_ms`, `end_ms` and
+  `target` (a stage and item). The index binds these spans to the final's digest.
 - A video reviewer's `rubric.targets` lists the stage IDs allowed to receive repairs.
   A defect's `target` is one of these IDs, with `[item-id]` required for a foreach
   stage. Targets can include the final maker and stages it depends on. Stages whose
   outputs also determine a preceding gate's approval are ineligible. Each target
   receives only its own blocking defects.
+  When scene spans are supplied or a foreach repair target is declared, a frame
+  defect must target the unique scene span covering the sampled timestamp (start
+  inclusive, end exclusive), not an entire stage. If that scene cannot be
+  determined, report the required rubric item as `cannot_judge`; the harness rejects
+  guesses instead of running a repair. Item repairs always need an indexed frame
+  anchor, even without a scene map. Narration and subtitle cues can anchor repairs
+  only to permitted whole stages.
 - Visual locations are `tile:SHEET:TILE` (one-based, row-major) or `time:MM:SS.mmm`.
   The excerpt quotes the corresponding timestamp from the index. Both visual forms
   identify the same defect when they refer to the same frame. Text locations are

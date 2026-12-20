@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
+from pipeline_helpers import set_max_retries
 from test_final_speech import ffmpeg
 from test_science_shorts import NARRATION, ShortAdapter, make_short, seed_recording, video_snapshot
 from test_video_review import defect
@@ -217,6 +218,11 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
         assert min(pixels[start * 12 + channel : end * 12 : 3]) > 230
         assert max(pixels[start * 12 + (channel + 1) % 3 : end * 12 : 3]) < 25
     evidence = artifacts / "extract/evidence"
+    assert json.loads((evidence / "index.json").read_bytes())["scene_spans"] == [
+        {"start_ms": 0, "end_ms": 1934, "target": "draw[scene-001]"},
+        {"start_ms": 1934, "end_ms": 4034, "target": "draw[scene-002]"},
+        {"start_ms": 4034, "end_ms": 6000, "target": "draw[scene-003]"},
+    ]
     heard = evidence / "narration.json"
     original = heard.read_bytes()
     assert json.loads(original)[0]["text"] == "Vì"
@@ -267,6 +273,22 @@ def test_cross_review_repairs_only_the_second_drawing_and_clip(scenes, attempts,
     shown = invoke("gate", "show", video.name, "g3")
     assert "Cross-review: clear" in shown
     assert "Review rounds: 1/4, reviews: 2/5" in shown
+
+
+def test_cross_review_rejects_a_drawing_from_another_scene(scenes):
+    video, adapter, _ = scenes
+    set_max_retries(video.parents[1], 0)
+    approve_style(video)
+    problem = defect(target="draw[scene-001]", location="tile:1:2", excerpt="00:02.000")
+    problem["suggestion"] = "Use a yellow image."
+    adapter.judge.defects = lambda number: [dict(problem, status="open" if number == 1 else "resolved")]
+
+    failed = invoke("tick", video.name, success=False)
+    assert "00:02.000" in failed
+    assert "draw[scene-002]" in failed
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert "waiting for the owner" in invoke("gate", "show", video.name, "g3")
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
 
 
 def test_two_scene_repairs_preserve_earlier_approvals_and_freeze_reviewed_short(scenes, attempts, muxes):

@@ -48,12 +48,16 @@ def video_review(channel, monkeypatch):
     (pack / "severities.yaml").write_text("severities:\n  bad-frame: major\n  missing: blocker\n")
     (pack / "narration.json").write_text('[{"start_ms": 0, "end_ms": 1000, "text": "Rain falls."}]\n')
     (pack / "subtitles.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nRain falls.\n")
+    (pack / "scene-spans.json").write_text("[]")
     (pack / "extract.py").write_text(
         "import json, os\n"
         "from pathlib import Path\n"
-        "from reel.video_evidence import extract_evidence\n"
+        "from reel.video_evidence import SceneSpan, extract_evidence\n"
+        "data = json.loads(Path('scene-spans.json').read_text())\n"
+        "spans = [SceneSpan(**span) for span in data] if data else None\n"
         "extract_evidence(Path(json.loads(os.environ['REEL_INPUTS'])['final']),"
-        " Path('narration.json'), Path('subtitles.srt'), Path(os.environ['REEL_STAGING']) / 'evidence')\n"
+        " Path('narration.json'), Path('subtitles.srt'), Path(os.environ['REEL_STAGING']) / 'evidence',"
+        " scene_spans=spans)\n"
     )
     maker = {
         "id": "final",
@@ -74,7 +78,7 @@ def video_review(channel, monkeypatch):
         "executor": "command",
         "needs": ["final"],
         "command": [sys.executable, "extract.py"],
-        "uses": ["extract.py", "narration.json", "subtitles.srt"],
+        "uses": ["extract.py", "narration.json", "subtitles.srt", "scene-spans.json"],
         "produces": {"evidence": {"path": "evidence", "media": True}},
     }
     review = reviewer_stage()
@@ -85,6 +89,30 @@ def video_review(channel, monkeypatch):
     adapter = VideoReviewer()
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
     return stages, adapter
+
+
+def write_scene_spans(channel, *spans):
+    path = channel / "packs/demo/scene-spans.json"
+    path.write_text(
+        json.dumps([dict(start_ms=start, end_ms=end, target=target) for start, end, target in spans])
+    )
+
+
+def test_scene_map_cannot_authorize_a_whole_stage_repair(tmp_path, channel, video_review):
+    _, adapter = video_review
+    write_scene_spans(channel, (0, 3000, "final"))
+    set_max_retries(channel, 0)
+    adapter.defects = lambda number: [defect()]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 1, tick.output
+    assert "unique repair scene" in tick.output
+    assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "waiting for the owner" in shown
+    assert "Review rounds: 0/4" in shown
 
 
 def test_video_review_receives_extracted_evidence_before_g3(tmp_path, video_review):
@@ -161,9 +189,8 @@ def test_invalid_video_defect_is_not_promoted(tmp_path, channel, video_review, b
     assert not (channel / "videos/rain/artifacts/check-script/review.json").exists()
 
 
-def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
-    tmp_path, channel, video_review, monkeypatch
-):
+@pytest.fixture
+def scene_repairs(tmp_path, channel, video_review):
     stages, adapter = video_review
     reviewer, maker, _ = stages
     reviewer["rubric"]["targets"] = ["scene", "final"]
@@ -205,17 +232,92 @@ def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
         "import json, os, subprocess; from pathlib import Path; "
         "paths = json.loads(os.environ['REEL_COLLECTIONS']); "
         "item = json.loads(Path(paths['color']).read_text())['items'][1]; "
-        "color = Path(item['path']).read_text(); "
+        "color = 'blue' if os.environ.get('REEL_REVIEW_DEFECTS') else Path(item['path']).read_text(); "
         "subprocess.run"
         + final_command.replace("'color=c=red:s=32x32:r=1'", "f'color=c={color}:s=32x32:r=1'")
     )
-    write_pack(channel, [*stages, scene, scenes])
+    set_max_retries(channel, 0)
+    stages = [*stages, scene, scenes]
+    write_pack(channel, stages)
+    return adapter, count, stages
+
+
+@pytest.mark.parametrize("kind", ["narration", "subtitle"])
+@pytest.mark.parametrize("scene_map", [False, True], ids=["no-map", "mapped"])
+@pytest.mark.parametrize("target", ["scene[two]", "final"], ids=["item", "stage"])
+def test_video_cue_repair_requires_a_stage_target(tmp_path, channel, scene_repairs, kind, scene_map, target):
+    adapter, count, _ = scene_repairs
+    if scene_map:
+        write_scene_spans(channel, (0, 2000, "scene[one]"), (2000, 3000, "scene[two]"))
+    location = f"{kind}:0-1000"
     adapter.defects = lambda number: [
-        defect(target="scene[two]", status="open" if number == 1 else "resolved")
+        defect(
+            target=target,
+            location=location,
+            excerpt="Rain falls.",
+            status="open" if number == 1 else "resolved",
+        )
     ]
     runner = CliRunner()
     start_video(tmp_path, runner)
     tick = runner.invoke(main, ["tick", "rain"])
+
+    assert count.read_text().splitlines() == ["one", "two"]
+    if target == "final":
+        assert tick.exit_code == 0, tick.output
+        assert "Waiting for gate 'g3'" in tick.output
+        shown = invoke(runner, "gate", "show", "rain", "g3")
+        assert "Review rounds: 1/4, reviews: 2/5" in shown
+        assert "Cross-review: clear" in shown
+    else:
+        assert tick.exit_code == 1, tick.output
+        assert location in tick.output
+        assert "requires an indexed frame" in tick.output
+        assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+        assert "waiting for the owner" in invoke(runner, "gate", "show", "rain", "g3")
+
+
+@pytest.mark.parametrize(
+    ("first_end", "second_start", "target", "code", "error"),
+    [
+        pytest.param(2000, 2000, "scene[two]", "bad-frame", None, id="boundary-without-caption"),
+        pytest.param(2000, 2000, "scene[one]", "bad-frame", "belongs to 'scene[two]'", id="wrong-side"),
+        pytest.param(1500, 2500, "scene[two]", "bad-frame", "unique repair scene", id="gap"),
+        pytest.param(2500, 1500, "scene[two]", "bad-frame", "unique repair scene", id="overlap"),
+        pytest.param(None, None, "scene[two]", "bad-frame", "unique repair scene", id="no-map"),
+        pytest.param(None, None, "final", "bad-frame", "unique repair scene", id="no-map-stage"),
+        pytest.param(2000, 2000, "final", "missing", "belongs to 'scene[two]'", id="whole-stage"),
+    ],
+)
+def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
+    tmp_path, channel, scene_repairs, monkeypatch, first_end, second_start, target, code, error
+):
+    adapter, count, stages = scene_repairs
+    if first_end is not None:
+        write_scene_spans(channel, (0, first_end, "scene[one]"), (second_start, 3000, "scene[two]"))
+    # The frame is between captions; only the rendered scene map identifies its target.
+    adapter.defects = lambda number: [
+        dict(
+            defect(
+                target=target,
+                location="time:00:02.000",
+                excerpt="00:02.000",
+                status="open" if number == 1 else "resolved",
+            ),
+            code=code,
+        )
+    ]
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    tick = runner.invoke(main, ["tick", "rain"])
+    if error is not None:
+        assert tick.exit_code == 1, tick.output
+        assert "00:02.000" in tick.output
+        assert error in tick.output
+        assert "Waiting for gate 'g3'" in invoke(runner, "tick", "rain")
+        assert "waiting for the owner" in invoke(runner, "gate", "show", "rain", "g3")
+        assert count.read_text().splitlines() == ["one", "two"]
+        return
     assert tick.exit_code == 0, tick.output
     assert "Waiting for gate 'g3'" in tick.output
     assert count.read_text().splitlines() == ["one", "two", "two"]
@@ -229,8 +331,8 @@ def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
     approved = state.read_bytes()
     # The intact review stays valid even after changing its rubric and model.
     (channel / "packs/demo/rubric.md").write_text("Use a new rubric.\n")
-    reviewer["model"] = "new-reviewer"
-    write_pack(channel, [*stages, scene, scenes])
+    stages[0]["model"] = "new-reviewer"
+    write_pack(channel, stages)
     replace = Path.replace
 
     def interrupt(path, destination):
@@ -625,6 +727,7 @@ def test_g1_switch_returns_to_g2_before_a_stopped_g3_repair(
     text_review["produces"] = {"script-review": {"path": "review.json"}}
     pipeline = [scene, script, text_review, *stages]
     if foreach:
+        write_scene_spans(channel, (0, 3000, target))
         scene["foreach"] = {"artifact": "scenes", "format": "json"}
         script["needs"] = ["scenes"]  # Run the independent scene stage before G2.
         final["needs_collections"] = ["scene"]
@@ -903,6 +1006,9 @@ def test_g3_recovers_when_repair_runs_out(
         items = [{"id": "one", "data": {}}]
         if partial:
             items.append({"id": "two", "data": {}})
+            write_scene_spans(channel, (0, 2000, "scene[one]"), (2000, 3000, "scene[two]"))
+        else:
+            write_scene_spans(channel, (0, 3000, "scene[one]"))
         stages_to_write.append(
             {
                 "id": "scenes",
@@ -936,7 +1042,7 @@ def test_g3_recovers_when_repair_runs_out(
 
     adapter.run = make_or_judge
     adapter.defects = lambda number: (
-        [defect(target="scene[one]"), defect(target="scene[two]")]
+        [defect(target="scene[one]"), defect(target="scene[two]", location="tile:1:2", excerpt="00:02.000")]
         if partial
         else [defect(target="scene[one]" if foreach else "scene")]
     )
