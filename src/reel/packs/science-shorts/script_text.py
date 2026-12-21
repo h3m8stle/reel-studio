@@ -27,12 +27,13 @@ SETEXT_UNDERLINE = re.compile(r" {0,3}(?:-+|=+)[ \t]*")
 OTHER_BLOCK = re.compile(r"(?: {4}| {0,3}\t)(?=\s*\S)| {0,3}(?:`{3,}|~{3,}|>)")
 THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})")
 LIST_PREFIX = re.compile(r" {0,3}(?:[-+*]|(?P<start>[0-9]{1,9})[.)])(?=[ \t]|$)")
-REFERENCE_DEFINITION = re.compile(r" {0,3}\[(?:\\.|[^\[\]\\])+\]:")
+REFERENCE_DEFINITION = re.compile(r"^[ \t]*\[(?:\\.|[^\[\]\\\n]|\n(?![ \t]*\n))++\]:", re.MULTILINE)
 # Brackets may be literal punctuation but cannot form links or images.
 AMPERSAND = r"&(?!#(?:[0-9]+|[xX][0-9A-Fa-f]+);|[A-Za-z][A-Za-z0-9]*;)"
 LITERAL = rf"(?:[^\[\]<>`&]++|{AMPERSAND})"
-BRACKETS = rf"\[(?!\^){LITERAL}*+\](?!\(|\[(?!{CLAIM_ID}\]))"
-LONE_BRACKET = r"\[(?![^\[\]]*\])"
+BRACKET_END = rf"\](?!\(|\[(?!{CLAIM_ID}\]))"
+BRACKETS = rf"\[(?!\^){LITERAL}*+{BRACKET_END}"
+LONE_BRACKET = rf"\[(?![^\[\]]*\])|{BRACKET_END}"
 COMPARISON = r"(?<=\s)[<>](?=\s)|(?<=\w)[<>](?=\w)"
 PROSE = re.compile(rf"(?:{LITERAL}|{BRACKETS}|{LONE_BRACKET}|{COMPARISON})*+")
 # Reject tag and autolink syntax, not arbitrary prose between comparison signs.
@@ -99,6 +100,8 @@ def read_script(script: str) -> ScriptText:
         raise ValueError(SECTION_ERROR)
 
     narration: list[str] = []
+    narration_offset = 0
+    reference_boundaries: list[int] = []
     sources: list[str] = []
     has_sources = False
     block: str | None = None
@@ -132,21 +135,29 @@ def read_script(script: str) -> ScriptText:
             text = line.lstrip(" \t")
             if ATX_HEADING.match(text) or OTHER_BLOCK.match(text) or LIST_PREFIX.match(text):
                 raise ValueError(SECTION_ERROR)
+            # Each item starts a new reference scope even after its prefix is stripped.
+            if not has_sources:
+                reference_boundaries.append(narration_offset)
             # Empty markers cannot make the next line a lazy list continuation.
             block = "list" if text.strip() else None
             list_indent = item.end() + 1
         elif block is None:
             block = "paragraph"
         if not has_sources:
-            if REFERENCE_DEFINITION.match(line.lstrip(" \t")):
-                raise ValueError("Narration cannot contain Markdown reference definitions.")
             if not PROSE.fullmatch(line):
                 raise ValueError(PROSE_ERROR)
             narration.append(line)
+            narration_offset += len(line) + 1
     if not has_sources:
         raise ValueError(SECTION_ERROR)
 
     prose = "\n".join(narration)
+    reference_boundaries.append(len(prose))
+    start = 0
+    for end in reference_boundaries:
+        if REFERENCE_DEFINITION.search(prose, start, end):
+            raise ValueError("Narration cannot contain Markdown reference definitions.")
+        start = end
     if ANGLE_MARKUP.search(prose):
         raise ValueError(PROSE_ERROR)
     # Attach closing punctuation without joining words, including quoted ones.
