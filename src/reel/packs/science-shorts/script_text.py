@@ -36,6 +36,10 @@ BRACKETS = rf"\[(?!\^){LITERAL}*+{BRACKET_END}"
 LONE_BRACKET = rf"\[(?![^\[\]]*\])|{BRACKET_END}"
 COMPARISON = r"(?<=\s)[<>](?=\s)|(?<=\w)[<>](?=\w)"
 PROSE = re.compile(rf"(?:{LITERAL}|{BRACKETS}|{LONE_BRACKET}|{COMPARISON})*+")
+# A single star before a parenthesized number can be a multiplication operator.
+EMPHASIS_RUN = re.compile(
+    r"(?<=[0-9)])[ \t]*(?P<multiplication>\*)(?=\([+-]?[0-9]+(?:\.[0-9]+)?\))|\\[\\*_]|\*+|_+|\n[ \t]*\n"
+)
 # Reject tag and autolink syntax, not arbitrary prose between comparison signs.
 TAG_SPACE = r"[ \t\r\n]"
 TAG_NAME = r"[A-Za-z][A-Za-z0-9-]*+"
@@ -91,6 +95,35 @@ def _closes_word(text: str, index: int) -> bool:
     )
 
 
+def _has_emphasis(prose: str, start: int, end: int) -> bool:
+    """Find matching runs that wrap prose without consuming literal operators or identifiers."""
+    opened: set[str] = set()
+    for run in EMPHASIS_RUN.finditer(prose, start, end):
+        multiplication = run["multiplication"]
+        delimiter = multiplication or run[0]
+        if delimiter.startswith("\n"):
+            opened.clear()
+            continue
+        if delimiter.startswith("\\"):
+            continue
+        delimiter_start = run.end() - len(delimiter)
+        before = prose[delimiter_start - 1] if delimiter_start > start else " "
+        after = prose[run.end()] if run.end() < end else " "
+        in_word_bold = delimiter == "**" and before.isalpha() and after.isalpha()
+        can_close = in_word_bold or not (after.isalnum() or after == "_")
+        if can_close and not before.isspace():
+            # Adjacent italic and bold closers are scanned as one run.
+            if delimiter in opened or (delimiter == "***" and "*" in opened and "**" in opened):
+                return True
+        # An apparent operator cannot open emphasis, but can close an existing pair.
+        if multiplication is not None:
+            continue
+        can_open = in_word_bold or not (before.isalnum() or before == "_")
+        if can_open and not after.isspace():
+            opened.add(delimiter)
+    return False
+
+
 def read_script(script: str) -> ScriptText:
     """Validate the supported structure and return citation and speech projections."""
     if COMMENT_EDGE in script or COMMENT_BREAK in script:
@@ -101,7 +134,7 @@ def read_script(script: str) -> ScriptText:
 
     narration: list[str] = []
     narration_offset = 0
-    reference_boundaries: list[int] = []
+    item_boundaries: list[int] = []
     sources: list[str] = []
     has_sources = False
     block: str | None = None
@@ -135,9 +168,9 @@ def read_script(script: str) -> ScriptText:
             text = line.lstrip(" \t")
             if ATX_HEADING.match(text) or OTHER_BLOCK.match(text) or LIST_PREFIX.match(text):
                 raise ValueError(SECTION_ERROR)
-            # Each item starts a new reference scope even after its prefix is stripped.
+            # Inline markup cannot span sibling items after their prefixes are stripped.
             if not has_sources:
-                reference_boundaries.append(narration_offset)
+                item_boundaries.append(narration_offset)
             # Empty markers cannot make the next line a lazy list continuation.
             block = "list" if text.strip() else None
             list_indent = item.end() + 1
@@ -152,11 +185,13 @@ def read_script(script: str) -> ScriptText:
         raise ValueError(SECTION_ERROR)
 
     prose = "\n".join(narration)
-    reference_boundaries.append(len(prose))
+    item_boundaries.append(len(prose))
     start = 0
-    for end in reference_boundaries:
+    for end in item_boundaries:
         if REFERENCE_DEFINITION.search(prose, start, end):
             raise ValueError("Narration cannot contain Markdown reference definitions.")
+        if _has_emphasis(prose, start, end):
+            raise ValueError(PROSE_ERROR)
         start = end
     if ANGLE_MARKUP.search(prose):
         raise ValueError(PROSE_ERROR)
