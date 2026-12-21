@@ -7,25 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypedDict
 
-from style import PALETTES, checked_path, unique_object
+from scene_plan import timeline, unique_object
+from style import PALETTES, checked_path
 
 DRAWING_BYTES = 4096
 LIST_BYTES = 1024 * 1024
-
-
-class Timing(TypedDict):
-    caption: str
-    palette: str
-    frames: int
-    on: int
-    off: int
-
-
-class Scene(TypedDict):
-    id: str
-    data: Timing
 
 
 def compact(value: object) -> bytes:
@@ -55,57 +42,6 @@ def checked_layers(layers: object) -> list[list[str]]:
     return layers
 
 
-def milliseconds(stamp: str) -> int:
-    if not re.fullmatch(r"00:[0-5][0-9]:[0-5][0-9],[0-9]{3}", stamp):
-        raise ValueError(f"Invalid SRT time: {stamp}")
-    return int(stamp[3:5]) * 60000 + int(stamp[6:8]) * 1000 + int(stamp[9:])
-
-
-def frame(ms: int) -> int:
-    # First frame whose presentation time is at or after this absolute boundary.
-    return (ms * 30 + 999) // 1000
-
-
-def timeline(plan: bytes, subtitles: str) -> list[Scene]:
-    scenes = json.loads(plan, object_pairs_hook=unique_object)
-    cues = subtitles.removesuffix("\n").split("\n\n")
-    if not isinstance(scenes, list) or len(scenes) < 3 or len(cues) != len(scenes):
-        raise ValueError("Expected one SRT cue per planned scene and all three style samples.")
-    # Match the frozen plan.py sample positions independently of palette iteration order.
-    roles = {1: "hook", (len(scenes) + 1) // 2: "mechanism", len(scenes): "payoff"}
-    result: list[Scene] = []
-    previous = 0
-    for number, (scene, cue) in enumerate(zip(scenes, cues, strict=True), 1):
-        name = f"scene-{number:03}"
-        data = scene["data"]
-        start, end = data["start_ms"], data["end_ms"]
-        index, interval, caption = cue.split("\n", 2)
-        onset, offset = map(milliseconds, interval.split(" --> "))
-        if (
-            scene["id"] != name
-            or index != str(number)
-            or not caption.strip()
-            or caption != data["caption"]
-            or type(start) is not int
-            or type(end) is not int
-            or start != previous
-            or not start <= onset < offset <= end
-            or frame(onset) == frame(offset)
-        ):
-            raise ValueError(f"{name}: inconsistent scene or SRT cue with no visible frame.")
-        previous = end
-        first = frame(start)
-        timing = Timing(
-            caption=caption,
-            palette=roles[min(roles, key=lambda n: abs(n - number))],
-            frames=frame(end) - first,
-            on=frame(onset) - first,
-            off=frame(offset) - first,
-        )
-        result.append(Scene(id=name, data=timing))
-    return result
-
-
 def prepare(inputs: dict[str, str], staging: Path, format_args: list[str]) -> None:
     boards = {role: Path(inputs.pop(role)) for role in PALETTES}
     # Compare the exact board recipe, never import or execute an edited SVG.
@@ -133,9 +69,7 @@ def prepare(inputs: dict[str, str], staging: Path, format_args: list[str]) -> No
                     f"{role}.svg differs from the style samples. Back up and move the edited SVG aside, "
                     "run reel tick to regenerate it, then inspect and approve the new style revision."
                 )
-        items = timeline(
-            snapshots["scene-list"].read_bytes(), snapshots["subtitles"].read_text(encoding="utf-8")
-        )
+        items = timeline(snapshots["scene-list"].read_bytes(), snapshots["subtitles"].read_bytes())
     metadata = compact(items)
     if len(metadata) + len(items) * (len(b',"layers":') + DRAWING_BYTES) > LIST_BYTES:
         raise ValueError("Scene list with 4096 bytes reserved per drawing exceeds 1 MiB. Use fewer scenes.")

@@ -11,7 +11,13 @@ import pytest
 import yaml
 from test_final_speech import ffmpeg
 from test_science_shorts import NARRATION, SCRIPT, WIDE, add_take
-from test_short_scenes import SceneAdapter, decode, invoke
+from test_short_scenes import (
+    SceneAdapter,
+    assert_invalid_plan_blocks_style,
+    assert_rendered_style_captions,
+    decode,
+    invoke,
+)
 from test_video_review import defect
 
 from reel.agents import AGENT_ADAPTERS
@@ -193,12 +199,7 @@ def test_wide_caption_fits_the_approved_landscape_card(long_video, tmp_path, mon
     assert 700 < float(width[1]) <= 776
 
 
-def test_long_recovers_one_clip_then_repairs_one_drawing_before_g3(long_video, tmp_path, monkeypatch):
-    video, adapter = long_video
-    root = video.parents[1]
-    artifacts = video / "artifacts"
-    pin_test_recording(video, tmp_path, 180)
-    speech_runtime(tmp_path, monkeypatch)
+def mock_long_raster(tmp_path, monkeypatch):
     if sys.platform != "darwin":
         raster = tmp_path / "osascript"
         raster.write_text(
@@ -211,6 +212,26 @@ def test_long_recovers_one_clip_then_repairs_one_drawing_before_g3(long_video, t
             "cp off.png on.png\n"
         )
         raster.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+
+def test_long_invalid_plan_blocks_style(long_video, tmp_path, monkeypatch):
+    video, adapter = long_video
+    pin_test_recording(video, tmp_path, 180)
+    speech_runtime(tmp_path, monkeypatch)
+    mock_long_raster(tmp_path, monkeypatch)
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    assert_invalid_plan_blocks_style(video)
+    assert not adapter.drawn
+
+
+def test_long_recovers_one_clip_then_repairs_one_drawing_before_g3(long_video, tmp_path, monkeypatch):
+    video, adapter = long_video
+    root = video.parents[1]
+    artifacts = video / "artifacts"
+    pin_test_recording(video, tmp_path, 180)
+    speech_runtime(tmp_path, monkeypatch)
+    mock_long_raster(tmp_path, monkeypatch)
     encoder = shutil.which("ffmpeg")
     wrapper = tmp_path / "ffmpeg"
     log = tmp_path / "encodes"
@@ -248,6 +269,7 @@ os.execv({encoder!r}, [{encoder!r}, *sys.argv[1:]])
     shown = invoke("gate", "show", video.name, "g3")
     assert "long-final:" in shown
     assert "Cross-review: clear" in shown
+    assert_rendered_style_captions(artifacts)
     final = artifacts / "final/final.mp4"
     probe = json.loads(
         subprocess.check_output(

@@ -1,10 +1,12 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from collections import Counter
 from hashlib import sha256
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -190,6 +192,58 @@ def scenes(channel, tmp_path, monkeypatch, request):
     return video, adapter, pack
 
 
+def assert_invalid_plan_blocks_style(video):
+    plan = video / "artifacts/plan"
+    original = {name: (plan / name).read_bytes() for name in ("beats.json", "scenes.json", "captions.srt")}
+
+    def change_hook(caption):
+        beats = json.loads(original["beats.json"])
+        scenes = json.loads(original["scenes.json"])
+        subtitles = original["captions.srt"].decode().replace(beats["hook"], caption, 1)
+        beats["hook"] = caption
+        scenes[0]["data"]["caption"] = caption
+        return {"beats.json": json.dumps(beats), "scenes.json": json.dumps(scenes), "captions.srt": subtitles}
+
+    changed = change_hook("A different hook")
+    for updates, message in (
+        ({"beats.json": changed["beats.json"]}, "beats.json: hook does not match scene-001"),
+        ({"scenes.json": changed["scenes.json"]}, "scene-001: inconsistent scene or SRT cue"),
+        ({"captions.srt": changed["captions.srt"]}, "scene-001: inconsistent scene or SRT cue"),
+        (
+            change_hook("Nước\u0085đá"),
+            "Expected one or two nonempty caption lines without control characters.",
+        ),
+        (change_hook("Nước\ufffeđá"), "Caption contains a character not allowed in SVG."),
+        (change_hook("Nước\uffffđá"), "Caption contains a character not allowed in SVG."),
+    ):
+        for filename, contents in updates.items():
+            (plan / filename).write_text(contents, encoding="utf-8")
+        failed = invoke("tick", video.name, success=False)
+        assert "Stage 'style' failed" in failed
+        assert message in failed
+        assert "style (style): waiting" not in invoke("status", video.name)
+
+        for filename in updates:
+            (plan / filename).write_bytes(original[filename])
+        assert "Waiting for gate 'style'" in invoke("tick", video.name)
+
+
+def assert_rendered_style_captions(artifacts):
+    expected = ("Vì sao ly lạnh bị ướt?", "Hơi nước trong\nkhông khí gặp lạnh.", "Nước ngưng tụ\nthành giọt.")
+    subtitles = (artifacts / "plan/captions.srt").read_text().strip().split("\n\n")
+    items = json.loads((artifacts / "collect-scenes/render.json").read_bytes())
+    for i, (role, caption) in enumerate(zip(("hook", "mechanism", "payoff"), expected, strict=True)):
+        svg = (artifacts / f"style/{role}.svg").read_text(encoding="utf-8")
+        preview = "\n".join(map(unescape, re.findall(r"<text\b[^>]*>([^<]*)</text>", svg)))
+        assert preview == subtitles[i].split("\n", 2)[2] == items[i]["data"]["caption"] == caption
+
+
+def test_short_invalid_plan_blocks_style(scenes):
+    video, adapter, _ = scenes
+    assert_invalid_plan_blocks_style(video)
+    assert not adapter.drawn
+
+
 def approve_style(video):
     revision = show_gate(video.parents[1], video.name, "style").revision
     invoke("approve", video.name, "style", revision)
@@ -222,6 +276,7 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert "Waiting for gate 'g3'" in invoke("tick", video.name)
     assert "Cross-review: clear" in invoke("gate", "show", video.name, "g3")
     artifacts = video / "artifacts"
+    assert_rendered_style_captions(artifacts)
     final = artifacts / "final/final.mp4"
     pixels = decode(final, "-vf", "crop=2:2:540:790")
     assert len(pixels) == 180 * 12
@@ -595,6 +650,8 @@ def decode(path, *filters):
         ("caption", "Nước\n ", "caption"),
         ("caption", "Nước\tđá", "caption"),
         ("caption", "Nước\u0085đá", "caption"),
+        ("caption", "Nước\ufffeđá", "not allowed in SVG"),
+        ("caption", "Nước\uffffđá", "not allowed in SVG"),
         ("layers", [], "1–160"),
         ("layers", [["#ff0000", "M 0 0 L 10 10 Z"]] * 161, "1–160"),
         ("layers", [["#zzzzzz", "M 0 0 L 10 10 Z"]], "#RRGGBB"),
@@ -612,7 +669,7 @@ def test_invalid_render_item_never_reaches_raster(channel, tmp_path, monkeypatch
         "frames": 3,
         "on": 0,
         "off": 3,
-        "layers": [["#abcdef", "M 0 0 L 10 10 Z"]],
+        "layers": [["#abcdef", "M 0 0 L 10 10 L 0 10 Z"]],
     }
     if field == "duplicate":
         payload = '{"caption":"other",' + json.dumps(data)[1:]
@@ -805,14 +862,15 @@ def test_second_clip_recovers_without_repeating_first(scenes, attempts, fault, m
 
 
 @pytest.mark.parametrize(
-    ("count", "first_cue", "message"),
+    ("count", "first_cue", "stage", "message"),
     [
-        (3, "00:00:00,001 --> 00:00:00,002", "no visible frame"),
-        (3, "00:00:00,001 --> 00:00:01,001", "inconsistent scene"),
-        (256, "00:00:00,000 --> 00:00:00,100", "exceeds 1 MiB"),
+        (3, "00:00:00,001 --> 00:00:00,002\nNước", "style", "no visible frame"),
+        (3, "00:00:00,001 --> 00:00:01,001\nNước", "style", "inconsistent scene"),
+        (3, "00:00:00,000 --> 00:00:00,100\nKhác", "style", "inconsistent scene"),
+        (256, "00:00:00,000 --> 00:00:00,100\nNước", "prepare-scenes", "exceeds 1 MiB"),
     ],
 )
-def test_preflight_blocks_invalid_timing_and_uncollectable_plans(scenes, count, first_cue, message):
+def test_preflight_blocks_invalid_timing_and_uncollectable_plans(scenes, count, first_cue, stage, message):
     video, adapter, pack = scenes
     # Replace only the test channel's plan output, before style binds it to the new revision.
     items = []
@@ -822,16 +880,21 @@ def test_preflight_blocks_invalid_timing_and_uncollectable_plans(scenes, count, 
         data = {"start_ms": start, "end_ms": start + 100, "caption": "Nước"}
         items.append({"id": f"scene-{index + 1:03}", "data": data})
         stamps = [f"00:00:{ms // 1000:02},{ms % 1000:03}" for ms in (start, start + 100)]
-        interval = " --> ".join(stamps) if index else first_cue
-        cues.append(f"{index + 1}\n{interval}\nNước\n")
+        caption = f"{' --> '.join(stamps)}\nNước" if index else first_cue
+        cues.append(f"{index + 1}\n{caption}\n")
     srt = "\n".join(cues)
+    beats = dict.fromkeys(("hook", "mechanism", "payoff"), "Nước")
     with (pack / "plan.py").open("a") as script:
         script.write(
             "\nstage = Path(os.environ['REEL_STAGING'])\n"
             f"(stage / 'scenes.json').write_text({json.dumps(items)!r})\n"
             f"(stage / 'captions.srt').write_text({srt!r})\n"
+            f"(stage / 'beats.json').write_text({json.dumps(beats)!r})\n"
         )
-    assert "Waiting for gate 'style'" in invoke("tick", video.name)
-    approve_style(video)
-    assert message in invoke("tick", video.name, success=False)
+    if stage == "prepare-scenes":
+        assert "Waiting for gate 'style'" in invoke("tick", video.name)
+        approve_style(video)
+    failed = invoke("tick", video.name, success=False)
+    assert f"Stage '{stage}' failed" in failed
+    assert message in failed
     assert not adapter.drawn

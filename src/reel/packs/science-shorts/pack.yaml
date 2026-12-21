@@ -64,7 +64,7 @@ pipelines:
       - id: style
         executor: command
         command: [python3, -B, style.py]
-        uses: [style.py, voice.py, video_format.py, raster.js]
+        uses: [style.py, scene_plan.py, voice.py, video_format.py, raster.js]
         params: [recording_sha256]
         needs: [art, beats, voice, subtitles, scene-list, alignment, script]
         gate: style
@@ -75,7 +75,7 @@ pipelines:
       - id: prepare-scenes
         executor: command
         command: [python3, -B, scenes.py, prepare]
-        uses: [scenes.py, style.py, voice.py, video_format.py, raster.js]
+        uses: [scenes.py, style.py, scene_plan.py, voice.py, video_format.py, raster.js]
         params: [recording_sha256]
         needs: [hook, mechanism, payoff, art, beats, voice, subtitles, scene-list, alignment, script]
         produces:
@@ -96,7 +96,7 @@ pipelines:
       - id: collect-scenes
         executor: command
         command: [python3, -B, scenes.py, collect]
-        uses: [scenes.py, style.py, voice.py, video_format.py]
+        uses: [scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
         needs: [timing]
         needs_collections: [drawing]
         produces:
@@ -104,7 +104,7 @@ pipelines:
       - id: render
         executor: command
         command: [python3, -B, render.py]
-        uses: [render.py, raster.js, scenes.py, style.py, voice.py, video_format.py]
+        uses: [render.py, raster.js, scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
         foreach: {artifact: render-list, format: json}
         produces:
           clip: {path: clip.mp4, media: true}
@@ -204,7 +204,7 @@ pipelines:
       - id: style
         executor: command
         command: [python3, -B, style.py, --long]
-        uses: [style.py, voice.py, video_format.py, long_format.py, raster.js]
+        uses: [style.py, scene_plan.py, voice.py, video_format.py, long_format.py, raster.js]
         params: [recording_sha256]
         needs: [art, beats, voice, subtitles, scene-list, alignment, script]
         gate: style
@@ -215,7 +215,7 @@ pipelines:
       - id: prepare-scenes
         executor: command
         command: [python3, -B, scenes.py, prepare, --long]
-        uses: [scenes.py, style.py, voice.py, video_format.py, long_format.py, raster.js]
+        uses: [scenes.py, style.py, scene_plan.py, voice.py, video_format.py, long_format.py, raster.js]
         params: [recording_sha256]
         needs: [hook, mechanism, payoff, art, beats, voice, subtitles, scene-list, alignment, script]
         produces:
@@ -236,7 +236,7 @@ pipelines:
       - id: collect-scenes
         executor: command
         command: [python3, -B, scenes.py, collect]
-        uses: [scenes.py, style.py, voice.py, video_format.py]
+        uses: [scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
         needs: [timing]
         needs_collections: [drawing]
         produces:
@@ -244,7 +244,7 @@ pipelines:
       - id: render
         executor: command
         command: [python3, -B, render.py, --long]
-        uses: [render.py, raster.js, scenes.py, style.py, voice.py, video_format.py, long_format.py]
+        uses: [render.py, raster.js, scenes.py, style.py, scene_plan.py, voice.py, video_format.py, long_format.py]
         foreach: {artifact: render-list, format: json}
         produces:
           clip: {path: clip.mp4, media: true}
@@ -288,11 +288,11 @@ checks:
   art-shapes:
     artifact: art
     command: [python3, -B, style.py, check]
-    uses: [style.py, voice.py, video_format.py]
+    uses: [style.py, scene_plan.py, voice.py, video_format.py]
   scene-drawing:
     artifact: drawing
     command: [python3, -B, scenes.py, check]
-    uses: [scenes.py, style.py, voice.py, video_format.py]
+    uses: [scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
   final-format:
     artifact: final
     builtin: {kind: format, format: mp4}

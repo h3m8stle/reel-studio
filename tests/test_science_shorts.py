@@ -1244,13 +1244,24 @@ def test_wide_caption_fits_the_approved_portrait_card(channel, short_video, tmp_
     assert float(width[1]) == pytest.approx(893, abs=2)
 
 
-@pytest.mark.parametrize("changed", ["art", "beats"])
+@pytest.mark.parametrize("changed", ["art", "beats", "scene-list", "subtitles"])
 def test_style_metadata_describes_the_bytes_rendered(channel, short_video, tmp_path, changed):
     _, adapter = short_video
     beats = {"hook": "Original caption", "mechanism": "Middle", "payoff": "End"}
+    # With four scenes, mechanism samples the earlier middle scene; scene 3 is not sampled.
+    captions = ("Original caption", "Middle", "Not sampled", "End")
+    scenes = [
+        {"id": f"scene-{i + 1:03}", "data": {"start_ms": i * 1000, "end_ms": (i + 1) * 1000, "caption": text}}
+        for i, text in enumerate(captions)
+    ]
+    subtitles = "\n".join(
+        f"{i + 1}\n00:00:0{i},000 --> 00:00:0{i + 1},000\n{text}\n" for i, text in enumerate(captions)
+    )
     originals = {
         "art": json.dumps(adapter.art).encode(),
         "beats": json.dumps(beats).encode(),
+        "scene-list": json.dumps(scenes).encode(),
+        "subtitles": subtitles.encode(),
         "voice": b"take",
     }
     paths = {name: tmp_path / name for name in originals}
@@ -1259,11 +1270,11 @@ def test_style_metadata_describes_the_bytes_rendered(channel, short_video, tmp_p
 
     if changed == "art":
         adapter.art["hook"][0][0] = "#123abc"
-        alternate = adapter.art
+        replacement = json.dumps(adapter.art).encode()
+    elif changed == "subtitles":
+        replacement = originals[changed].replace(b"\n", b"\r\n")
     else:
-        beats["hook"] = "Alternate caption"
-        alternate = beats
-    replacement = b" \n" + json.dumps(alternate, indent=3).encode() + b"\n\n"
+        replacement = b" \n" + originals[changed] + b"\n\n"
     (tmp_path / "alternate").write_bytes(replacement)
     # Use distinct files: the saved descriptor still sees B after the pathname returns to A.
     wrapper = tmp_path / "render.py"
