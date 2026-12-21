@@ -1598,6 +1598,14 @@ Hơi nước ngưng tụ. [C1]
         ("<!-- ghi chú\nnhiều dòng --> [C1]", "Narration must contain spoken text, not just claim markers."),
         ("1) [C1]", "Narration must contain spoken text, not just claim markers."),
         ("[note]: /draft\n\n[C1]", "Narration cannot contain Markdown reference definitions."),
+        (
+            "Water condenses on [cold glass]. [C1]\n\n[cold\nglass]: https://example.org/diagram",
+            "Narration cannot contain Markdown reference definitions.",
+        ),
+        (
+            "Water condenses on [cold glass]. [C1]\n\n- [cold\n  glass]: https://example.org/diagram",
+            "Narration cannot contain Markdown reference definitions.",
+        ),
         ("```\nHơi nước ngưng tụ. [C1]", "Expected exactly two sections: '## Narration' and '## Sources'."),
         ("<br> [C1]", "Narration must be plain text with claim markers, not HTML or inline Markdown."),
         (
@@ -1635,6 +1643,10 @@ Hơi nước ngưng tụ. [C1]
         ),
         (
             "[](https://example.org/diagram) [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "![A [diagram]](https://example.org/diagram) [C1]",
             "Narration must be plain text with claim markers, not HTML or inline Markdown.",
         ),
         (
@@ -1681,6 +1693,8 @@ Hơi nước ngưng tụ. [C1]
         "multiline-comment-only",
         "list-label-only",
         "reference-only",
+        "multiline-reference",
+        "multiline-reference-in-list-item",
         "fenced-sources",
         "html-only",
         "standalone-tag-with-bare-attribute",
@@ -1693,6 +1707,7 @@ Hơi nước ngưng tụ. [C1]
         "unclosed-html-block",
         "empty-alt-image",
         "empty-label-link",
+        "nested-image-label",
         "marker-on-line-after-comment",
         "comment-separated-number",
         "level-one-heading",
@@ -1757,6 +1772,8 @@ def test_science_scripts_cannot_use_commented_sections_or_markers(
         "Khi p<q, nước [lỏng] vẫn chuyển động — đúng không? [C1]",
         "Khi p<q, còn r>s. [C1]",
         "Ta có p<q và r>s. [C1]",
+        "Values lie in (0,1]. [C1]",
+        "- [ marks an included left endpoint.\n- ]: this is the corresponding right-end mark. [C1]",
     ],
     ids=[
         "plain",
@@ -1771,6 +1788,8 @@ def test_science_scripts_cannot_use_commented_sections_or_markers(
         "compact-comparison",
         "paired-compact-comparisons",
         "ambiguous-tag-comparisons",
+        "half-open-interval",
+        "literal-brackets-in-sibling-items",
     ],
 )
 def test_science_scripts_allow_more_than_one_source_for_a_claim(channel, script_video, narration):
