@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 from typing import TypedDict
 
 from audio_snapshot import snapshot
-from check_citations import CLAIM
 from final_audio import decode_final
 from plan import ENCLOSURES, NUMBER_WORDS, PUNCTUATION, MatchingText, matching_tokens, quantity_matches
+from script_text import read_script
 from video_format import VideoFormat, video_format
 
 # Only protects the following unit's case. These are not new numeric equivalences.
@@ -72,22 +72,6 @@ class Heard(TypedDict):
     text: str
 
 
-def narration(script: str) -> list[str]:
-    heading = "## Narration\n"
-    body, separator, _ = script.strip().partition("\n## Sources\n")
-    if (
-        not body.startswith(heading)
-        or not separator
-        or script.count(heading) != 1
-        or script.count("## Sources\n") != 1
-    ):
-        raise ValueError("Missing or ambiguous G2 narration boundaries.")
-    words = CLAIM.sub(" ", body.removeprefix(heading)).split()
-    if not words:
-        raise ValueError("Empty G2 narration.")
-    return words
-
-
 def prose(word: str, after_number: bool) -> str:
     # Never erase signs, embedded separators, unit prefixes or Vietnamese tones.
     token = word.rstrip(PUNCTUATION)
@@ -137,7 +121,10 @@ def compare(expected: list[str], heard: list[str]) -> None:
 
 
 def verify_words(script: str, raw: str, duration_ms: int) -> list[Heard]:
-    expected = narration(script)
+    try:
+        expected = read_script(script).spoken.split()
+    except ValueError as error:
+        raise ValueError(f"G2 narration: {error}") from error
     rows: object = json.loads(raw)
     if not isinstance(rows, list) or not rows:
         raise ValueError("No verified speech from final audio.")

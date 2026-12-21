@@ -15,7 +15,7 @@ from textwrap import wrap
 from typing import NamedTuple
 from unicodedata import normalize
 
-from check_citations import CLAIM
+from script_text import read_script
 from voice import verify_recording
 
 
@@ -355,10 +355,13 @@ def plan() -> None:
     inputs = json.loads(os.environ["REEL_INPUTS"])
     stage = Path(os.environ["REEL_STAGING"])
     script = Path(inputs["script"]).read_text(encoding="utf-8")
-    narration = script.partition("## Narration\n")[2].partition("\n## Sources\n")[0]
-    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", narration):
-        sys.exit("Narration contains characters that cannot be displayed in SVG captions.")
-    words = CLAIM.sub("", narration).split()
+    try:
+        spoken = read_script(script).spoken
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", spoken):
+            raise ValueError("Narration contains characters that cannot be displayed in SVG captions.")
+        words = spoken.split()
+    except ValueError as error:
+        sys.exit(str(error))
     # The owner may replace the official take while Whisper loads. Decode only the verified bytes.
     with TemporaryFile(dir=stage, buffering=0) as recording:
         with Path(inputs["voice"]).open("rb") as source:

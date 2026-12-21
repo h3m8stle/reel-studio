@@ -109,20 +109,22 @@ def test_upgrade_g2_only_short_rollback_then_add_recording_without_reopening_g2(
         "script.md",
         "severities.yaml",
     )
-    frozen_prompts = Path(__file__).parent / "fixtures/science-shorts-g2"
+    frozen_pack = Path(__file__).parent / "fixtures/science-shorts-g2"
     for name in names:
-        frozen = frozen_prompts / name
+        frozen = frozen_pack / name
         if frozen.is_file():
-            # An append-only upgrade must retain the original prompt bytes.
+            # An append-only upgrade must retain the original G2 inputs.
             shutil.copyfile(frozen, pack / name)
         shutil.copyfile(pack / name, original / name)
     digest = sha256(b"".join((original / name).read_bytes() for name in names))
     assert digest.hexdigest() == "f561025c1408014ed40af420fe83d594541ee62927cbb79c3427300bff696e5c"
     extended = tmp_path / "extended"
     pack.rename(extended)
-    shutil.copyfile(
-        Path(__file__).parents[1] / "src/reel/packs/science-shorts/pack.yaml", extended / "pack.yaml"
-    )
+    current_manifest = Path(__file__).parents[1] / "src/reel/packs/science-shorts/pack.yaml"
+    extended_manifest = yaml.safe_load(current_manifest.read_bytes())
+    original_manifest = yaml.safe_load((original / "pack.yaml").read_bytes())
+    extended_manifest["checks"]["script-citations"] = original_manifest["checks"]["script-citations"]
+    (extended / "pack.yaml").write_text(yaml.safe_dump(extended_manifest))
     original.rename(pack)
     video = channel / "videos/cold-glass"
     (video / "video.yaml").write_text("pipeline: science-shorts.short\n")

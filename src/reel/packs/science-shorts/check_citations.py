@@ -7,10 +7,10 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
-CLAIM = re.compile(r"\[(C[1-9][0-9]*)\]")
-CLAIM_BOUNDARY = re.compile(
-    rf"(?P<marker>{CLAIM.pattern})|(?<=[.!?])['\"’”)]*[ \t]+(?![ \t]|{CLAIM.pattern})"
-)
+from script_text import CLAIM, read_script
+
+# Unicode whitespace includes the gap that masks an inline HTML comment.
+CLAIM_BOUNDARY = re.compile(rf"(?P<marker>{CLAIM.pattern})|(?<=[.!?])['\"’”)]*\s+(?!\s|{CLAIM.pattern})")
 DIGIT = re.compile(r"\d")
 SOURCE = re.compile(r"- \[(C[1-9][0-9]*)\] \[([^\]\n]+)\]\((https?://[^\s()]+)\) — (.+)")
 
@@ -30,9 +30,8 @@ def check_numeric_claims(narration: str) -> None:
 
 
 def check_script(script: str) -> None:
-    narration, separator, sources = script.strip().partition("\n## Sources\n")
-    if not narration.startswith("## Narration\n") or not separator:
-        raise ValueError("Expected '## Narration' and '## Sources' sections.")
+    text = read_script(script)
+    narration = text.citation_text
 
     claim_counts = Counter(CLAIM.findall(narration))
     if not claim_counts:
@@ -41,10 +40,10 @@ def check_script(script: str) -> None:
     if repeated:
         raise ValueError(f"Repeated narration claim IDs: {', '.join(repeated)}.")
     claims = set(claim_counts)
-    check_numeric_claims(narration.removeprefix("## Narration\n"))
+    check_numeric_claims(narration)
 
     cited = set()
-    for line in sources.strip().splitlines():
+    for line in text.sources.strip().splitlines():
         if not line.strip():
             continue
         match = SOURCE.fullmatch(line)
