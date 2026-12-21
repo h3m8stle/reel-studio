@@ -1597,6 +1597,38 @@ Hơi nước ngưng tụ. [C1]
         ("<!-- ghi chú --> [C1]", "Narration must contain spoken text, not just claim markers."),
         ("<!-- ghi chú\nnhiều dòng --> [C1]", "Narration must contain spoken text, not just claim markers."),
         ("1) [C1]", "Narration must contain spoken text, not just claim markers."),
+        (
+            "**word** here. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "The glass is cold**er** now. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "The water is **cold**er now. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "The glass is **very *cold*** now. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "_word_ here. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "*word* here. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "The measured value is *3*(2) volts. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
+        (
+            "__two\nwords__ here. [C1]",
+            "Narration must be plain text with claim markers, not HTML or inline Markdown.",
+        ),
         ("[note]: /draft\n\n[C1]", "Narration cannot contain Markdown reference definitions."),
         (
             "Water condenses on [cold glass]. [C1]\n\n[cold\nglass]: https://example.org/diagram",
@@ -1692,6 +1724,14 @@ Hơi nước ngưng tụ. [C1]
         "comment-only",
         "multiline-comment-only",
         "list-label-only",
+        "double-asterisk-emphasis",
+        "in-word-bold",
+        "bold-before-word-suffix",
+        "nested-emphasis-combined-closer",
+        "underscore-emphasis",
+        "asterisk-emphasis",
+        "numeric-emphasis-before-parentheses",
+        "wrapped-double-underscore-emphasis",
         "reference-only",
         "multiline-reference",
         "multiline-reference-in-list-item",
@@ -1774,6 +1814,9 @@ def test_science_scripts_cannot_use_commented_sections_or_markers(
         "Ta có p<q và r>s. [C1]",
         "Values lie in (0,1]. [C1]",
         "- [ marks an included left endpoint.\n- ]: this is the corresponding right-end mark. [C1]",
+        "- The expression 5 * 3 is a product. [C1]\n- The example identifier is snake_case.",
+        "The product is 5 *(-3)*(-2). [C1]",
+        "The product is 5 *(0.5)*(-2). [C1]",
     ],
     ids=[
         "plain",
@@ -1790,6 +1833,9 @@ def test_science_scripts_cannot_use_commented_sections_or_markers(
         "ambiguous-tag-comparisons",
         "half-open-interval",
         "literal-brackets-in-sibling-items",
+        "literal-asterisk-and-underscore",
+        "literal-parenthesized-product",
+        "literal-parenthesized-decimal-product",
     ],
 )
 def test_science_scripts_allow_more_than_one_source_for_a_claim(channel, script_video, narration):
