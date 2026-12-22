@@ -334,6 +334,7 @@ class ShortAdapter:
         self.audience_brief: str | None = None
         self.art_directory = False
         self.duplicate_hook = False
+        self.draft_depictions = {}
         self.art = {
             name: [["#ffcc55", f"M 100 100 L 900 100 L 500 {height} Z"]]
             for name, height in (("hook", 700), ("mechanism", 800), ("payoff", 900))
@@ -359,6 +360,17 @@ class ShortAdapter:
                 assert Path(context["inputs"]["script"]).read_text() == self.script
                 assert Path(context["inputs"]["research"]).read_text().startswith("Research:")
                 (work / "review.json").write_text(json.dumps({"defects": self.script_review_defects}))
+            case "storyboard":
+                scenes = json.loads(Path(context["inputs"]["scene-list"]).read_bytes())
+                intent = {
+                    scene["id"]: {
+                        "depiction": self.draft_depictions.get(scene["id"], f"Draft image for {scene['id']}"),
+                        "focus": "",
+                        "takeaway": f"Explain {scene['id']}",
+                    }
+                    for scene in scenes
+                }
+                (work / "intent.json").write_text(json.dumps(intent))
             case "illustrate":
                 if self.art_directory:
                     (work / "art.json").mkdir()
@@ -1229,7 +1241,13 @@ def test_style_binds_three_captioned_frames_to_the_exact_take(recorded_short, tm
         for name in ("sources", "script", "review-script"):
             assert state["stages"][name] == before["stages"][name]
     assert revisions[0] != revisions[1]
-    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script", "illustrate"]
+    assert [stage for stage, _ in adapter.calls] == [
+        "sources",
+        "script",
+        "review-script",
+        "illustrate",
+        "storyboard",
+    ]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires AppKit text measurements")

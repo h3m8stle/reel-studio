@@ -29,6 +29,8 @@ class SceneAdapter(ShortAdapter):
     def __init__(self):
         super().__init__()
         self.drawn = []
+        self.draw_items = {}
+        self.directions = []
 
     def run(self, model, prompt, work, log, lock_fd, *, images=()):
         context = json.JSONDecoder().raw_decode(prompt.split("Stage context (JSON):\n", 1)[1])[0]
@@ -41,6 +43,8 @@ class SceneAdapter(ShortAdapter):
         item = json.loads(Path(context["item"]).read_bytes())
         assert model == "gpt-6.2-sol"
         self.drawn.append(item["id"])
+        self.draw_items[item["id"]] = item["data"]
+        self.directions.append(Path(context["inputs"]["scene-direction"]).read_text())
         color = {"Vì": "#ff0000", "Hơi": "#00ff00", "Nước": "#0000ff"}[item["data"]["caption"].split()[0]]
         if "Use a yellow image." in prompt:
             assert item["id"] == "scene-001"
@@ -151,7 +155,13 @@ def test_upgrade_g2_only_short_rollback_then_add_recording_without_reopening_g2(
     assert after["g1_revision"] == before["g1_revision"]
     assert after["gates"]["g2"] == before["gates"]["g2"]
     assert {name: after["stages"][name] for name in before["stages"]} == before["stages"]
-    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script", "illustrate"]
+    assert [stage for stage, _ in adapter.calls] == [
+        "sources",
+        "script",
+        "review-script",
+        "illustrate",
+        "storyboard",
+    ]
     assert "g2 (script): approved" in invoke("status", video.name)
     assert not (video / "artifacts/draw").exists()
 
@@ -159,6 +169,10 @@ def test_upgrade_g2_only_short_rollback_then_add_recording_without_reopening_g2(
 @pytest.fixture
 def scenes(channel, tmp_path, monkeypatch, request):
     adapter = SceneAdapter()
+    if getattr(request, "param", None) == "storyboard":
+        adapter.draft_depictions["scene-001"] = "Show liquid drops already on the outside of the glass."
+        adapter.draft_depictions["scene-002"] = "Show water leaking from inside the glass."
+        adapter.draft_depictions["scene-003"] = "Show drops forming on the outside wall."
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
     invoke("pack", "add", "science-shorts")
     pack = channel / "packs/science-shorts"
@@ -249,6 +263,64 @@ def test_short_invalid_plan_blocks_style(scenes):
 def approve_style(video):
     revision = show_gate(video.parents[1], video.name, "style").revision
     invoke("approve", video.name, "style", revision)
+
+
+@pytest.mark.parametrize("scenes", ["storyboard"], indirect=True)
+def test_style_storyboard_edits_only_the_matching_drawing(scenes):
+    video, adapter, _ = scenes
+    initial = invoke("gate", "show", video.name, "style")
+    assert "Depiction: Show water leaking from inside the glass." in initial
+    assert initial.index("## scene-001") < initial.index("## scene-002") < initial.index("## scene-003")
+    plan = video / "artifacts/plan"
+    before = [(plan / name).read_bytes() for name in ("scenes.json", "captions.srt")]
+    previous = show_gate(video.parents[1], video.name, "style").revision
+    config = video / "video.yaml"
+    settings = yaml.safe_load(config.read_bytes())
+    settings["params"]["art_direction"] = (
+        "Keep the silhouette plain.\n"
+        "scene-002 depiction: Show vapor from the air meeting the outside of the glass.\n"
+        "scene-002 focus: Highlight the outside wall, not water leaking through it."
+    )
+    config.write_text(yaml.safe_dump(settings))
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    assert not adapter.drawn
+    revised = invoke("gate", "show", video.name, "style")
+    assert "Depiction: Show vapor from the air meeting the outside of the glass." in revised
+    assert "Focus: Highlight the outside wall, not water leaking through it." in revised
+    invoke("approve", video.name, "style", previous, success=False)
+    approve_style(video)
+    invoke("tick", video.name)
+    assert (
+        adapter.draw_items["scene-001"]["depiction"]
+        == "Show liquid drops already on the outside of the glass."
+    )
+    assert adapter.draw_items["scene-002"]["depiction"] == (
+        "Show vapor from the air meeting the outside of the glass."
+    )
+    assert adapter.draw_items["scene-002"]["focus"] == (
+        "Highlight the outside wall, not water leaking through it."
+    )
+    assert adapter.draw_items["scene-003"]["focus"] == ""
+    assert adapter.draw_items["scene-003"]["depiction"] == "Show drops forming on the outside wall."
+    assert adapter.directions == ["Keep the silhouette plain."] * 3
+    assert [(plan / name).read_bytes() for name in ("scenes.json", "captions.srt")] == before
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        "scene-999 depiction: Unknown",
+        "scene-002 depiction: First\nscene-002 depiction: Second",
+    ],
+)
+def test_style_refuses_unknown_or_duplicate_storyboard_edits(scenes, edits):
+    video, adapter, _ = scenes
+    config = video / "video.yaml"
+    settings = yaml.safe_load(config.read_bytes())
+    settings["params"]["art_direction"] = edits
+    config.write_text(yaml.safe_dump(settings))
+    assert "Unknown scene or duplicate storyboard edit" in invoke("tick", video.name, success=False)
+    assert not adapter.drawn
 
 
 @pytest.mark.parametrize(

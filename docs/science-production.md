@@ -156,8 +156,8 @@ params:
 
 Run `reel tick cold-glass`, then `reel gate show cold-glass style`. Fix missing
 files or a wrong runtime before retrying: command failures use the retry budget.
-The gate lists the three stills. On macOS, open the matching take and full
-subtitles alongside them from the channel root:
+The gate shows the ordered storyboard and lists three style stills. On macOS,
+open the matching take and full subtitles from the channel root:
 
 ```sh
 open videos/cold-glass/artifacts/voice/voice.wav
@@ -181,6 +181,15 @@ Under `videos/cold-glass/artifacts/`:
   Open `style/hook.svg`, `style/mechanism.svg` and `style/payoff.svg` in a
   browser. Check the explanation, contrast and Vietnamese captions at phone size.
   The style revision covers the take and full timing plan as well as these frames.
+- Read the storyboard in `reel gate show cold-glass style --full-content`.
+  Check each depiction, focus and takeaway beside its caption and scene
+  time. The storyboard does not change the approved narration or timing.
+- To correct a scene before drawing, add a line such as
+  `scene-002 depiction: Show vapor meeting the outside wall of the glass.`
+  to the existing `art_direction` string in `video.yaml`. You can also edit
+  `focus` or `takeaway` this way. Keep general art direction on separate lines.
+  Tick again and inspect and approve the new style revision; a scene edit is
+  sent only to the matching drawing.
 - Reject the `style` revision with a note to record feedback. Before ticking
   again, put illustration corrections in `art_direction`, or replace the take
   and its digest for voice corrections. Rejection alone reruns the gated
