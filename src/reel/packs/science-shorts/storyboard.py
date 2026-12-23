@@ -59,10 +59,11 @@ def _apply_edits(intents: dict[str, Intent], direction: str) -> str:
     common = []
     seen = set()
     for line in direction.splitlines():
-        if not line.startswith("scene-"):
+        directive = line.lstrip()
+        if not directive.startswith("scene-"):
             common.append(line)
             continue
-        match = EDIT.fullmatch(line)
+        match = EDIT.fullmatch(directive)
         if not match:
             raise ValueError("Use 'scene-NNN depiction: text', 'focus' or 'takeaway' for scene edits.")
         scene, field, value = match.groups()

@@ -278,8 +278,8 @@ def test_style_storyboard_edits_only_the_matching_drawing(scenes):
     settings = yaml.safe_load(config.read_bytes())
     settings["params"]["art_direction"] = (
         "Keep the silhouette plain.\n"
-        "scene-002 depiction: Show vapor from the air meeting the outside of the glass.\n"
-        "scene-002 focus: Highlight the outside wall, not water leaking through it."
+        "  scene-002 depiction: Show vapor from the air meeting the outside of the glass.\n"
+        "  scene-002 focus: Highlight the outside wall, not water leaking through it."
     )
     config.write_text(yaml.safe_dump(settings))
     assert "Waiting for gate 'style'" in invoke("tick", video.name)
@@ -310,7 +310,7 @@ def test_style_storyboard_edits_only_the_matching_drawing(scenes):
     "edits",
     [
         "scene-999 depiction: Unknown",
-        "scene-002 depiction: First\nscene-002 depiction: Second",
+        "scene-002 depiction: First\n  scene-002 depiction: Second",
     ],
 )
 def test_style_refuses_unknown_or_duplicate_storyboard_edits(scenes, edits):
