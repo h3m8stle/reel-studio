@@ -318,6 +318,30 @@ def reject_foreach_reviews(stages: Iterable[Stage]) -> None:
             raise ReelError(f"{role} {stage.id!r} cannot use foreach or needs_collections.")
 
 
+def storyboard_draw_stage(stage: Stage, stages: Iterable[Stage]) -> AgentStage | None:
+    """A storyboard collects one ungated drawing stage and may reopen for its repairs."""
+    if (
+        stage.gate != "storyboard"
+        or not isinstance(stage, CommandStage)
+        or stage.foreach is not None
+        or stage.review is not None
+        or len(stage.needs_collections) != 1
+    ):
+        return None
+    drawing = stage.needs_collections[0]
+    return next(
+        (
+            candidate
+            for candidate in stages
+            if isinstance(candidate, AgentStage)
+            and candidate.foreach is not None
+            and candidate.gate is None
+            and drawing in candidate.produces
+        ),
+        None,
+    )
+
+
 def stage_dependencies(stage: Stage, producers: dict[str, str]) -> set[str]:
     names = [*stage.needs, *stage.needs_collections]
     if stage.foreach:
@@ -439,10 +463,16 @@ def validate_video_review(
     targets = reviewer.rubric.targets if reviewer.rubric else []
     if not targets or len(targets) != len(set(targets)):
         raise ReelError(f"Video reviewer {reviewer.id!r} must declare distinct repair targets.")
-    # A stage feeding an earlier gate cannot be repaired after its approval.
+    # A storyboard can reopen for its collected drawing only. All other gates
+    # still exclude every target feeding them.
     for name in order[: order.index(maker.id)]:
-        if stages[name].gate:
-            eligible -= ancestors(name, dependencies)
+        prior = stages[name]
+        if prior.gate:
+            protected = ancestors(name, dependencies)
+            drawing = storyboard_draw_stage(prior, stages.values())
+            if drawing is not None:
+                protected.discard(drawing.id)
+            eligible -= protected
     for target in targets:
         if target not in eligible:
             raise ReelError(f"Video reviewer {reviewer.id!r} has invalid repair target {target!r}.")

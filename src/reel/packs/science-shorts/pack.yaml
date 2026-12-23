@@ -1,7 +1,8 @@
 pipelines:
   short:
     stages:
-      - id: sources
+      - &short-sources
+        id: sources
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -10,7 +11,8 @@ pipelines:
         produces:
           research:
             path: research.md
-      - id: script
+      - &short-script
+        id: script
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -22,7 +24,8 @@ pipelines:
         produces:
           script:
             path: script.md
-      - id: review-script
+      - &short-review-script
+        id: review-script
         executor: agent
         agent: codex
         model: gpt-6.2-astra
@@ -33,7 +36,8 @@ pipelines:
         produces:
           review:
             path: review.json
-      - id: voice
+      - &short-voice
+        id: voice
         executor: command
         command: [python3, -B, voice.py]
         uses: [voice.py, video_format.py]
@@ -41,7 +45,8 @@ pipelines:
         params: [recording_sha256]
         produces:
           voice: {path: voice.wav, media: true}
-      - id: plan
+      - &short-plan
+        id: plan
         executor: command
         command: [python3, -B, plan.py]
         uses: [plan.py, transcribe.py, script_text.py, voice.py, video_format.py]
@@ -52,7 +57,8 @@ pipelines:
           scene-list: {path: scenes.json}
           beats: {path: beats.json}
           alignment: {path: alignment.json}
-      - id: illustrate
+      - &short-illustrate
+        id: illustrate
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -63,7 +69,8 @@ pipelines:
         produces:
           art: {path: art.json}
           storyboard-intent: {path: intent.json}
-      - id: style
+      - &short-style
+        id: style
         executor: command
         command: [python3, -B, storyboard.py, style]
         uses: [storyboard.py, scenes.py, style.py, scene_plan.py, voice.py, video_format.py, raster.js]
@@ -75,7 +82,8 @@ pipelines:
           mechanism: {path: mechanism.svg, media: true}
           payoff: {path: payoff.svg, media: true}
           storyboard: {path: storyboard.md, media: true}
-      - id: prepare-scenes
+      - &short-prepare-scenes
+        id: prepare-scenes
         executor: command
         command: [python3, -B, storyboard.py, prepare]
         uses: [storyboard.py, scenes.py, style.py, scene_plan.py, voice.py, video_format.py, raster.js]
@@ -88,7 +96,8 @@ pipelines:
           samples: {path: samples.json}
           scene-script: {path: context.md}
           scene-direction: {path: art-direction.txt}
-      - id: draw
+      - &short-draw
+        id: draw
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -106,14 +115,16 @@ pipelines:
         needs_collections: [drawing]
         produces:
           render-list: {path: render.json}
-      - id: render
+      - &short-render
+        id: render
         executor: command
         command: [python3, -B, render.py]
         uses: [render.py, raster.js, scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
         foreach: {artifact: render-list, format: json}
         produces:
           clip: {path: clip.mp4, media: true}
-      - id: final
+      - &short-final
+        id: final
         executor: command
         command: [python3, -B, assemble.py]
         uses: [assemble.py, final_audio.py, audio_snapshot.py, final_speech.py,
@@ -125,7 +136,8 @@ pipelines:
         review: [extract, judge]
         produces:
           final: {path: final.mp4, media: true}
-      - id: extract
+      - &short-extract
+        id: extract
         executor: command
         command: [python3, -B, final_speech.py]
         uses: [final_audio.py, audio_snapshot.py, final_speech.py,
@@ -134,7 +146,8 @@ pipelines:
         needs_collections: [clip]
         produces:
           evidence: {path: evidence, media: true}
-      - id: judge
+      - &short-judge
+        id: judge
         executor: agent
         agent: codex
         model: gpt-6.2-astra
@@ -146,7 +159,8 @@ pipelines:
           video-review: {path: review.json}
   long:
     stages:
-      - id: sources
+      - &long-sources
+        id: sources
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -155,7 +169,8 @@ pipelines:
         produces:
           research:
             path: research.md
-      - id: script
+      - &long-script
+        id: script
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -167,7 +182,8 @@ pipelines:
         produces:
           script:
             path: script.md
-      - id: review-script
+      - &long-review-script
+        id: review-script
         executor: agent
         agent: codex
         model: gpt-6.2-astra
@@ -178,7 +194,8 @@ pipelines:
         produces:
           review:
             path: review.json
-      - id: voice
+      - &long-voice
+        id: voice
         executor: command
         command: [python3, -B, voice.py, --long]
         uses: [voice.py, video_format.py, long_format.py]
@@ -186,7 +203,8 @@ pipelines:
         params: [recording_sha256]
         produces:
           voice: {path: voice.wav, media: true}
-      - id: plan
+      - &long-plan
+        id: plan
         executor: command
         command: [python3, -B, plan.py]
         uses: [plan.py, transcribe.py, script_text.py, voice.py, video_format.py]
@@ -197,7 +215,8 @@ pipelines:
           scene-list: {path: scenes.json}
           beats: {path: beats.json}
           alignment: {path: alignment.json}
-      - id: illustrate
+      - &long-illustrate
+        id: illustrate
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -206,7 +225,8 @@ pipelines:
         params: [art_direction]
         produces:
           art: {path: art.json}
-      - id: style
+      - &long-style
+        id: style
         executor: command
         command: [python3, -B, style.py, --long]
         uses: [style.py, scene_plan.py, voice.py, video_format.py, long_format.py, raster.js]
@@ -217,7 +237,8 @@ pipelines:
           hook: {path: hook.svg, media: true}
           mechanism: {path: mechanism.svg, media: true}
           payoff: {path: payoff.svg, media: true}
-      - id: prepare-scenes
+      - &long-prepare-scenes
+        id: prepare-scenes
         executor: command
         command: [python3, -B, scenes.py, prepare, --long]
         uses: [scenes.py, style.py, scene_plan.py, voice.py, video_format.py, long_format.py, raster.js]
@@ -228,7 +249,8 @@ pipelines:
           timing: {path: timing.json}
           samples: {path: samples.json}
           scene-script: {path: context.md}
-      - id: draw
+      - &long-draw
+        id: draw
         executor: agent
         agent: codex
         model: gpt-6.2-sol
@@ -246,14 +268,16 @@ pipelines:
         needs_collections: [drawing]
         produces:
           render-list: {path: render.json}
-      - id: render
+      - &long-render
+        id: render
         executor: command
         command: [python3, -B, render.py, --long]
         uses: [render.py, raster.js, scenes.py, style.py, scene_plan.py, voice.py, video_format.py, long_format.py]
         foreach: {artifact: render-list, format: json}
         produces:
           clip: {path: clip.mp4, media: true}
-      - id: final
+      - &long-final
+        id: final
         executor: command
         command: [python3, -B, assemble.py, --long]
         uses: [assemble.py, final_audio.py, audio_snapshot.py, final_speech.py, long_format.py,
@@ -265,7 +289,8 @@ pipelines:
         review: [extract, judge]
         produces:
           long-final: {path: final.mp4, media: true}
-      - id: extract
+      - &long-extract
+        id: extract
         executor: command
         command: [python3, -B, final_speech.py, --long]
         uses: [final_audio.py, audio_snapshot.py, final_speech.py, long_format.py,
@@ -274,7 +299,8 @@ pipelines:
         needs_collections: [clip]
         produces:
           evidence: {path: evidence, media: true}
-      - id: judge
+      - &long-judge
+        id: judge
         executor: agent
         agent: codex
         model: gpt-6.2-astra
@@ -284,6 +310,58 @@ pipelines:
         needs: [evidence]
         produces:
           video-review: {path: review.json}
+
+  # Opt-in variants share each stage except the collector, which gates its exact render list.
+  short-storyboard:
+    stages:
+      - *short-sources
+      - *short-script
+      - *short-review-script
+      - *short-voice
+      - *short-plan
+      - *short-illustrate
+      - *short-style
+      - *short-prepare-scenes
+      - *short-draw
+      - id: collect-scenes
+        executor: command
+        command: [python3, -B, storyboard_preview.py]
+        uses: [storyboard_preview.py, scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
+        needs: [timing]
+        needs_collections: [drawing]
+        gate: storyboard
+        produces:
+          render-list: {path: render.json}
+          storyboard-preview: {path: storyboard.html}
+      - *short-render
+      - *short-final
+      - *short-extract
+      - *short-judge
+  long-storyboard:
+    stages:
+      - *long-sources
+      - *long-script
+      - *long-review-script
+      - *long-voice
+      - *long-plan
+      - *long-illustrate
+      - *long-style
+      - *long-prepare-scenes
+      - *long-draw
+      - id: collect-scenes
+        executor: command
+        command: [python3, -B, storyboard_preview.py, --long]
+        uses: [storyboard_preview.py, scenes.py, style.py, scene_plan.py, voice.py, video_format.py, long_format.py]
+        needs: [timing]
+        needs_collections: [drawing]
+        gate: storyboard
+        produces:
+          render-list: {path: render.json}
+          storyboard-preview: {path: storyboard.html}
+      - *long-render
+      - *long-final
+      - *long-extract
+      - *long-judge
 
 checks:
   script-citations:

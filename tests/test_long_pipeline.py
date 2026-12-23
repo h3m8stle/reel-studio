@@ -140,10 +140,11 @@ def test_long_and_short_isolate_voice_import_and_staleness(long_video, tmp_path,
 
 class LongAdapter(SceneAdapter):
     reviews = 0
+    scaled_take = False
 
     def run(self, model, prompt, work, log, lock_fd, *, images=()):
-        if not images:
-            return super().run(model, prompt, work, log, lock_fd)
+        if not images or self.scaled_take:
+            return super().run(model, prompt, work, log, lock_fd, images=images)
         assert model == "gpt-6.2-astra"
         context = json.JSONDecoder().raw_decode(prompt.split("Stage context (JSON):\n", 1)[1])[0]
         assert set(context["inputs"]) == {"brief", "evidence"}

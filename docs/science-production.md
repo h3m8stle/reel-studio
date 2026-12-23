@@ -1,6 +1,8 @@
 # Produce a science Short or Long
 
-The bundled `science-shorts` pack contains two pipelines: `short` and `long`.
+The bundled `science-shorts` pack provides Short and Long pipelines. Choose
+`short` or `long` for the standard workflow, or opt in to a
+[scene-by-scene storyboard review](#review-every-scene-before-rendering).
 Use this guide to validate a wheel installation, draft a sourced script, and
 produce and review a Vietnamese video.
 
@@ -22,11 +24,12 @@ reel check
 ```
 
 Expect the version in the wheel filename and a valid channel. The channel's
-`packs/science-shorts/pack.yaml` declares both `short` and `long`.
+`packs/science-shorts/pack.yaml` declares `short`, `long`, `short-storyboard`,
+and `long-storyboard`.
 `reel check` validates declarations; it does not run stages or approve G1.
 Only run packs you trust: their commands run on your machine without a sandbox.
 
-Before approving G1, check that the pack fits your [channel](channels.md). Both bundled
+Before approving G1, check that the pack fits your [channel](channels.md). All bundled
 science pipelines use Vietnamese speech recognition for production. Choose
 a different pack if you need another narration language. Fill in
 `g1/positioning.yaml` with your actual positioning, including language and
@@ -269,3 +272,56 @@ Short. The same decoded speech comparison and independent review apply; inspect 
 numbered contact sheets, not just the first. Channel checks target artifact
 keys: use `artifact: long-final` for Long, not `artifact: final` (Short).
 Declare a check for each key if both formats need it.
+
+## Review every scene before rendering
+
+Opt in when creating a new video. The standard `science-shorts.short` and
+`science-shorts.long` pipelines are unchanged; updating a pack does not switch
+existing videos to storyboard review. Run the corresponding Short or Long
+workflow from the sections above, substituting one of these `reel new` commands:
+
+```sh
+reel new cold-glass --pipeline science-shorts.short-storyboard --brief brief.md
+reel new dew --pipeline science-shorts.long-storyboard --brief long-brief.md
+```
+
+The `style` gate still reviews three sample frames before drawing. Approve it
+and run `reel tick cold-glass` (or `dew`). Reel draws every scene and then waits
+at `storyboard`, before rendering any clips for that revision. From the
+channel root:
+
+```sh
+reel gate show cold-glass storyboard --no-content
+open videos/cold-glass/artifacts/collect-scenes/storyboard.html
+```
+
+Open the local HTML file in a browser (`open` on macOS). It shows every scene
+in render order, with its ID, artwork, caption and absolute scene and caption
+ranges from the 30 fps render timeline. Inspect whether the drawings explain
+the right ideas in order. This is a still preview, not the final caption
+typesetting, sound or playback. The revision binds both the preview and the
+render list; changes to scene order, timing, captions or artwork require new
+approval before rendering.
+
+If just one drawing needs correction, use the revision from `gate show` and
+the scene's ID in `draw[ID]`:
+
+```sh
+reel reject cold-glass storyboard REVISION_FROM_SHOW \
+  --item 'draw[scene-002]' --note 'Show vapor meeting the outside wall of the glass.'
+reel tick cold-glass
+```
+
+This schedules only that drawing for repair, not the other drawings or the
+approved script, recording, timing or style. Show the gate again and open the
+refreshed preview. Approve its current revision to allow rendering, then tick:
+
+```sh
+reel approve cold-glass storyboard REVISION_FROM_SHOW
+reel tick cold-glass
+```
+
+If the G3 reviewer later sends a drawing back for repair, the prior storyboard
+approval is archived. Reel stops before rendering the repaired revision; show
+the gate again, open the refreshed preview and approve its new revision before
+continuing. G3 still requires watching and listening to the finished MP4.

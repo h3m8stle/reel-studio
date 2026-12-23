@@ -169,8 +169,12 @@ clone; the approval of G3 is void in that case already.
 - A video reviewer's `rubric.targets` lists the stage IDs allowed to receive repairs.
   A defect's `target` is one of these IDs, with `[item-id]` required for a foreach
   stage. Targets can include the final maker and stages it depends on. Stages whose
-  outputs also determine a preceding gate's approval are ineligible. Each target
-  receives only its own blocking defects.
+  outputs also determine a preceding gate's approval are ineligible, except
+  for the ungated drawing directly collected by an opt-in `storyboard` gate.
+  In that case, scheduling the repair archives the storyboard approval in
+  the same state update. The selected drawings may run again, but rendering
+  waits for the owner to approve the newly collected revision. Other gates
+  still protect their inputs. Each target receives only its own blocking defects.
   When scene spans are supplied or a foreach repair target is declared, a frame
   defect must target the unique scene span covering the sampled timestamp (start
   inclusive, end exclusive), not an entire stage. If that scene cannot be

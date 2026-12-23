@@ -306,10 +306,14 @@ def approve(video: str, gate_id: str, revision: str, accept_defects: bool, reaso
 @click.argument("gate_id", metavar="GATE")
 @click.argument("revision")
 @click.option("--note", required=True, help="Feedback for the next stage attempt.")
-def reject(video: str, gate_id: str, revision: str, note: str) -> None:
+@click.option("--item", help="Reject a specific storyboard drawing, using stage[item].")
+def reject(video: str, gate_id: str, revision: str, note: str, item: str | None) -> None:
     """Return the waiting gate's stage for another attempt."""
-    decide_gate(find_channel(), video, gate_id, revision, show_warning, note=note)
-    click.echo(f"Rejected gate {gate_id!r}. Run reel tick to rerun its stage.")
+    decide_gate(find_channel(), video, gate_id, revision, show_warning, note=note, item=item)
+    if item is None:
+        click.echo(f"Rejected gate {gate_id!r}. Run reel tick to rerun its stage.")
+    else:
+        click.echo(f"Rejected {item!r} at gate {gate_id!r}. Run reel tick to redraw it.")
 
 
 def show_warning(message: str) -> None:
