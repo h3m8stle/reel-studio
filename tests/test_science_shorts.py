@@ -334,6 +334,7 @@ class ShortAdapter:
         self.audience_brief: str | None = None
         self.art_directory = False
         self.duplicate_hook = False
+        self.draft_depictions = {}
         self.art = {
             name: [["#ffcc55", f"M 100 100 L 900 100 L 500 {height} Z"]]
             for name, height in (("hook", 700), ("mechanism", 800), ("payoff", 900))
@@ -360,6 +361,19 @@ class ShortAdapter:
                 assert Path(context["inputs"]["research"]).read_text().startswith("Research:")
                 (work / "review.json").write_text(json.dumps({"defects": self.script_review_defects}))
             case "illustrate":
+                if plan := context["inputs"].get("scene-list"):
+                    scenes = json.loads(Path(plan).read_bytes())
+                    intent = {
+                        scene["id"]: {
+                            "depiction": self.draft_depictions.get(
+                                scene["id"], f"Draft image for {scene['id']}"
+                            ),
+                            "focus": "",
+                            "takeaway": f"Explain {scene['id']}",
+                        }
+                        for scene in scenes
+                    }
+                    (work / "intent.json").write_text(json.dumps(intent))
                 if self.art_directory:
                     (work / "art.json").mkdir()
                 else:

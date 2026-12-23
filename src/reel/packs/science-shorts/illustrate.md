@@ -1,9 +1,16 @@
+Read `storyboard.md` and write `intent.json` for every planned scene. Ignore
+scene-specific `art_direction` lines when drafting; the style compositor
+applies those edits by ID after this stage. Do not let a scene edit change
+draft intentions for other scenes.
+
 Draw three different original flat-vector illustrations for the Short's style review.
 Read the approved script for context. `beats` contains the exact captions sampled
 from the opening (`hook`), explanation (`mechanism`) and conclusion (`payoff`).
 Show what each beat means, not three variations on the same image. Follow the
-channel boundaries and `art_direction` parameter. Do not add claims, lettering,
-logos, references to files, external assets or code. Do not edit the script.
+channel boundaries and the general `art_direction` lines. Lines such as
+`scene-002 depiction: ...` are storyboard edits for the matching detailed scene,
+not directions for the style samples. Do not add claims, lettering, logos,
+references to files, external assets or code. Do not edit the script.
 
 Compose on a 1000 by 1000 square. Make the subject fill most of it, with a clear
 silhouette, depth from a shadow side, and a bright rim or small highlights. Use

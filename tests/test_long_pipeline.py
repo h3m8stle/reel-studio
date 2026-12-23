@@ -393,6 +393,14 @@ def test_final_requires_picture_through_the_voice(channel, tmp_path, pipeline, f
             produces=final["produces"],
         )
     ]
+    # Keep checks for the remaining graph, including the real final/G3 checks.
+    artifacts = {
+        artifact
+        for definition in pack["pipelines"].values()
+        for stage in definition["stages"]
+        for artifact in stage["produces"]
+    }
+    pack["checks"] = {name: check for name, check in pack["checks"].items() if check["artifact"] in artifacts}
     manifest.write_text(yaml.safe_dump(pack))
     brief = tmp_path / "brief.md"
     brief.write_text(f"Check picture coverage for a staged {pipeline}.")
