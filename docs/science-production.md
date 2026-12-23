@@ -187,8 +187,10 @@ Under `videos/cold-glass/artifacts/`:
 - To correct a scene before drawing, use a YAML literal block (`|`) for the
   existing `art_direction` string in `video.yaml`. Keep general art direction
   and each scene edit on separate lines. You can edit `depiction`, `focus` or
-  `takeaway`. Tick again and review the new style revision before approving;
-  the compositor applies each edit only to the matching drawing.
+  `takeaway`. Tick again: changing `art_direction` can regenerate the
+  illustrations and draft intent. Review the full new style revision before
+  approving. The compositor applies each explicit edit only to its matching
+  drawing.
 
   ```yaml
   art_direction: |
