@@ -360,18 +360,20 @@ class ShortAdapter:
                 assert Path(context["inputs"]["script"]).read_text() == self.script
                 assert Path(context["inputs"]["research"]).read_text().startswith("Research:")
                 (work / "review.json").write_text(json.dumps({"defects": self.script_review_defects}))
-            case "storyboard":
-                scenes = json.loads(Path(context["inputs"]["scene-list"]).read_bytes())
-                intent = {
-                    scene["id"]: {
-                        "depiction": self.draft_depictions.get(scene["id"], f"Draft image for {scene['id']}"),
-                        "focus": "",
-                        "takeaway": f"Explain {scene['id']}",
-                    }
-                    for scene in scenes
-                }
-                (work / "intent.json").write_text(json.dumps(intent))
             case "illustrate":
+                if plan := context["inputs"].get("scene-list"):
+                    scenes = json.loads(Path(plan).read_bytes())
+                    intent = {
+                        scene["id"]: {
+                            "depiction": self.draft_depictions.get(
+                                scene["id"], f"Draft image for {scene['id']}"
+                            ),
+                            "focus": "",
+                            "takeaway": f"Explain {scene['id']}",
+                        }
+                        for scene in scenes
+                    }
+                    (work / "intent.json").write_text(json.dumps(intent))
                 if self.art_directory:
                     (work / "art.json").mkdir()
                 else:
@@ -1241,13 +1243,7 @@ def test_style_binds_three_captioned_frames_to_the_exact_take(recorded_short, tm
         for name in ("sources", "script", "review-script"):
             assert state["stages"][name] == before["stages"][name]
     assert revisions[0] != revisions[1]
-    assert [stage for stage, _ in adapter.calls] == [
-        "sources",
-        "script",
-        "review-script",
-        "illustrate",
-        "storyboard",
-    ]
+    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script", "illustrate"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires AppKit text measurements")

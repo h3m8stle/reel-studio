@@ -14,6 +14,6 @@ Each value has exactly three fields, each one plain-text line up to 500 characte
 For a cold-glass explanation, distinguish water vapor in the surrounding air
 from visible liquid drops; place condensation on the outside surface. Do not
 imply that water in the glass leaks through it. Use this example only when it
-matches the script. Do not copy or change IDs, captions, or timing, and do not
-produce image files. If the plan cannot be illustrated faithfully, write
-`BLOCKED.md` instead.
+matches the script. Use the exact IDs as keys; do not include captions or
+timing fields. Do not produce separate image files for the draft. If the plan
+cannot be illustrated faithfully, write `BLOCKED.md` instead.

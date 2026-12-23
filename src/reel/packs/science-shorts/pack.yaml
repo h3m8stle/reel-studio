@@ -57,17 +57,11 @@ pipelines:
         agent: codex
         model: gpt-6.2-sol
         prompt: illustrate.md
-        needs: [script, beats]
+        uses: [storyboard.md]
+        needs: [brief, script, beats, scene-list]
         params: [art_direction]
         produces:
           art: {path: art.json}
-      - id: storyboard
-        executor: agent
-        agent: codex
-        model: gpt-6.2-sol
-        prompt: storyboard.md
-        needs: [brief, script, scene-list]
-        produces:
           storyboard-intent: {path: intent.json}
       - id: style
         executor: command

@@ -1,3 +1,8 @@
+Read `storyboard.md` and write `intent.json` for every planned scene. Ignore
+scene-specific `art_direction` lines when drafting; the style compositor
+applies those edits by ID after this stage. Do not let a scene edit change
+draft intentions for other scenes.
+
 Draw three different original flat-vector illustrations for the Short's style review.
 Read the approved script for context. `beats` contains the exact captions sampled
 from the opening (`hook`), explanation (`mechanism`) and conclusion (`payoff`).

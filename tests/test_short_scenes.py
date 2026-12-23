@@ -44,7 +44,8 @@ class SceneAdapter(ShortAdapter):
         assert model == "gpt-6.2-sol"
         self.drawn.append(item["id"])
         self.draw_items[item["id"]] = item["data"]
-        self.directions.append(Path(context["inputs"]["scene-direction"]).read_text())
+        if direction := context["inputs"].get("scene-direction"):
+            self.directions.append(Path(direction).read_text())
         color = {"Vì": "#ff0000", "Hơi": "#00ff00", "Nước": "#0000ff"}[item["data"]["caption"].split()[0]]
         if "Use a yellow image." in prompt:
             assert item["id"] == "scene-001"
@@ -155,13 +156,7 @@ def test_upgrade_g2_only_short_rollback_then_add_recording_without_reopening_g2(
     assert after["g1_revision"] == before["g1_revision"]
     assert after["gates"]["g2"] == before["gates"]["g2"]
     assert {name: after["stages"][name] for name in before["stages"]} == before["stages"]
-    assert [stage for stage, _ in adapter.calls] == [
-        "sources",
-        "script",
-        "review-script",
-        "illustrate",
-        "storyboard",
-    ]
+    assert [stage for stage, _ in adapter.calls] == ["sources", "script", "review-script", "illustrate"]
     assert "g2 (script): approved" in invoke("status", video.name)
     assert not (video / "artifacts/draw").exists()
 
@@ -275,13 +270,15 @@ def test_style_storyboard_edits_only_the_matching_drawing(scenes):
     before = [(plan / name).read_bytes() for name in ("scenes.json", "captions.srt")]
     previous = show_gate(video.parents[1], video.name, "style").revision
     config = video / "video.yaml"
-    settings = yaml.safe_load(config.read_bytes())
-    settings["params"]["art_direction"] = (
-        "Keep the silhouette plain.\n"
-        "  scene-002 depiction: Show vapor from the air meeting the outside of the glass.\n"
-        "  scene-002 focus: Highlight the outside wall, not water leaking through it."
+    config.write_text(
+        config.read_text().replace(
+            '  art_direction: ""',
+            "  art_direction: |\n"
+            "    Keep the silhouette plain.\n"
+            "      scene-002 depiction: Show vapor from the air meeting the outside of the glass.\n"
+            "      scene-002 focus: Highlight the outside wall, not water leaking through it.",
+        )
     )
-    config.write_text(yaml.safe_dump(settings))
     assert "Waiting for gate 'style'" in invoke("tick", video.name)
     assert not adapter.drawn
     revised = invoke("gate", "show", video.name, "style")
@@ -307,19 +304,24 @@ def test_style_storyboard_edits_only_the_matching_drawing(scenes):
 
 
 @pytest.mark.parametrize(
-    "edits",
+    ("edits", "error"),
     [
-        "scene-999 depiction: Unknown",
-        "scene-002 depiction: First\n  scene-002 depiction: Second",
+        ("scene-999 depiction: Unknown", "Unknown scene or duplicate storyboard edit"),
+        (
+            "scene-002 depiction: First\n  scene-002 depiction: Second",
+            "Unknown scene or duplicate storyboard edit",
+        ),
+        ("Keep the silhouette plain. scene-002 depiction: Folded", "YAML literal block"),
+        ("scene-001 depiction: First scene-002 focus: Folded", "YAML literal block"),
     ],
 )
-def test_style_refuses_unknown_or_duplicate_storyboard_edits(scenes, edits):
+def test_style_refuses_invalid_storyboard_edits(scenes, edits, error):
     video, adapter, _ = scenes
     config = video / "video.yaml"
     settings = yaml.safe_load(config.read_bytes())
     settings["params"]["art_direction"] = edits
     config.write_text(yaml.safe_dump(settings))
-    assert "Unknown scene or duplicate storyboard edit" in invoke("tick", video.name, success=False)
+    assert error in invoke("tick", video.name, success=False)
     assert not adapter.drawn
 
 
@@ -780,6 +782,7 @@ def test_invalid_collected_layer_fails_without_clip_promotion(scenes):
             "    items[0]['data']['layers'] = []\n"
             "    output.write_bytes(compact(items))\n"
         )
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
     approve_style(video)
     error = invoke("tick", video.name, success=False)
     assert "render[scene-001]" in error

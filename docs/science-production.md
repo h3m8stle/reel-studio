@@ -184,12 +184,21 @@ Under `videos/cold-glass/artifacts/`:
 - Read the storyboard in `reel gate show cold-glass style --full-content`.
   Check each depiction, focus and takeaway beside its caption and scene
   time. The storyboard does not change the approved narration or timing.
-- To correct a scene before drawing, add a line such as
-  `scene-002 depiction: Show vapor meeting the outside wall of the glass.`
-  to the existing `art_direction` string in `video.yaml`. You can also edit
-  `focus` or `takeaway` this way. Keep general art direction on separate lines.
-  Tick again and inspect and approve the new style revision; a scene edit is
-  sent only to the matching drawing.
+- To correct a scene before drawing, use a YAML literal block (`|`) for the
+  existing `art_direction` string in `video.yaml`. Keep general art direction
+  and each scene edit on separate lines. You can edit `depiction`, `focus` or
+  `takeaway`. Tick again and review the new style revision before approving;
+  the compositor applies each edit only to the matching drawing.
+
+  ```yaml
+  art_direction: |
+    Keep the silhouette clear.
+    scene-002 depiction: Show vapor meeting the outside wall of the glass.
+  ```
+
+  Updating the pack keeps the same stages for existing v2 Shorts. If the
+  changed illustration or style output makes a pending or approved style
+  revision stale, tick and review the regenerated style before drawing.
 - Reject the `style` revision with a note to record feedback. Before ticking
   again, put illustration corrections in `art_direction`, or replace the take
   and its digest for voice corrections. Rejection alone reruns the gated

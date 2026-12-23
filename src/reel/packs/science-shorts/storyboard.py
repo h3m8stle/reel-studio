@@ -21,7 +21,7 @@ class Intent(TypedDict):
 
 
 FIELDS = ("depiction", "focus", "takeaway")
-EDIT = re.compile(r"(scene-[0-9]{3}) (depiction|focus|takeaway): *(.*)")
+EDIT_PREFIX = re.compile(r"(?<!\S)(scene-[0-9]{3})[ \t]+(depiction|focus|takeaway):")
 
 
 def _text(value: object, field: str) -> str:
@@ -60,13 +60,16 @@ def _apply_edits(intents: dict[str, Intent], direction: str) -> str:
     seen = set()
     for line in direction.splitlines():
         directive = line.lstrip()
-        if not directive.startswith("scene-"):
+        match = EDIT_PREFIX.search(directive)
+        if match is None and not directive.startswith("scene-"):
             common.append(line)
             continue
-        match = EDIT.fullmatch(directive)
-        if not match:
-            raise ValueError("Use 'scene-NNN depiction: text', 'focus' or 'takeaway' for scene edits.")
-        scene, field, value = match.groups()
+        if match is None or match.start() != 0 or EDIT_PREFIX.search(directive, match.end()):
+            raise ValueError(
+                "Put each storyboard edit on its own line in an art_direction YAML literal block (|)."
+            )
+        scene, field = match.groups()
+        value = directive[match.end() :].lstrip(" ")
         if scene not in intents or (scene, field) in seen:
             raise ValueError(f"Unknown scene or duplicate storyboard edit: {scene} {field}.")
         seen.add((scene, field))
@@ -141,8 +144,9 @@ def _prepare(inputs: dict[str, str], staging: Path) -> None:
 
 
 if __name__ == "__main__":
+    checking = sys.argv[1:] == ["check"]
     try:
-        if sys.argv[1:] == ["check"]:
+        if checking:
             _read_intent(Path(os.environ["REEL_ARTIFACT"]))
             sys.exit(0)
         sources = json.loads(os.environ["REEL_INPUTS"])
@@ -156,4 +160,6 @@ if __name__ == "__main__":
             raise ValueError("Expected style or prepare.")
     except (KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.CalledProcessError) as error:
         print(f"Cannot prepare storyboard: {error}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(
+            2 if checking and isinstance(error, OSError) and not isinstance(error, IsADirectoryError) else 1
+        )
