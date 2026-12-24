@@ -66,13 +66,13 @@ def invoke(*args, success=True):
     return result.output
 
 
-def voiced_take(video, tmp_path, monkeypatch):
+def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short"):
     ffmpeg(tmp_path, "-f", "lavfi", "-i", "sine=f=440:d=6:r=48000", "take.wav")
     wav = tmp_path / "take.wav"
     digest = sha256(wav.read_bytes()).hexdigest()
     wav.rename(tmp_path / f"{digest}.wav")
     (video / "video.yaml").write_text(
-        f'pipeline: science-shorts.short\nparams:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
+        f'pipeline: science-shorts.{pipeline}\nparams:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
     )
     words = [[word, 105 + i * 301, 300 + i * 301] for i, word in enumerate(NARRATION.split())]
     runtime = tmp_path / "runtime/bin/python"
@@ -178,8 +178,23 @@ def scenes(channel, tmp_path, monkeypatch, request):
         stages = config["pipelines"]["short"]["stages"]
         final_index = next(i for i, stage in enumerate(stages) if stage["id"] == "final")
         del stages[final_index + 1 :]
+        stages[final_index] = stages[final_index].copy()
         del stages[final_index]["review"], stages[final_index]["gate"], config["checks"]["final-quality"]
         manifest.write_text(yaml.safe_dump(config))
+    mock_short_raster(tmp_path, monkeypatch)
+    brief = tmp_path / "brief.md"
+    brief.write_text("Why is the glass wet?")
+    invoke("check")
+    invoke("new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief))
+    _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{NARRATION} [C1]")
+    voiced_take(video, tmp_path, monkeypatch)
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    assert not adapter.drawn
+    assert not (video / "artifacts/prepare-scenes").exists()
+    return video, adapter, pack
+
+
+def mock_short_raster(tmp_path, monkeypatch):
     if sys.platform != "darwin":
         # Replace only the AppKit process; encode and verify real H.264 on Linux too.
         raster = tmp_path / "osascript"
@@ -191,16 +206,6 @@ def scenes(channel, tmp_path, monkeypatch, request):
         )
         raster.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-    brief = tmp_path / "brief.md"
-    brief.write_text("Why is the glass wet?")
-    invoke("check")
-    invoke("new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief))
-    _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{NARRATION} [C1]")
-    voiced_take(video, tmp_path, monkeypatch)
-    assert "Waiting for gate 'style'" in invoke("tick", video.name)
-    assert not adapter.drawn
-    assert not (video / "artifacts/prepare-scenes").exists()
-    return video, adapter, pack
 
 
 def assert_invalid_plan_blocks_style(video):

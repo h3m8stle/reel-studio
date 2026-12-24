@@ -1,4 +1,5 @@
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from json import dumps, loads
 from pathlib import Path
 
@@ -35,7 +36,9 @@ def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def read_items(video: Path, source: Path, foreach: Foreach) -> tuple[Item, ...]:
+def read_items(
+    video: Path, source: Path, foreach: Foreach, *, approved_digest: str | None = None
+) -> tuple[Item, ...]:
     try:
         if missing_artifacts(video, (source.relative_to(video),)) or not source.is_file():
             raise ReelError("Expected an existing text file.")
@@ -43,6 +46,8 @@ def read_items(video: Path, source: Path, foreach: Foreach) -> tuple[Item, ...]:
             contents = stream.read(MAX_SOURCE_BYTES + 1)
         if len(contents) > MAX_SOURCE_BYTES:
             raise ReelError(f"The file is larger than {MAX_SOURCE_BYTES} bytes.")
+        if approved_digest is not None and sha256(contents).hexdigest() != approved_digest:
+            raise ReelError("The render list no longer matches the approved storyboard.")
         data: object
         if foreach.format == "json":
             data = loads(contents.decode("utf-8"), object_pairs_hook=unique_object)

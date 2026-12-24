@@ -126,6 +126,7 @@ from reel.pipeline import (
     resolve_used_file,
     select_dependencies,
     stage_dependencies,
+    storyboard_draw_stage,
 )
 from reel.playback import PlaybackPlan, PlaybackResult, playback_review
 from reel.positioning import (
@@ -675,6 +676,15 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
                 close(fd)
 
 
+def _storyboard_outputs_match(video: Path, stage: Stage, progress: StageState) -> bool:
+    if progress.status != "complete":
+        return False
+    if missing_artifacts(video, official_paths(stage).values()):
+        return False
+    hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
+    return progress.artifacts == {name: artifact.official for name, artifact in hashes.items()}
+
+
 def stage_gate_review(
     video: Path,
     pipeline: ResolvedPipeline,
@@ -693,11 +703,14 @@ def stage_gate_review(
     stage = pipeline.stages[index]
     if stage.gate is None:
         return None
-    downstream_started = any(
+    storyboard = storyboard_draw_stage(stage, pipeline.stages) is not None
+    downstream_started = not storyboard and any(
         state.stages[later.id].status != "pending"
         for later in pipeline.stages[index + 1 :]
         if later.id not in stage.review_chain
     )
+    if storyboard:
+        current = current and _storyboard_outputs_match(video, stage, state.stages[stage.id])
     reviewed = recorded_review(state, stage)
     record = gate_record(state, stage)
     media_current = False
@@ -743,6 +756,15 @@ def stage_gate_review(
         reviewed=reviewed,
         approval_block=approval_block,
     )
+    if (
+        storyboard
+        and review.revision is not None
+        and (
+            {name: hashes.official for name, hashes in review.artifact_hashes.items()}
+            != state.stages[stage.id].artifacts
+        )
+    ):
+        return replace(review, status="upcoming", revision=None, artifact_hashes={})
     if (
         stage.gate == "g3"
         and review.status == "approved"
@@ -1362,12 +1384,14 @@ def foreach_plan(
     progress: StageState,
     paths: dict[str, Path],
     video_params: dict[str, VideoParam],
+    *,
+    approved_digest: str | None = None,
 ) -> ForeachPlan:
     foreach = stage.foreach
     if foreach is None:
         raise ReelError(f"Stage {stage.id!r} has no foreach source.")
     source = paths[foreach.artifact]
-    items = read_items(video, source, foreach)
+    items = read_items(video, source, foreach, approved_digest=approved_digest)
     shared = stage_inputs(video, pipeline, stage, paths, video_params, {})
     plans = {}
     verified_members = set(progress.active_items or ()).difference(progress.unverified_items)
@@ -1510,7 +1534,36 @@ def run_foreach(
 ) -> tuple[GateReview | None, dict[str, Collection]]:
     progress = state.stages[stage.id]
     gate = state.gates.get(stage.gate) if stage.gate is not None else None
-    plan = foreach_plan(video, pipeline, stage, progress, paths, video_params)
+    storyboard_gate = None
+    approved_digest = None
+    if stage.foreach is None:
+        raise ReelError(f"Stage {stage.id!r} has no foreach source.")
+    source = stage.foreach.artifact
+    for index, prior in enumerate(pipeline.stages):
+        if prior.gate is None:
+            continue
+        drawing = storyboard_draw_stage(prior, pipeline.stages)
+        if drawing is None:
+            continue
+        if drawing.id == stage.id:
+            storyboard_gate = state.gates.get(prior.gate)
+        if source in prior.produces:
+            if index not in earlier_gates:
+                raise ReelError("Approve the storyboard before rendering its scenes.")
+            approved_digest = state.stages[prior.id].artifacts[source]
+    stopped = (
+        video_repair.maker.gate if video_repair is not None and video_repair.record.repair_stopped else None
+    )
+    if stopped and not (storyboard_gate is not None and awaiting_positioning_gate(storyboard_gate, stage)):
+        raise VideoRepairStoppedError(stopped)
+    plan = foreach_plan(
+        video, pipeline, stage, progress, paths, video_params, approved_digest=approved_digest
+    )
+    if stopped:
+        # A finished redraw can supply a reopened storyboard without restarting the G3 repair.
+        if foreach_report(stage, plan, progress.status).status == "complete":
+            return None, plan.collections(video, stage)
+        raise VideoRepairStoppedError(stopped)
     active = list(plan.plans)
     if (
         video_repair is not None
@@ -1610,6 +1663,8 @@ def run_foreach(
         attempt.error = None
         progress.status = "running"
         ran_item = True
+        item_gate = gate or storyboard_gate
+        rejected = item_gate if item_gate is not None and item in item_gate.rejected_items else None
         _assign_video_id(state)
         state.save(video)
         promotion = Promotion(video, stage.id, item)
@@ -1626,7 +1681,7 @@ def run_foreach(
                 guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
                 state=state,
                 run_budget=video_repair.record if video_repair else None,
-                gate=gate if gate and item in gate.rejected_items else None,
+                gate=rejected,
                 lock_fd=lock_fd,
                 checks=scoped_checks,
                 warn=warn,
@@ -1659,8 +1714,8 @@ def run_foreach(
         attempt.failures = 0
         attempt.fingerprint = work.inputs.fingerprint
         attempt.attempt_fingerprint = None
-        if gate:
-            gate.rejected_items.pop(item, None)
+        if rejected is not None:
+            rejected.rejected_items.pop(item, None)
         state.save(video)
         clean_committed_promotion(promotion, warn)
         plan.plans[item] = ItemPlan(work.inputs, StageReport("complete"), item_artifacts(video, stage, item))
@@ -1702,6 +1757,7 @@ def inspect_pipeline(
 ) -> VideoStatus:
     reports = recorded_reports(state)
     gates = []
+    stages_by_id = {stage.id: stage for stage in pipeline.stages}
     paths = stage_input_paths(video, pipeline)
     collections: dict[str, Collection] = {}
     unavailable: dict[str, bool] = {}
@@ -1841,7 +1897,10 @@ def inspect_pipeline(
                 earlier.is_active
                 or (
                     (earlier_record := state.gates.get(earlier.id)) is not None
-                    and earlier_record.awaiting_positioning_approval
+                    and awaiting_positioning_gate(
+                        earlier_record, storyboard_draw_stage(stages_by_id[earlier.stage], pipeline.stages)
+                    )
+                    and not _storyboard_needs_repair(stages_by_id[earlier.stage], pipeline, record)
                 )
                 for earlier in gates
             )
@@ -2399,8 +2458,9 @@ def decide_gate(
     *,
     note: str | None = None,
     accept_reason: str | None = None,
+    item: str | None = None,
 ) -> None:
-    """Approve or reject the waiting gate; `accept_reason` approves its open review issues."""
+    """Approve or reject the waiting gate; `item` narrows a storyboard rejection."""
     action = "approve" if note is None else "reject"
     require_outside_stage(f"Cannot {action} a gate")
     if note is not None:
@@ -2434,6 +2494,12 @@ def decide_gate(
             raise ReelError(f"Gate {gate!r} does not match the requested revision. Run reel gate show again.")
 
         stage = next(stage for stage in pipeline.stages if stage.id == review.stage)
+        drawing = storyboard_draw_stage(stage, pipeline.stages)
+        if item is not None or (drawing is not None and note is not None):
+            if item is None or drawing is None or note is None:
+                raise ReelError("Reject a storyboard with --item 'draw[scene-id]' and a note.")
+            _reject_storyboard_item(video, state, stage, drawing, gate, revision, item, note)
+            return
         acceptance = None
         if note is None:
             _require_gate_playback(review)
@@ -2503,6 +2569,8 @@ def decide_gate(
                 state.save(video)
                 raise
             progress.artifacts = {name: digest.official for name, digest in hashes.items()}
+            if drawing is not None and record.approved_revision != revision:
+                record.archive_approval()
             record.approved_revision = revision
             record.approved_output = approval_output_digest(progress.fingerprint, hashes)
             record.error = None
@@ -2541,6 +2609,42 @@ def decide_gate(
             _save_boundary_guarded(root, video, state, approved_gate=gate)
         else:
             state.save(video)
+
+
+def _reject_storyboard_item(
+    video: Path,
+    state: VideoState,
+    stage: Stage,
+    drawing: Stage,
+    gate: str,
+    revision: str,
+    target: str,
+    note: str,
+) -> None:
+    name, separator, suffix = target.partition("[")
+    if name != drawing.id or not separator or not suffix.endswith("]"):
+        raise ReelError(f"Choose --item '{drawing.id}[scene-id]' from the current storyboard.")
+    item = suffix[:-1]
+    progress = state.stages[drawing.id]
+    if item not in (progress.active_items or ()):
+        raise ReelError(f"{drawing.id}[{item}] is not an item in the current storyboard.")
+    attempt = progress.items[item]
+    hashes = item_artifacts(video, drawing, item)
+    if attempt.status != "complete" or attempt.artifacts != {
+        name: value.official for name, value in hashes.items()
+    }:
+        raise ReelError("The drawing changed. Run reel gate show again.")
+    record = state.gates.setdefault(gate, GateState())
+    record.archive_approval()
+    record.last_rejection = GateRejection(revision=revision, note=note, g1_generation=record.g1_generation)
+    record.rejected_items = {item: item_review_digest(reviewed_item_hashes(drawing, hashes))}
+    record.review_round += 1
+    record.error = record.error_revision = None
+    attempt.status = progress.status = state.stages[stage.id].status = "pending"
+    attempt.failures = 0
+    attempt.error = None
+    attempt.attempt_fingerprint = None
+    state.save(video)
 
 
 def reset_review_attempts(state: VideoState, stage: Stage, *, rerun: bool) -> None:
@@ -2854,6 +2958,24 @@ class DeferredRepairs:
     stages: set[str]
 
 
+def awaiting_positioning_gate(record: GateState, storyboard_drawing: Stage | None) -> bool:
+    if not record.awaiting_positioning_approval:
+        return False
+    # A drawing repair can archive approval without changing the positioning generation.
+    return (
+        storyboard_drawing is None
+        or not record.approval_history
+        or record.approval_history[-1].g1_generation != record.g1_generation
+    )
+
+
+def _storyboard_needs_repair(stage: Stage, pipeline: ResolvedPipeline, record: CrossReviewState) -> bool:
+    drawing = storyboard_draw_stage(stage, pipeline.stages)
+    return drawing is not None and any(
+        defect.repair_target[0] == drawing.id for defect in record.pending_defects or ()
+    )
+
+
 def deferred_video_repairs(
     pipeline: ResolvedPipeline, state: VideoState, repairs: dict[str, VideoRepair] | None = None
 ) -> DeferredRepairs | None:
@@ -2862,7 +2984,8 @@ def deferred_video_repairs(
         if stage.gate is None:
             continue
         gate = state.gates.get(stage.gate)
-        if gate is not None and gate.awaiting_positioning_approval:
+        drawing = storyboard_draw_stage(stage, pipeline.stages)
+        if gate is not None and awaiting_positioning_gate(gate, drawing):
             reopening = index
             gate_id = stage.gate
             break
@@ -2876,9 +2999,10 @@ def deferred_video_repairs(
     later_makers = {stage.id for stage in pipeline.stages[reopening + 1 :]}
     deferred: set[str] = set()
     deferred_outputs: set[str] = set()
-    # Video repair targets cannot feed an earlier gate. Defer both those repairs
-    # and their independent consumers that happen to be ordered before this gate.
+    # A reopened storyboard still needs its collection, including a pending drawing repair.
     for stage in pipeline.stages[:reopening]:
+        if drawing is not None and stage.id == drawing.id:
+            continue
         repair = repairs.get(stage.id)
         if (
             (repair is not None and repair.maker.id in later_makers)
@@ -2938,8 +3062,6 @@ def run_pipeline_pass(
             continue
         progress = state.stages[stage.id]
         video_repair = repairs.get(stage.id)
-        if video_repair is not None and video_repair.record.repair_stopped and video_repair.maker.gate:
-            raise VideoRepairStoppedError(video_repair.maker.gate)
         if stage.foreach:
             review, made = run_foreach(
                 root,
@@ -2963,10 +3085,21 @@ def run_pipeline_pass(
                 approved_gates.append(index)
             collections.update(made)
             continue
+        drawing = storyboard_draw_stage(stage, pipeline.stages)
+        if video_repair is not None and video_repair.record.repair_stopped and video_repair.maker.gate:
+            if (
+                drawing is None
+                or (storyboard_gate := state.gates.get(stage.gate or "")) is None
+                or not awaiting_positioning_gate(storyboard_gate, drawing)
+            ):
+                raise VideoRepairStoppedError(video_repair.maker.gate)
+            video_repair = None  # Collect the verified drawings for G1, without resuming G3.
         promotion = Promotion(video, stage.id)
         guard = ArtifactGuard(video, stage.id)
         inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
         current = progress.fingerprint == inputs.fingerprint
+        if current and drawing is not None:
+            current = _storyboard_outputs_match(video, stage, progress)
         # The maker and review stage of a cross-review share the maker's gate cycle.
         maker = reviewed_stage(pipeline, index)
         cycle_stage = maker if maker is not None else (stage if stage.review is not None else None)
@@ -3441,6 +3574,17 @@ def start_round(
         record.pending_defects = review.blocking
     record.escalation = None
     targets = {defect.repair_target for defect in review.blocking} if review.video else {(maker.id, None)}
+    if review.video:
+        drawing_stages = {name for name, _ in targets}
+        for stage in pipeline.stages:
+            if stage.id == maker.id:
+                break
+            drawing = storyboard_draw_stage(stage, pipeline.stages)
+            if drawing is not None and drawing.id in drawing_stages and stage.gate is not None:
+                gate = state.gates[stage.gate]
+                gate.archive_approval()
+                gate.review_round += 1
+                gate.error = gate.error_revision = None
     for target in targets:
         attempt = repair_attempt(state, target)
         attempt.status = "pending"

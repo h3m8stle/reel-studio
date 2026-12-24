@@ -409,9 +409,10 @@ def make_short(
     added = runner.invoke(main, ["pack", "add", "science-shorts"])
     assert added.exit_code == 0, added.output
     if legacy:
-        # Recreate the completed G2-only pack that predates media stages.
+        # Recreate the completed G2-only pack with its historical manifest bytes.
         manifest = channel / "packs/science-shorts/pack.yaml"
-        prefix, _, rest = manifest.read_text().partition("      - id: voice\n")
+        text = re.sub(r"(?m)^      - &short-\S+\n        id: ", "      - id: ", manifest.read_text())
+        prefix, _, rest = text.partition("      - id: voice\n")
         checks = rest.split("\nchecks:\n")[1].split("  art-")[0]
         manifest.write_text(prefix.rstrip() + "\n\nchecks:\n" + checks)
     for args in (
