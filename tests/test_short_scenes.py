@@ -464,6 +464,209 @@ def test_retimed_final_has_no_scene_map_for_automatic_repair(scenes, tmp_path):
     assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
 
 
+def allow_final_repair(pack):
+    manifest = pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_bytes())
+    judge = next(stage for stage in config["pipelines"]["short"]["stages"] if stage["id"] == "judge")
+    judge["rubric"]["targets"].append("final")
+    manifest.write_text(yaml.safe_dump(config))
+
+
+def first_subtitle_defect(evidence):
+    cue = json.loads((evidence / "index.json").read_bytes())["subtitles"][0]
+    return defect(target="final", location=f"subtitle:{cue['start_ms']}-{cue['end_ms']}", excerpt=cue["text"])
+
+
+@pytest.mark.parametrize("response", ["open", "omitted", "resolved"])
+@pytest.mark.parametrize("initial_escalation", ["no_progress", "cannot_judge"])
+def test_g3_escalates_unmapped_previous_visual_defect(scenes, tmp_path, response, initial_escalation):
+    video, adapter, pack = scenes
+    approve_style(video)
+    problem = defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000")
+    problem["suggestion"] = "Keep the water outside the glass."
+    if response == "open":
+        allow_final_repair(pack)
+
+    def initial_review(_):
+        if response != "open":
+            return [problem]
+        snapshot = Path(adapter.judge.calls[-1]["inputs"]["evidence"])
+        return [problem, dict(first_subtitle_defect(snapshot), code="cosmetic")]
+
+    adapter.judge.defects = initial_review
+    if initial_escalation == "cannot_judge":
+        adapter.judge.cannot_judge = [{"item": "visual-review", "reason": "Other frames need a human."}]
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    shown = invoke("gate", "show", video.name, "g3")
+    assert initial_escalation in shown
+    previous_revision = show_gate(video.parents[1], video.name, "g3").revision
+    previous_review = sha256((video / "artifacts/judge/review.json").read_bytes()).hexdigest()
+    previous_media = json.loads((video / "state.json").read_bytes())["gates"]["g3"]["cross_review"][
+        "media_revision"
+    ]
+    artwork = list(adapter.drawn)
+    reviewed = len(adapter.judge.calls)
+    final = video / "artifacts/final/final.mp4"
+    retime_first_cut(final, tmp_path)
+    edited = sha256(final.read_bytes()).hexdigest()
+    adapter.judge.cannot_judge = [{"item": "visual-review", "reason": "00:02.000 has no verified scene"}]
+    if response == "open":
+        evidence = video / "artifacts/extract/evidence"
+        cosmetic = dict(first_subtitle_defect(evidence), code="cosmetic", status="resolved")
+        adapter.judge.defects = lambda _: [problem, cosmetic]
+    else:
+        adapter.judge.defects = lambda _: [dict(problem, status="resolved")] if response == "resolved" else []
+
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    shown = invoke("gate", "show", video.name, "g3")
+    assert "cannot_judge" in shown
+    assert "Unmapped previous defect" in shown
+    assert "bad-frame at tile:1:2: '00:02.000'" in shown
+    assert "historical target: draw[scene-002]" in shown
+    assert f"Previous review SHA-256: {previous_review}" in shown
+    assert f"Previous media revision (final and evidence): {previous_media}" in shown
+    assert "Blocking defect:" not in shown
+    revision = show_gate(video.parents[1], video.name, "g3").revision
+    assert revision != previous_revision
+    assert "--accept-defects" in invoke("approve", video.name, "g3", revision, success=False)
+    assert "does not match" in invoke(
+        "reject", video.name, "g3", previous_revision, "--note", "Wrong revision.", success=False
+    )
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert len(adapter.judge.calls) == reviewed + 1
+    assert adapter.drawn == artwork
+    assert sha256(final.read_bytes()).hexdigest() == edited
+    if response == "open":
+        report = video / "artifacts/judge/review.json"
+        verified = report.read_bytes()
+        report.write_text('{"defects": []}')
+        assert "Restore the last promoted video review" in invoke("tick", video.name, success=False)
+        assert len(adapter.judge.calls) == reviewed + 1
+        report.write_bytes(verified)
+
+        # Fail the reviewer on updated media, then allow another run with an updated rubric.
+        # The waiver is about this failed attempt, not the last promoted review's history.
+        ffmpeg(
+            tmp_path, "-i", str(final), "-map", "0", "-c", "copy", "-metadata", "comment=changed", "new.mp4"
+        )
+        (tmp_path / "new.mp4").replace(final)
+        assert sha256(final.read_bytes()).hexdigest() != edited
+        set_max_retries(video.parents[1], 0)
+        adapter.judge.defects = lambda _: [dict(problem, code="unknown-code")]
+        assert "does not define" in invoke("tick", video.name, success=False)
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+        shown = invoke("gate", "show", video.name, "g3")
+        assert "reviewer_failed" in shown
+        assert "Unmapped previous defect" in shown
+        rubric = pack / "video-severities.yaml"
+        rubric.write_text(rubric.read_text().replace("cosmetic: minor", "cosmetic: major"))
+        adapter.judge.defects = lambda _: []
+        adapter.judge.cannot_judge = []
+        tick = invoke("tick", video.name)
+        assert "Waiting for gate 'g3'" in tick
+        assert "cannot be read with the current rubric" in tick
+        shown = invoke("gate", "show", video.name, "g3")
+        assert "cannot_judge" in shown
+        assert f"Previous review SHA-256: {previous_review}" in shown
+        assert adapter.drawn == artwork
+        revision = show_gate(video.parents[1], video.name, "g3").revision
+        assert "--accept-defects" in invoke("approve", video.name, "g3", revision, success=False)
+        invoke("approve", video.name, "g3", revision, "--accept-defects", "--reason", "Manually reviewed.")
+        shown = invoke("gate", "show", video.name, "g3")
+        assert "Accepted by owner: cannot_judge (" in shown
+        assert "Accepted by owner: bad-frame" not in shown
+        assert "Unmapped previous defect (still unresolved)" in shown
+    else:
+        invoke("reject", video.name, "g3", revision, "--note", "Restore the planned cut.")
+        adapter.judge.cannot_judge = []
+        adapter.judge.defects = lambda _: []
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+        assert "Cross-review: clear" in invoke("gate", "show", video.name, "g3")
+        assert adapter.drawn == artwork
+
+
+@pytest.mark.parametrize("response", ["keep", "omit", "clear"])
+def test_unmapped_minor_from_clear_review_does_not_start_repair(scenes, tmp_path, response):
+    video, adapter, _ = scenes
+    approve_style(video)
+    minor = dict(defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000"), code="cosmetic")
+    adapter.judge.defects = lambda _: [minor]
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    shown = invoke("gate", "show", video.name, "g3")
+    assert "Cross-review: clear" in shown
+    assert "Minor defect: [minor] cosmetic" in shown
+    original = show_gate(video.parents[1], video.name, "g3").revision
+    final = video / "artifacts/final/final.mp4"
+    retime_first_cut(final, tmp_path)
+    if response != "clear":
+        adapter.judge.cannot_judge = [{"item": "visual-review", "reason": "00:02.000 has no verified scene"}]
+    adapter.judge.defects = lambda _: [minor] if response == "keep" else []
+
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    shown = invoke("gate", "show", video.name, "g3")
+    revision = show_gate(video.parents[1], video.name, "g3").revision
+    assert revision != original
+    assert "Review rounds: 0/4" in shown
+    assert adapter.drawn == ["scene-001", "scene-002", "scene-003"]
+    if response == "clear":
+        assert "Unmapped previous defect" not in shown
+        invoke("approve", video.name, "g3", revision)
+    else:
+        assert "cannot_judge" in shown
+        assert "Unmapped previous defect (still unresolved): [minor] cosmetic" in shown
+        assert "--accept-defects" in invoke("approve", video.name, "g3", revision, success=False)
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("mapped", "must mark each previous defect open or resolved"),
+        ("no-cannot-judge", "Cannot identify a unique repair scene"),
+        ("forged-anchor", "must quote 00:00.000"),
+        ("new-defect", "Cannot identify a unique repair scene"),
+        ("unrelated-omission", "must mark each previous defect open or resolved: 'bad-frame'"),
+    ],
+)
+def test_unmapped_history_does_not_excuse_other_review_errors(scenes, tmp_path, case, message):
+    video, adapter, pack = scenes
+    approve_style(video)
+    if case == "unrelated-omission":
+        allow_final_repair(pack)
+    problem = dict(
+        defect(target="draw[scene-002]", location="tile:1:2", excerpt="00:02.000"),
+        suggestion="Keep the water outside the glass.",
+    )
+
+    def previous(_):
+        if case != "unrelated-omission":
+            return [problem]
+        snapshot = Path(adapter.judge.calls[-1]["inputs"]["evidence"])
+        return [problem, first_subtitle_defect(snapshot)]
+
+    adapter.judge.defects = previous
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert "no_progress" in invoke("gate", "show", video.name, "g3")
+    artwork = list(adapter.drawn)
+    if case == "mapped":
+        with (pack / "video-rubric.md").open("a") as rubric:
+            rubric.write("\nInspect the handoff between scenes again.\n")
+    else:
+        retime_first_cut(video / "artifacts/final/final.mp4", tmp_path)
+    adapter.judge.cannot_judge = (
+        []
+        if case == "no-cannot-judge"
+        else [{"item": "visual-review", "reason": "Inspect the missing scene."}]
+    )
+    response = {
+        "no-cannot-judge": [problem],
+        "forged-anchor": [dict(problem, location="tile:1:1")],
+        "new-defect": [dict(problem, code="misleading-image")],
+    }.get(case, [])
+    adapter.judge.defects = lambda _: response
+    assert message in invoke("tick", video.name, success=False)
+    assert adapter.drawn == artwork
+
+
 @pytest.mark.parametrize("change", ["retime", "evidence", "unchanged"])
 def test_retry_draw_requires_the_reviewed_media(scenes, tmp_path, monkeypatch, change):
     video, adapter, _ = scenes
