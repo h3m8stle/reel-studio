@@ -558,6 +558,21 @@ def test_g3_escalates_unmapped_previous_visual_defect(scenes, tmp_path, response
         shown = invoke("gate", "show", video.name, "g3")
         assert "reviewer_failed" in shown
         assert "Unmapped previous defect" in shown
+        waived_revision = show_gate(video.parents[1], video.name, "g3").revision
+        report.write_text('{"defects": []}')
+        assert "Restore the last promoted video review" in invoke(
+            "approve",
+            video.name,
+            "g3",
+            waived_revision,
+            "--accept-defects",
+            "--reason",
+            "Manually reviewed.",
+            success=False,
+        )
+        assert show_gate(video.parents[1], video.name, "g3").revision == waived_revision
+        report.write_bytes(verified)
+        assert "Unmapped previous defect" in invoke("gate", "show", video.name, "g3")
         rubric = pack / "video-severities.yaml"
         rubric.write_text(rubric.read_text().replace("cosmetic: minor", "cosmetic: major"))
         adapter.judge.defects = lambda _: []

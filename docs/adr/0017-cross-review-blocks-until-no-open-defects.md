@@ -196,7 +196,9 @@ clone; the approval of G3 is void in that case already.
   alongside `cannot_judge` cannot settle the same unmapped defect. A failed
   reviewer or a rubric change cannot waive history; only an owner decision ends
   the cycle. If the prior video review cannot be verified, restore the promoted
-  bytes before dispatching another review instead of starting afresh.
+  bytes before dispatching another review instead of starting afresh. A waiver
+  for changed media does not waive verification of that promoted review at
+  approval; rejection remains available.
   Validation of new defects and all other previous defects is unchanged.
 - Visual locations are `tile:SHEET:TILE` (one-based, row-major) or `time:MM:SS.mmm`.
   The excerpt quotes the corresponding timestamp from the index. Both visual forms

@@ -2681,6 +2681,21 @@ def reset_review_attempts(state: VideoState, stage: Stage, *, rerun: bool) -> No
         progress.error = None
 
 
+def _verify_waived_review_history(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, stage: Stage
+) -> None:
+    record = gate_record(state, stage)
+    if record is None or record.waived_media_revision is None or not record.reviews:
+        return
+    # The waiver applies to current media, not the promoted review that may hold history.
+    reviewer = review_stage_of(pipeline, stage)
+    try:
+        promoted_review_bytes(video, state, reviewer)
+    except (ReelError, OSError) as error:
+        path = next(iter(official_paths(reviewer).values()))
+        raise ReelError(f"Restore the last promoted video review ({path}) before approving.") from error
+
+
 def verify_review_unchanged(video: Path, pipeline: ResolvedPipeline, state: VideoState, stage: Stage) -> None:
     """Refuse an approval whose review file changed while the approval checks ran.
 
@@ -2689,6 +2704,7 @@ def verify_review_unchanged(video: Path, pipeline: ResolvedPipeline, state: Vide
     """
     reviewed = recorded_review(state, stage)
     if reviewed is None or reviewed.file is None:
+        _verify_waived_review_history(video, pipeline, state, stage)
         return
     try:
         promoted_review_bytes(video, state, review_stage_of(pipeline, stage))
@@ -2721,6 +2737,7 @@ def review_acceptance(
         return None
     if stage.reviewer is None or record is None or escalation is None:
         raise ReelError(f"Gate {gate!r} has no review issues to accept. Approve without --accept-defects.")
+    _verify_waived_review_history(video, pipeline, state, stage)
     defects: list[AcceptedDefectKey] = []
     reviewer = review_stage_of(pipeline, stage)
     video_review = isinstance(stage.review, list)
