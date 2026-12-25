@@ -48,5 +48,7 @@ machine without a sandbox.
   retry individual items, or upgrade and roll back an existing video.
 - [Produce a science Short or Long](docs/science-production.md): install from
   a wheel and run the bundled science pack, including FFmpeg and speech setup.
+- [Benchmark a vertical B3 explainer](docs/b3-benchmark.md): choose a reference
+  before rendering and record two independent playback reviews.
 - [Release notes and acceptance evidence](docs/release-1.0.0.md).
 - [Contribute to Reel](CONTRIBUTING.md).
