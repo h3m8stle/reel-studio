@@ -63,9 +63,12 @@ from reel.cross_review import (
     CrossReviewSummary,
     Defect,
     Escalation,
+    PreviousVideoReview,
     Review,
     ReviewCounts,
     ReviewerRun,
+    UnmappedDefect,
+    VideoReviewOrigin,
     artifact_texts,
     copy_reviewer_inputs,
     decide_review,
@@ -843,6 +846,10 @@ def repair_attempt(state: VideoState, target: tuple[str, str | None]) -> Attempt
     return progress.items[item] if item is not None else progress
 
 
+def _promoted_review_digest(state: VideoState, reviewer_id: str) -> str | None:
+    return next(iter(state.stages[reviewer_id].artifacts.values()), None)
+
+
 def recorded_review(
     state: VideoState, stage: Stage, *, before_latest_acceptance: bool = False
 ) -> ReviewRecord | None:
@@ -856,7 +863,7 @@ def recorded_review(
         return None
     gate = state.gates.get(stage.gate) if stage.gate is not None else None
     record = gate.cross_review if gate is not None else None
-    file = next(iter(state.stages[stage.reviewer].artifacts.values()), None)
+    file = _promoted_review_digest(state, stage.reviewer)
     if record is None:
         return ReviewRecord(file)
     accepted = record.accepted_defects(before_latest=before_latest_acceptance)
@@ -936,7 +943,7 @@ def promoted_review_bytes(video: Path, state: VideoState, reviewer: Stage) -> by
     A gate's revision holds the hash recorded at promotion, so a verdict must be
     computed from exactly those bytes, read without following symbolic links.
     """
-    expected = next(iter(state.stages[reviewer.id].artifacts.values()), None)
+    expected = _promoted_review_digest(state, reviewer.id)
     if expected is None:
         raise ReelError(f"Review stage {reviewer.id!r} has not promoted a review.")
     relative = next(iter(official_paths(reviewer).values()))
@@ -1217,12 +1224,19 @@ def cross_review_summary(
                 video, pipeline.pack_dir, state, reviewer, accepted, frozen=frozen or retained_review
             )
             unsettled = reviewer_current and not escalated_video and review.needs_owner
-            if review.visual_binding is not None and not (reviewable_revision or unsettled):
+            if (review.visual_binding is not None or review.unmapped) and not (
+                reviewable_revision or unsettled
+            ):
                 if record is not None and record.escalation == "cannot_judge":
                     # The escalation belongs to the old review, not the newly upcoming revision.
                     return summarize_cross_review(record.model_copy(update={"escalation": None}), None, None)
                 # A stopped repair may still explain its old defects on a reject-only gate.
-                review = replace(review, visual_binding=None, visual_meaning=())
+                review = replace(review, visual_binding=None, visual_meaning=(), unmapped=())
+        elif reviewable_revision and record is not None and record.waived_media_revision and record.reviews:
+            # A waiver disclaims the old review of the media, not its already historical defects.
+            prior, severities = official_review(video, pipeline.pack_dir, state, reviewer, frozen=True)
+            if prior.unmapped:
+                review = Review((), (), unmapped=prior.unmapped)
     except (ReelError, OSError) as error:
         summary = summarize_cross_review(record, None, None, legacy_reviews=legacy_reviews)
         return replace(summary, error=str(error), repair_error=repair_error)
@@ -2667,6 +2681,21 @@ def reset_review_attempts(state: VideoState, stage: Stage, *, rerun: bool) -> No
         progress.error = None
 
 
+def _verify_waived_review_history(
+    video: Path, pipeline: ResolvedPipeline, state: VideoState, stage: Stage
+) -> None:
+    record = gate_record(state, stage)
+    if record is None or record.waived_media_revision is None or not record.reviews:
+        return
+    # The waiver applies to current media, not the promoted review that may hold history.
+    reviewer = review_stage_of(pipeline, stage)
+    try:
+        promoted_review_bytes(video, state, reviewer)
+    except (ReelError, OSError) as error:
+        path = next(iter(official_paths(reviewer).values()))
+        raise ReelError(f"Restore the last promoted video review ({path}) before approving.") from error
+
+
 def verify_review_unchanged(video: Path, pipeline: ResolvedPipeline, state: VideoState, stage: Stage) -> None:
     """Refuse an approval whose review file changed while the approval checks ran.
 
@@ -2675,6 +2704,7 @@ def verify_review_unchanged(video: Path, pipeline: ResolvedPipeline, state: Vide
     """
     reviewed = recorded_review(state, stage)
     if reviewed is None or reviewed.file is None:
+        _verify_waived_review_history(video, pipeline, state, stage)
         return
     try:
         promoted_review_bytes(video, state, review_stage_of(pipeline, stage))
@@ -2707,6 +2737,7 @@ def review_acceptance(
         return None
     if stage.reviewer is None or record is None or escalation is None:
         raise ReelError(f"Gate {gate!r} has no review issues to accept. Approve without --accept-defects.")
+    _verify_waived_review_history(video, pipeline, state, stage)
     defects: list[AcceptedDefectKey] = []
     reviewer = review_stage_of(pipeline, stage)
     video_review = isinstance(stage.review, list)
@@ -3404,19 +3435,32 @@ def _previous_review(
     reviewer: Stage,
     record: CrossReviewState,
     warn: Callable[[str], None],
-) -> Review | None:
-    if record.triggered_by is None:
-        return None
+    *,
+    include_unsettled_video: bool = False,
+) -> tuple[Review | None, tuple[UnmappedDefect, ...]]:
+    """Return reusable findings and, separately, verified history from this cycle."""
+    if record.triggered_by is None and not (include_unsettled_video and record.reviews):
+        return None, ()
     try:
         review, _ = official_review(video, pipeline.pack_dir, state, reviewer, record.accepted)
     except (ReelError, OSError) as error:
+        history: tuple[UnmappedDefect, ...] = ()
+        if include_unsettled_video and record.reviews and record.media_revision is not None:
+            if isinstance(error, ReviewChangedError):
+                path = next(iter(official_paths(reviewer).values()))
+                raise ReelError(
+                    f"Restore the last promoted video review ({path}) before reviewing again."
+                ) from error
+            # Rubric changes may retire active findings, not already verified history.
+            frozen, _ = official_review(video, pipeline.pack_dir, state, reviewer, frozen=True)
+            history = frozen.unmapped
         warn(
             f"The last review by stage {reviewer.id!r} cannot be read with the current rubric, "
             f"so the stage is reviewed afresh: {error}"
         )
         record.triggered_by = None
-        return None
-    return review
+        return None, history
+    return review, review.unmapped
 
 
 def _pending_text_repair(
@@ -3431,7 +3475,7 @@ def _pending_text_repair(
 ) -> tuple[Defect, ...]:
     """Reconcile a queued text repair before retry exhaustion or the run cap can settle it."""
     reviewer = review_stage_of(pipeline, maker)
-    review = _previous_review(video, pipeline, state, reviewer, record, warn)
+    review, _ = _previous_review(video, pipeline, state, reviewer, record, warn)
     dispatch = review is not None
     if review is None:
         # A changed rubric can retire the feedback without cancelling the writer's repair.
@@ -3481,8 +3525,23 @@ def _reviewer_run(
 ) -> ReviewerRun:
     if not isinstance(stage, AgentStage):
         raise ReelError(f"Review stage {stage.id!r} must be an agent stage.")
-    previous_review = _previous_review(video, pipeline, state, stage, record, warn)
-    previous = previous_review.open_defects if previous_review is not None else None
+    previous_review, unmapped = _previous_review(
+        video,
+        pipeline,
+        state,
+        stage,
+        record,
+        warn,
+        include_unsettled_video=bool(stage.rubric and stage.rubric.targets),
+    )
+    prior_open = previous_review.open_defects if previous_review is not None else ()
+    # A clear review can supply archival evidence but does not start a repair round.
+    previous = (
+        prior_open
+        if previous_review is not None
+        and (record.triggered_by is not None or (previous_review.needs_owner and (prior_open or unmapped)))
+        else None
+    )
     gate = state.gates.get(maker.gate) if maker.gate is not None else None
     note = gate.active_rejection_note() if gate is not None else None
     severities = review_severities(pipeline.pack_dir, stage)
@@ -3491,7 +3550,26 @@ def _reviewer_run(
         return ReviewerRun(severities, maker.id, previous, note, reviewed_artifacts=reviewed_artifacts)
     targets = video_targets(state, stage.rubric.targets)
     final_path = video / next(iter(official_paths(maker).values()))
-    return ReviewerRun(severities, maker.id, previous, note, targets, artifact_hashes(final_path).official)
+    previous_video = None
+    if (
+        (prior_open or unmapped)
+        and record.media_revision is not None
+        and (prior_digest := _promoted_review_digest(state, stage.id)) is not None
+    ):
+        previous_video = PreviousVideoReview(
+            VideoReviewOrigin(review_sha256=prior_digest, media_revision=record.media_revision),
+            prior_open,
+            unmapped,
+        )
+    return ReviewerRun(
+        severities,
+        maker.id,
+        previous,
+        note,
+        targets,
+        artifact_hashes(final_path).official,
+        previous_video=previous_video,
+    )
 
 
 def escalate(video: Path, state: VideoState, maker: Stage, reason: Escalation | None) -> None:
@@ -3883,6 +3961,8 @@ def run_stage(
                 previous=review_task.previous,
                 evidence=evidence,
                 video_targets=review_task.video_targets,
+                previous_video=review_task.previous_video,
+                required_items=review_task.severities.required,
             )
             # Freeze the effective severities and evidence, not the later pack files.
             review_path.write_bytes(freeze_review(contents, review))

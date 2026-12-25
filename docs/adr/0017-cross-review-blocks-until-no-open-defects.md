@@ -39,6 +39,7 @@ source or script is caught only by the owner at the gate.
 From the second round the reviewer is also given its own previous defects and marks each
 `resolved` or `open`; it may add new defects only at blocker severity. Judging from
 scratch every round would let two defects take turns failing and burn the budget.
+For the narrow video scene-mapping exception, see the video evidence rules below.
 
 ## The review file
 
@@ -182,6 +183,23 @@ clone; the approval of G3 is void in that case already.
   guesses instead of running a repair. Item repairs always need an indexed frame
   anchor, even without a scene map. Narration and subtitle cues can anchor repairs
   only to permitted whole stages.
+  If the reviewer reports the required `visual-review` item as `cannot_judge` and
+  the current evidence lacks a unique scene for a previously verified item
+  defect's timestamp, the reviewer may repeat that defect unchanged and open or
+  omit it. The harness retains the prior defect as unresolved history in the
+  promoted review, with the prior review hash and the revision digest of its
+  final/evidence pair. This is a reference, not a copy of the previous pixels or
+  a finding against the new revision. It cannot dispatch a repair or enter the
+  list of accepted defect identities. This also applies to open minor defects
+  from a clear review while the owner has not yet decided. Such a review
+  provides historical evidence but does not start a repair round. A `resolved` claim
+  alongside `cannot_judge` cannot settle the same unmapped defect. A failed
+  reviewer or a rubric change cannot waive history; only an owner decision ends
+  the cycle. If the prior video review cannot be verified, restore the promoted
+  bytes before dispatching another review instead of starting afresh. A waiver
+  for changed media does not waive verification of that promoted review at
+  approval; rejection remains available.
+  Validation of new defects and all other previous defects is unchanged.
 - Visual locations are `tile:SHEET:TILE` (one-based, row-major) or `time:MM:SS.mmm`.
   The excerpt quotes the corresponding timestamp from the index. Both visual forms
   identify the same defect when they refer to the same frame. Text locations are

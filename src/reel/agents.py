@@ -395,6 +395,13 @@ def agent_prompt(
                 "code, excerpt and target and mark it `open` or `resolved`. Add a new defect only "
                 "at blocker severity.\n\n"
             )
+            if review_task.video_targets is not None:
+                review += (
+                    "If the rubric requires visual-review and the new evidence has no verified scene for "
+                    "a previous visual defect targeting stage[item], report visual-review in cannot_judge. "
+                    "Keep that defect unchanged and open or omit it; Reel retains its history. "
+                    "Do not guess a replacement target.\n\n"
+                )
     prompt = review + (
         "Run this Reel stage. Read inputs without modifying them. Write every declared output "
         "at its relative path under the current staging directory. Create parent directories as needed. "

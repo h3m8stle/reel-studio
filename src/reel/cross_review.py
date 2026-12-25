@@ -37,6 +37,8 @@ MAX_ROUNDS = MAX_REVIEWS - 1
 # All agent runs of a gate cycle, retries included.
 MAX_RUNS = 12
 
+VISUAL_REVIEW_ITEM = "visual-review"
+
 SEVERITY_RANK: dict[Severity, int] = {"minor": 0, "major": 1, "blocker": 2}
 NON_BLANK = {"type": "string", "pattern": "\\S"}
 REVIEW_SCHEMA: dict[str, object] = {
@@ -268,6 +270,30 @@ class VisualBinding(StrictModel):
     checks: VisualChecks
 
 
+class VideoReviewOrigin(StrictModel):
+    """Hashes recorded at promotion: the review file and its final/evidence pair."""
+
+    review_sha256: Sha256Hex
+    media_revision: Sha256Hex
+
+
+class UnmappedDefect(StrictModel):
+    """Unresolved history, not a finding or a repair target for the current media."""
+
+    defect: Defect
+    origin: VideoReviewOrigin
+
+
+UNMAPPED_DEFECTS = TypeAdapter(tuple[UnmappedDefect, ...])
+
+
+@dataclass(frozen=True)
+class PreviousVideoReview:
+    origin: VideoReviewOrigin
+    open_defects: tuple[Defect, ...]
+    unmapped: tuple[UnmappedDefect, ...] = ()
+
+
 @dataclass(frozen=True)
 class UnjudgedItem:
     item: str
@@ -283,11 +309,14 @@ class Review:
     video: bool = False
     visual_meaning: tuple[VisualAssessment, ...] = ()
     visual_binding: VisualBinding | None = None
+    unmapped: tuple[UnmappedDefect, ...] = ()
 
     @property
     def needs_owner(self) -> bool:
         # Rubrics do not declare optional items, and visual findings never route automatic repairs.
-        return bool(self.cannot_judge) or any(item.result != "supported" for item in self.visual_meaning)
+        return bool(self.cannot_judge or self.unmapped) or any(
+            item.result != "supported" for item in self.visual_meaning
+        )
 
     @property
     def open_defects(self) -> tuple[Defect, ...]:
@@ -333,6 +362,7 @@ class ReviewerRun:
     video_targets: dict[str, tuple[str, ...] | None] | None = None
     final_digest: str | None = None
     reviewed_artifacts: tuple[str, ...] = ()
+    previous_video: PreviousVideoReview | None = None
 
 
 def validate_video_anchor(defect: Defect, evidence: Evidence) -> Frame | None:
@@ -388,6 +418,12 @@ def parse_review(
             binding = VisualBinding.model_validate(data.pop("visual_binding"))
         except ValidationError as error:
             raise InvalidReviewError(f"Invalid promoted visual evidence: {error}") from error
+    unmapped: tuple[UnmappedDefect, ...] = ()
+    if promoted and isinstance(data, dict) and "unmapped_defects" in data:
+        try:
+            unmapped = UNMAPPED_DEFECTS.validate_json(dumps(data.pop("unmapped_defects")))
+        except ValidationError as error:
+            raise InvalidReviewError(f"Invalid unmapped defect history: {error}") from error
     mismatch = best_match(REVIEW_VALIDATOR.iter_errors(data))
     if mismatch is not None or not isinstance(data, dict):
         where = "/".join(str(part) for part in mismatch.absolute_path) if mismatch else ""
@@ -444,14 +480,20 @@ def parse_review(
             check.id for check in binding.checks
         }:
             raise InvalidReviewError("Promoted visual meaning must assess each bound check exactly once.")
-    return Review(tuple(defects), items, visual_meaning=tuple(visual_meaning), visual_binding=binding)
+    return Review(
+        tuple(defects), items, visual_meaning=tuple(visual_meaning), visual_binding=binding, unmapped=unmapped
+    )
 
 
 def freeze_review(contents: bytes, review: Review) -> bytes:
     """Freeze the effective severities and the context of any visual meaning assessment."""
     data = loads(contents.decode("utf-8"))
-    for entry, defect in zip(data["defects"], review.defects, strict=True):
-        entry["severity"] = defect.severity
+    if review.unmapped:
+        data["unmapped_defects"] = [entry.model_dump(mode="json") for entry in review.unmapped]
+        data["defects"] = [defect.as_json() for defect in review.defects]
+    else:
+        for entry, defect in zip(data["defects"], review.defects, strict=True):
+            entry["severity"] = defect.severity
     if review.visual_binding is not None:
         data["visual_binding"] = review.visual_binding.model_dump(mode="json", exclude_none=True)
         data["visual_meaning"] = [
@@ -546,6 +588,21 @@ def text_anchor_matches(defect: Defect, normalized_texts: list[str]) -> bool:
     return any(excerpt in text for text in normalized_texts)
 
 
+def _unmapped_previous_defects(
+    previous: tuple[Defect, ...], evidence: Evidence
+) -> dict[tuple[str, ...], Defect]:
+    unmapped = {}
+    for defect in previous:
+        if not defect.location.startswith(("tile:", "time:")) or defect.repair_target[1] is None:
+            continue
+        moment = fullmatch(r"([0-9]{2,}):([0-5][0-9])\.([0-9]{3})", normalize_whitespace(defect.excerpt))
+        if moment is not None:
+            minutes, seconds, milliseconds = map(int, moment.groups())
+            if evidence.scene_target((minutes * 60 + seconds) * 1000 + milliseconds) is None:
+                unmapped[defect.identity(video=True)] = defect
+    return unmapped
+
+
 def validate_review(
     review: Review,
     *,
@@ -554,6 +611,8 @@ def validate_review(
     previous: tuple[Defect, ...] | None,
     evidence: Evidence | None = None,
     video_targets: dict[str, tuple[str, ...] | None] | None = None,
+    previous_video: PreviousVideoReview | None = None,
+    required_items: Iterable[str] = (),
 ) -> Review:
     """Validate the review and bind visual assessments to the evidence for promotion."""
     review = bind_visual_meaning(review, evidence)
@@ -564,9 +623,26 @@ def validate_review(
     carried_anchors = (
         {(*defect.identity(video=False), defect.location) for defect in previous or ()} if video else set()
     )
+    unmapped = (
+        _unmapped_previous_defects(previous_video.open_defects, evidence)
+        if evidence is not None
+        and video
+        and previous_video is not None
+        and VISUAL_REVIEW_ITEM in required_items
+        and any(item.item == VISUAL_REVIEW_ITEM for item in review.cannot_judge)
+        else {}
+    )
+    historical: set[tuple[str, ...]] = set()
     for defect in review.defects:
         label = f"defect {defect.code!r} at {defect.location!r}"
         identity = defect.identity(video=video)
+        if identity in seen:
+            raise InvalidReviewError(f"The review file repeats {label}.")
+        seen.add(identity)
+        if (old := unmapped.get(identity)) is not None and old.location == defect.location:
+            # A resolved claim cannot settle a scene the reviewer says it could not judge.
+            historical.add(identity)
+            continue
         if evidence is not None and video_targets is not None:
             # Only an unchanged resolved anchor can refer to evidence removed by the repair.
             if (
@@ -578,9 +654,6 @@ def validate_review(
             raise InvalidReviewError(
                 f"The review file targets stage {defect.target!r} with {label}; use {target!r}."
             )
-        if identity in seen:
-            raise InvalidReviewError(f"The review file repeats {label}.")
-        seen.add(identity)
         if identity not in carried:
             if defect.status == "resolved":
                 raise InvalidReviewError(
@@ -591,10 +664,24 @@ def validate_review(
         if evidence is None and defect.status == "open" and not text_anchor_matches(defect, texts):
             raise InvalidReviewError(f"The excerpt of {label} does not occur in the reviewed artifacts.")
     missing = carried - seen
+    missing.difference_update(unmapped)
     if missing:
         codes = ", ".join(sorted(repr(identity[0]) for identity in missing))
         raise InvalidReviewError(f"The review file must mark each previous defect open or resolved: {codes}.")
-    return review
+    if previous_video is None:
+        return review
+    retained = tuple(
+        UnmappedDefect(defect=defect, origin=previous_video.origin)
+        for identity, defect in unmapped.items()
+        if identity in historical or identity not in seen
+    )
+    return replace(
+        review,
+        defects=tuple(defect for defect in review.defects if defect.identity(video=True) not in historical)
+        if historical
+        else review.defects,
+        unmapped=(*previous_video.unmapped, *retained),
+    )
 
 
 type ReviewDecision = Literal["clear", "rerun"] | Escalation
@@ -692,6 +779,7 @@ class CrossReviewSummary:
     visual_binding: VisualBinding | None = None
     pending_escalation: Escalation | None = None
     repair_error: str | None = None
+    unmapped: tuple[UnmappedDefect, ...] = ()
 
 
 def summarize_cross_review(
@@ -748,6 +836,7 @@ def summarize_cross_review(
         visual_meaning=review.visual_meaning if review is not None else (),
         visual_binding=review.visual_binding if review is not None else None,
         pending_escalation=pending_escalation,
+        unmapped=review.unmapped if review is not None else (),
     )
 
 
@@ -800,10 +889,11 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
     escalation = summary.escalation or summary.pending_escalation
     if escalation is not None:
         explanation = ESCALATION_TEXT[escalation]
-        if escalation == "cannot_judge" and any(
-            item.result != "supported" for item in summary.visual_meaning
-        ):
-            explanation = "visual meaning findings need the owner's decision"
+        if escalation == "cannot_judge":
+            if summary.unmapped:
+                explanation = "previous visual defects have no verified scene mapping"
+            elif any(item.result != "supported" for item in summary.visual_meaning):
+                explanation = "visual meaning findings need the owner's decision"
         if summary.repair_error is not None:
             explanation = "the writer could not repair the draft before reaching the retry or run limit"
         if summary.escalation is not None:
@@ -832,6 +922,21 @@ def describe_cross_review(summary: CrossReviewSummary, *, detailed: bool) -> lis
         lines.extend(f"Minor defect: {describe_defect(defect)}" for defect in summary.minor)
         if summary.visual_binding is not None:
             lines.extend(describe_visual_meaning(summary.visual_binding, summary.visual_meaning))
+    for entry in summary.unmapped:
+        defect = entry.defect
+        lines.append(
+            f"Unmapped previous defect (still unresolved): [{defect.severity}] "
+            f"{_escape_cli_line(defect.code)} at {_escape_cli_line(defect.location)}: {defect.excerpt!r} "
+            f"(historical target: {_escape_cli_line(defect.target)})"
+        )
+        if detailed:
+            lines.extend(
+                (
+                    f"  Previous suggestion: {_escape_cli_line(defect.suggestion)}",
+                    f"  Previous review SHA-256: {entry.origin.review_sha256}",
+                    f"  Previous media revision (final and evidence): {entry.origin.media_revision}",
+                )
+            )
     lines.extend(f"Cannot judge: {_escape_cli_line(item)}" for item in summary.cannot_judge)
     for acceptance in summary.accepted:
         for key in acceptance.defects:
