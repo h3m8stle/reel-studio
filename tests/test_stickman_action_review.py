@@ -422,6 +422,52 @@ def test_recovered_reach_stall_does_not_hide_missing_release_hand(
 
 
 @pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+@pytest.mark.parametrize(
+    ("first_missing", "time_ms", "missing_switch"),
+    [(31, 1033, False), (32, 1066, False), (32, 1066, True)],
+)
+def test_frozen_contact_does_not_explain_later_missing_hand(
+    channel: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_missing: int,
+    time_ms: int,
+    missing_switch: bool,
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    preview = channel / "videos/lamp/artifacts/preview"
+    renderer = channel / "packs/stickman-b3/draw.mjs"
+    drawing = renderer.read_text()
+    if missing_switch:
+        # The switch disappears at contact, and the hand recovers before its separate gap.
+        drawing = drawing.replace("  shape(button.x,button.y,", "  if (t !== press) shape(button.x,button.y,")
+        pose = "t <= press ? approach : t"
+    else:
+        # Stay at the starting pose until the hand disappears, then recover at the last hold frame.
+        pose = "t < 34 ? approach : t"
+    drawing = drawing.replace("keyState(hand, t)", f"keyState(hand, {pose})")
+    drawing = drawing.replace(
+        "  line(paper, 15,", f"  if (t < {first_missing} || t >= 34) {{\n  line(paper, 15,"
+    )
+    renderer.write_text(
+        drawing.replace("  circle(x,y,handRadius,paper);", "  circle(x,y,handRadius,paper);\n  }")
+    )
+
+    report = _tick_report(runner, preview)
+    assert report["status"] == "warning"
+    expected = [(30, 1000, "hand", "frozen"), (first_missing, time_ms, "hand", "insufficient_evidence")]
+    if missing_switch:
+        expected.append((30, 1000, "switch", "insufficient_evidence"))
+    assert sorted((f["frame"], f["time_ms"], f["subject"], f["code"]) for f in report["findings"]) == sorted(
+        expected
+    )
+    for finding in report["findings"]:
+        assert _decode_picture(_evidence(preview, finding)) == _decode_picture(
+            preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{finding['frame']})"
+        )
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
 def test_caption_then_missing_hand_across_release(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
