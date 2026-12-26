@@ -88,9 +88,12 @@ def _caption_cues(value: object, duration_ms: int, *, canonical: bool = False) -
     return cues
 
 
-def _recording_clock(samples: int, rate: int) -> tuple[int, int]:
+def _require_recording_bounds(samples: int, rate: int) -> None:
     if not (8000 <= rate <= 48000 and 2 * rate <= samples <= 10 * rate):
         raise ValueError("Expected a 2–10 second PCM WAV at 8–48 kHz.")
+
+
+def _recording_clock(samples: int, rate: int) -> tuple[int, int]:
     return (samples * FPS + rate - 1) // rate, samples * 1000 // rate
 
 
@@ -109,6 +112,7 @@ def recording(digest: str, directory: Path) -> tuple[int, int]:
     take.write_bytes(data)
     with wave.open(str(take)) as wav:
         rate, samples = int(wav.getframerate()), int(wav.getnframes())
+        _require_recording_bounds(samples, rate)
         if wav.getnchannels() not in (1, 2) or wav.getsampwidth() != 2:
             raise ValueError("Expected mono or stereo 16-bit PCM.")
         if len(wav.readframes(samples)) != samples * 2 * wav.getnchannels():
@@ -299,7 +303,9 @@ def verify_preview(bundle: Path) -> None:
     clock = re.fullmatch(r"reel-b3:([0-9a-f]{64}):([0-9]{1,6}):([0-9]{1,5})", pin or "")
     if clock is None or clock[1] != inputs.get("recording_sha256"):
         raise ValueError("Invalid B3 recording pin.")
-    expected_frames, duration_ms = _recording_clock(int(clock[2]), int(clock[3]))
+    samples, rate = int(clock[2]), int(clock[3])
+    _require_recording_bounds(samples, rate)
+    expected_frames, duration_ms = _recording_clock(samples, rate)
     if (
         type(inputs.get("duration_ms")) is not int
         or inputs["duration_ms"] != duration_ms

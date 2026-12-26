@@ -58,6 +58,10 @@ def stage_fingerprint(
     pack_dir: Path,
     recorded_files: Mapping[str, str] | None = None,
 ) -> str:
+    brief = inputs.get("brief")
+    # The installed probe may open the brief; never pass it a special file.
+    if brief is not None and not brief.is_file():
+        raise ReelError(f"Brief must be a regular file: {brief.name}")
     dependencies = {}
     for name, path in used_files.items():
         if isinstance(stage, AgentStage) and name == stage.prompt:
@@ -70,7 +74,7 @@ def stage_fingerprint(
     if isinstance(stage, CommandStage) and "runtime_identity.py" in used_files:
         probe = Path(__file__).parent / "packs" / pack_dir.name / "runtime_identity.py"
         if probe.is_file():
-            runtime = _runtime_digest(pack_dir, probe, inputs.get("brief"))
+            runtime = _runtime_digest(pack_dir, probe, brief)
             dependencies[probe.name] = digest_payload([dependencies[probe.name], runtime])
 
     # Distinguish an artifact directory from a file containing its hash inventory.

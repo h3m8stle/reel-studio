@@ -128,6 +128,26 @@ def test_runtime_change_invalidates_before_render(
     assert "preview: stale" in status.output
 
 
+def test_nonregular_brief_is_rejected_before_runtime_probe(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    first = runner.invoke(main, ["tick", "lamp"])
+    assert first.exit_code == 0, first.output
+
+    brief = channel / "videos/lamp/brief.md"
+    brief.unlink()
+    os.mkfifo(brief)
+    # Fail fast if the probe is launched, rather than opening a writerless FIFO.
+    probe_python = stub_b3_drawing / "python3"
+    probe_python.write_text("#!/bin/sh\nexit 1\n")
+    probe_python.chmod(0o755)
+    for command in ("status", "tick"):
+        result = runner.invoke(main, [command, "lamp"])
+        assert "Brief must be a regular file: brief.md" in result.output
+        assert "Cannot determine runtime" not in result.output
+
+
 def test_relative_path_tracks_the_tools_used_for_render_and_check(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
 ) -> None:
@@ -329,6 +349,42 @@ def test_gate_rejects_delayed_audio_with_matching_clip_hash(
     assert failed.exit_code == 1, failed.output
     assert "preview-clip did not pass" in failed.output
     assert "presentation start" in failed.output
+
+
+@pytest.mark.usefixtures("stub_b3_drawing")
+@pytest.mark.parametrize(
+    ("sample_rate", "data_size", "diagnostic"),
+    [
+        (48000, 0xFFFFFFFE, "Expected a 2–10 second PCM WAV at 8–48 kHz."),
+        (48001, 192004, "Expected a 2–10 second PCM WAV at 8–48 kHz."),
+        (48000, 194000, "Truncated WAV."),
+    ],
+    ids=["oversized-frame-count", "out-of-range-rate", "truncated-valid-header"],
+)
+def test_wav_header_diagnostics(
+    channel: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_rate: int,
+    data_size: int,
+    diagnostic: str,
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    video = channel / "videos/lamp"
+    brief = video / "brief.md"
+    inputs = json.loads(brief.read_bytes())
+    wave_bytes = bytearray((tmp_path / f"{inputs['recording_sha256']}.wav").read_bytes())
+    struct.pack_into("<II", wave_bytes, 24, sample_rate, 2 * sample_rate)
+    struct.pack_into("<I", wave_bytes, 40, data_size)
+    digest = sha256(wave_bytes).hexdigest()
+    (tmp_path / f"{digest}.wav").write_bytes(wave_bytes)
+    inputs["recording_sha256"] = digest
+    brief.write_text(json.dumps(inputs))
+
+    result = runner.invoke(main, ["tick", "lamp"])
+    assert result.exit_code == 1, result.output
+    assert diagnostic in result.output
+    assert not (video / "artifacts/preview/clip").exists()
 
 
 @pytest.mark.usefixtures("stub_b3_drawing")
