@@ -96,7 +96,7 @@ def _write_renderer(channel: Path, scenario: str) -> None:
             checkpoints.append({"phase": phase, "frame": frame + plan_offset, "subjects": subjects})
         rectangles = [(lamp, lamp_rgb), ((48, 662, 444, 4), OFF)]
         if scenario == "edge_line" and phase == "end":
-            rectangles.append(((538, 550, 2, 24), MINT))
+            rectangles.append(((536, 550, 4, 24), MINT))
         elif not (scenario == "unseen_edge" and phase == "end"):
             rectangles.append((switch, switch_rgb))
         if scenario in ("frozen_hand", "static_both_hands") and phase == "contact":
@@ -108,13 +108,15 @@ def _write_renderer(channel: Path, scenario: str) -> None:
             ]
         if scenario == "static_both_hands" and phase != "end":
             rectangles += [(resting_hand, PAPER), (contact_hand, PAPER)]
-        elif scenario == "both_snapped":
+        elif scenario in ("both_snapped", "covered_snap"):
             rectangles.append((contact_hand if phase == "contact" else resting_hand, PAPER))
         elif scenario == "frozen_hand":
             rectangles.append((resting_hand, PAPER))
-        elif not (scenario == "missing_hand" and frame == 16):
+        elif (scenario, frame) not in (("missing_hand", 16), ("mixed_hold", 31)):
             rectangles.append((hand, PAPER))
-        if scenario == "covered_hand" and frame == 30:
+        if (scenario in ("covered_hand", "covered_snap") and frame == 30) or (
+            scenario == "mixed_hold" and frame == 32
+        ):
             rectangles += [((90, 412, 264, 64), BLACK)]
             # Opaque caption covering the hand but not the switch.
             rectangles += [((x, 433, 4, 24), WHITE) for x in range(107, 349, 12)]
@@ -283,6 +285,29 @@ def test_matching_poses_do_not_hide_two_stalls(action_preview: tuple[CliRunner, 
         ("frozen", "contact", 19),
         ("frozen", "end", 36),
     ]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("mixed_hold", [("insufficient_evidence", 31), ("occluded", 32)]),
+        ("covered_snap", [("occluded", 30), ("frozen", 19), ("frozen", 36)]),
+    ],
+)
+def test_contact_evidence_does_not_mask_other_defects(
+    action_preview: tuple[CliRunner, Path, Path], scenario: str, expected: list[tuple[str, int]]
+) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, scenario)
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == "warning"
+    assert [(f["code"], f["frame"]) for f in report["findings"]] == expected
+    for finding in report["findings"]:
+        assert _decode_picture(_evidence(preview, finding)) == _decode_picture(
+            preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{finding['frame']})"
+        )
 
 
 def test_unchanged_hand_probes_do_not_prove_movement(action_preview: tuple[CliRunner, Path, Path]) -> None:
