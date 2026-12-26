@@ -11,6 +11,8 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
+from typing import TypedDict
+from unicodedata import category
 
 from runtime_identity import canvas_installation, executable
 
@@ -33,8 +35,47 @@ def sha256_file(path: Path) -> str:
         return file_digest(stream, "sha256").hexdigest()
 
 
-def contact_frame(cue_ms: int) -> int:
-    return (cue_ms * FPS + 999) // 1000
+def _frame_at_or_after(ms: int) -> int:
+    return (ms * FPS + 999) // 1000
+
+
+class CaptionCue(TypedDict):
+    start_ms: int
+    end_ms: int
+    text: str
+    on: int
+    off: int
+
+
+def _caption_cues(value: object, duration_ms: int) -> list[CaptionCue]:
+    if not isinstance(value, list):
+        raise ValueError("Expected caption_cues to be a list.")
+    cues: list[CaptionCue] = []
+    for index, cue in enumerate(value):
+        label = f"caption_cues[{index}]"
+        if not isinstance(cue, dict) or cue.keys() != {"start_ms", "end_ms", "text"}:
+            raise ValueError(f"{label}: expected start_ms, end_ms and text.")
+        start, end, text = cue["start_ms"], cue["end_ms"], cue["text"]
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= duration_ms:
+            raise ValueError(f"{label}: expected integer times with 0 <= start_ms < end_ms inside the scene.")
+        if cues and start < cues[-1]["start_ms"]:
+            raise ValueError(f"{label}: cues must be ordered by start_ms.")
+        if cues and start < cues[-1]["end_ms"]:
+            raise ValueError(f"{label}: cues must not overlap.")
+        on, off = _frame_at_or_after(start), _frame_at_or_after(end)
+        if on == off:
+            raise ValueError(f"{label}: cue has no visible frame.")
+        if (
+            not isinstance(text, str)
+            or text.count("\n") > 1
+            or not all(line.strip() for line in text.split("\n"))
+            or any(category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in text if char != "\n")
+        ):
+            raise ValueError(
+                f"{label}: expected one or two nonempty caption lines without control characters."
+            )
+        cues.append(CaptionCue(start_ms=start, end_ms=end, text=text, on=on, off=off))
+    return cues
 
 
 def recording(digest: str, directory: Path) -> tuple[int, int]:
@@ -66,17 +107,21 @@ def preview() -> None:
         brief = json.loads(Path(os.environ["REEL_BRIEF"]).read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
         raise ValueError("Expected a JSON brief with recording_sha256 and press_ms.") from error
-    if not isinstance(brief, dict) or brief.keys() != {"recording_sha256", "press_ms"}:
-        raise ValueError("Expected recording_sha256 and press_ms in the JSON brief.")
+    if not isinstance(brief, dict) or brief.keys() - {"caption_cues"} != {"recording_sha256", "press_ms"}:
+        raise ValueError("Expected recording_sha256, press_ms and optional caption_cues in the JSON brief.")
     staging = Path(os.environ["REEL_STAGING"])
     pack = Path(__file__).parent
     with TemporaryDirectory(dir=staging) as scratch:
         directory = Path(scratch)
-        frames, duration_ms = recording(brief["recording_sha256"], directory)
-        cue = brief["press_ms"]
-        if type(cue) is not int or not 500 <= cue <= duration_ms - 500:
+        digest, press_ms = brief["recording_sha256"], brief["press_ms"]
+        frames, duration_ms = recording(digest, directory)
+        if type(press_ms) is not int or not 500 <= press_ms <= duration_ms - 500:
             raise ValueError("Leave at least half a second before and after press_ms.")
-        contact = contact_frame(cue)
+        contact = _frame_at_or_after(press_ms)
+        captions = _caption_cues(brief.get("caption_cues", []), duration_ms)
+        (directory / "caption-cues.json").write_text(
+            json.dumps(captions, ensure_ascii=False), encoding="utf-8"
+        )
         sources = {
             name: sha256_file(pack / name)
             for name in ("preview.py", "runtime_identity.py", "draw.mjs", "b3-graphics.mjs")
@@ -130,7 +175,8 @@ def preview() -> None:
                 "clip": CLIP,
                 "clip_sha256": sha256_file(clip),
             },
-            "inputs": brief,
+            "inputs": {"recording_sha256": digest, "press_ms": press_ms},
+            "caption_cues": captions,
             "build": {
                 "b3_revision": B3_REVISION,
                 "renderer_files": sources,
@@ -139,7 +185,7 @@ def preview() -> None:
                 "python": platform.python_version(),
             },
         }
-        metadata = json.dumps(handoff, indent=2, sort_keys=True)
+        metadata = json.dumps(handoff, indent=2, sort_keys=True, ensure_ascii=False)
         (bundle / "scene.json").write_text(metadata + "\n", encoding="utf-8")
 
 
@@ -158,7 +204,7 @@ def verify_preview(bundle: Path) -> None:
             and type(frames) is int
             and 2 * FPS <= frames <= 10 * FPS
             and type(cue) is int
-            and 0 < scene["contact_frame"] == contact_frame(cue) < frames
+            and 0 < scene["contact_frame"] == _frame_at_or_after(cue) < frames
         )
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid B3 scene metadata.") from error

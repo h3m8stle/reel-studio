@@ -13,14 +13,16 @@ from click.testing import CliRunner
 from reel.cli import main
 
 
-def setup_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, press_ms: int) -> CliRunner:
+def setup_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, press_ms: int, *, silent: bool = False
+) -> CliRunner:
     runner = CliRunner()
     monkeypatch.setenv("REEL_RECORDINGS", str(tmp_path))
     take = tmp_path / "take.wav"
     with wave.open(str(take), "wb") as audio:
         audio.setparams((1, 2, 48000, 0, "NONE", ""))
         pulse = (b"\x00\x40" * 48 + b"\x00\xc0" * 48) * 100
-        audio.writeframes(bytes(96 * 990) + pulse + bytes(96 * 810))
+        audio.writeframes(bytes(96 * 2000) if silent else bytes(96 * 990) + pulse + bytes(96 * 810))
     digest = sha256(take.read_bytes()).hexdigest()
     take.rename(tmp_path / f"{digest}.wav")
     brief = tmp_path / "brief.md"
@@ -370,3 +372,144 @@ def test_b3_action_and_sound_share_contact_frame(
     assert failed.exit_code != 0, failed.output
     assert "press_ms" in failed.output
     assert media.read_bytes() == original
+
+
+def set_caption_cues(brief: Path, *cues: tuple[int, int, str]) -> None:
+    data = json.loads(brief.read_bytes())
+    data["caption_cues"] = [{"start_ms": start, "end_ms": end, "text": text} for start, end, text in cues]
+    brief.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.mark.usefixtures("stub_b3_drawing")
+def test_invalid_caption_cues_preserve_promoted_bundle(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990, silent=True)
+    video = channel / "videos/lamp"
+    brief = video / "brief.md"
+    bundle = video / "artifacts/preview/clip"
+    set_caption_cues(brief, (117, 757, "Đưa tay tới."), (757, 1751, "Ấn công tắc."))
+    passed = runner.invoke(main, ["tick", "lamp"])
+    assert passed.exit_code == 0, passed.output
+    paths = (bundle / "preview.mp4", bundle / "scene.json")
+    original = [path.read_bytes() for path in paths]
+    state = video / "state.json"
+    previous = json.loads(state.read_bytes())["stages"]["preview"]["artifacts"]
+    for intervals, error in (
+        (((750, 1100), (400, 600)), "ordered"),
+        (((400, 750), (740, 1100)), "overlap"),
+        (((400, 750), (900, 2001)), "inside the scene"),
+        (((-1, 600),), "inside the scene"),
+        (((101, 120),), "no visible frame"),
+    ):
+        set_caption_cues(brief, *((start, end, "Đưa tay tới.") for start, end in intervals))
+        rejected = runner.invoke(main, ["tick", "lamp"])
+        assert rejected.exit_code == 1, rejected.output
+        assert error in rejected.output
+        assert [path.read_bytes() for path in paths] == original
+        assert json.loads(state.read_bytes())["stages"]["preview"]["artifacts"] == previous
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+def test_caption_boundary_and_text_only_edit_keep_scene_motion(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990, silent=True)
+    video = channel / "videos/lamp"
+    brief = video / "brief.md"
+    bundle = video / "artifacts/preview/clip"
+    scene = bundle / "scene.json"
+
+    def decode(*args: str) -> bytes:
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-i", "preview.mp4", *args, "-"], cwd=bundle)
+
+    def frames(filter_graph: str, pixels: int) -> list[bytes]:
+        decoded = decode(
+            "-vf", filter_graph, "-pix_fmt", "gray", "-fps_mode", "passthrough", "-f", "rawvideo"
+        )
+        assert len(decoded) == 60 * pixels
+        return [decoded[offset : offset + pixels] for offset in range(0, len(decoded), pixels)]
+
+    def caption_images() -> list[bytes]:
+        return frames("crop=440:100:50:728", 440 * 100)
+
+    def caption_rows(captions: list[bytes]) -> list[tuple[bool, bool]]:
+        middle = 440 * 50
+        return [
+            (
+                sum(value > 160 for value in image[:middle]) > 120,
+                sum(value > 160 for value in image[middle:]) > 120,
+            )
+            for image in captions
+        ]
+
+    def action() -> list[bytes]:
+        return frames("crop=400:600:52:80,scale=100:150", 100 * 150)
+
+    def difference(before: bytes, after: bytes) -> float:
+        return sum(abs(a - b) for a, b in zip(before, after, strict=True)) / len(before)
+
+    def assert_same_motion(before: list[bytes], after: list[bytes]) -> None:
+        # A caption edit can change encoder rounding, but not the action pictured.
+        assert max(difference(a, b) for a, b in zip(before, after, strict=True)) < 0.75
+
+    pilot = runner.invoke(main, ["tick", "lamp"])
+    assert pilot.exit_code == 0, pilot.output
+    pilot_handoff = json.loads(scene.read_bytes())
+    pilot_motion = action()
+    audio = decode("-vn", "-f", "s16le")
+    assert len(audio) >= 2 * 48000 * 2
+
+    # 757 ms is between frames 22 and 23, while the hand is still reaching.
+    first, second = "Ấn công tắc.", "Đèn sáng!\nBuông tay."
+    set_caption_cues(brief, (117, 757, first), (757, 1751, second))
+    result = runner.invoke(main, ["tick", "lamp"])
+    assert result.exit_code == 0, result.output
+    handoff = json.loads(scene.read_bytes())
+    assert handoff["inputs"] == pilot_handoff["inputs"]
+    assert {key: val for key, val in handoff["scene"].items() if key != "clip_sha256"} == {
+        key: val for key, val in pilot_handoff["scene"].items() if key != "clip_sha256"
+    }
+    assert [(cue["on"], cue["off"], cue["text"]) for cue in handoff["caption_cues"]] == [
+        (4, 23, first),
+        (23, 53, second),
+    ]
+    pts = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp_time",
+                "-of",
+                "json",
+                "preview.mp4",
+            ],
+            cwd=bundle,
+        )
+    )["frames"]
+    assert [float(frame["best_effort_timestamp_time"]) for frame in pts] == pytest.approx(
+        [index / 30 for index in range(60)], abs=1e-6
+    )
+    absent, one_line, two_lines = (False, False), (False, True), (True, True)
+    captions = caption_images()
+    assert caption_rows(captions) == [absent] * 4 + [one_line] * 19 + [two_lines] * 30 + [absent] * 7
+    motion = action()
+    assert_same_motion(pilot_motion, motion)
+    assert difference(motion[22], motion[23]) > 0.3
+    assert difference(motion[23], motion[24]) > 0.3
+    assert decode("-vn", "-f", "s16le") == audio
+
+    # A font missing both letters would show the same replacement glyph.
+    set_caption_cues(brief, (117, 757, "Ẩn công tắc."), (757, 1751, second))
+    edited = runner.invoke(main, ["tick", "lamp"])
+    assert edited.exit_code == 0, edited.output
+    edited_captions = caption_images()
+    assert caption_rows(edited_captions)[22:25] == [one_line, two_lines, two_lines]
+    assert any((a > 160) != (b > 160) for a, b in zip(captions[22], edited_captions[22], strict=True))
+    assert_same_motion(motion, action())
+    assert decode("-vn", "-f", "s16le") == audio

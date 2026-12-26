@@ -1,6 +1,6 @@
 // Original action study: press the switch, light the lamp, release the hand.
 import {createRequire} from 'node:module';
-import {writeFileSync} from 'node:fs';
+import {readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {drawB3Shape, keyState, validateB3} from './b3-graphics.mjs';
 
@@ -10,7 +10,7 @@ if (Number(node.split('.')[0]) < 20) {
   throw new Error('Use Node >=20. See the pack README.');
 }
 const [, , , directory, count, cue, canvasPath] = process.argv;
-const {createCanvas} = require(canvasPath);
+const {createCanvas, GlobalFonts} = require(canvasPath);
 const press = Number(cue);
 const canvas = createCanvas(540, 960);
 const ctx = canvas.getContext('2d');
@@ -33,6 +33,36 @@ function line(stroke, lineWidth, ...points) {
   const commands = points.map(([x,y], i) => [i ? 'L' : 'M', x, y]);
   shape(0, 0, {type: 'path', commands, fill: 'none', stroke, lineWidth});
 }
+const cues = JSON.parse(readFileSync(join(directory, 'caption-cues.json'), 'utf8'));
+const captionFont = cues.length
+  ? ['Arial', 'DejaVu Sans', 'Noto Sans'].find(family => GlobalFonts.has(family))
+  : undefined;
+if (cues.length && !captionFont) {
+  throw new Error('Vietnamese captions need Arial, DejaVu Sans or Noto Sans available to Canvas.');
+}
+const captions = cues.map(({text, on, off}, index) => {
+  const lines = text.split('\n');
+  for (let size = 36; size >= 26; --size) {
+    const font = `bold ${size}px "${captionFont}"`;
+    ctx.font = font;
+    if (lines.every(line => ctx.measureText(line).width <= 436)) {
+      return {lines, on, off, font};
+    }
+  }
+  throw new Error(`caption_cues[${index}]: shorten the caption or add a line break.`);
+});
+function drawCaption({lines, font}) {
+  ctx.font = font;
+  ctx.fillStyle = paper;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  let y = 816 - 45 * (lines.length - 1);
+  for (const line of lines) {
+    ctx.fillText(line, 270, y);
+    y += 45;
+  }
+}
+let captionIndex = 0;
 for (let t = 0; t < Number(count); ++t) {
   const lit = t >= press;
   const {x, y} = keyState(hand, t);
@@ -61,6 +91,9 @@ for (let t = 0; t < Number(count); ++t) {
   circle(172+37*reach,347,6,ink);
   line(paper, 15, [151+37*reach,420], [173+82*reach,498-38*reach], [x,y]);
   circle(x,y,11,paper);
+  if (captions[captionIndex]?.off === t) captionIndex++;
+  const caption = captions[captionIndex];
+  if (caption && caption.on <= t) drawCaption(caption);
   writeFileSync(join(directory, String(t).padStart(3,'0')+'.png'), canvas.toBuffer('image/png'));
 }
-console.log(JSON.stringify({node, platform: process.platform, arch: process.arch}));
+console.log(JSON.stringify({node, platform: process.platform, arch: process.arch, caption_font: captionFont}));
