@@ -6,7 +6,6 @@ import json
 import struct
 import subprocess
 import zlib
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -354,20 +353,17 @@ def _hand_transition(
     checkpoint: _Checkpoint,
     frame: memoryview,
     expected: _Probe,
-    expected_present: bool,
     previous: tuple[_Probe, memoryview, tuple[int, int]],
     offset: tuple[int, int],
 ) -> _Finding | None:
     prior, prior_frame, prior_offset = previous
     if not _disjoint(prior, expected):
-        if expected_present:
-            return _finding(
-                "insufficient_evidence",
-                "Hand pose patches overlap; motion cannot be verified.",
-                checkpoint,
-                "hand",
-            )
-        return None
+        return _finding(
+            "insufficient_evidence",
+            "Hand pose patches overlap; motion cannot be verified.",
+            checkpoint,
+            "hand",
+        )
 
     prior_here = prior.shifted(offset)
     expected_before = expected.shifted(prior_offset)
@@ -377,15 +373,13 @@ def _hand_transition(
         )
     prior_remains = _matches_fill(frame, prior_here.box, prior.rgb)
     expected_already_present = _matches_fill(prior_frame, expected_before.box, expected.rgb)
-    if expected_present and (prior_remains or expected_already_present):
+    if prior_remains or expected_already_present:
         return _finding(
             "insufficient_evidence",
             "Hand fill matches at both positions in a sampled frame; motion cannot be verified.",
             checkpoint,
             "hand",
         )
-    if not expected_present and prior_remains and not expected_already_present:
-        return _finding("frozen", "Prior hand pose remains; expected pose is missing.", checkpoint, "hand")
     return None
 
 
@@ -423,10 +417,8 @@ def _inspect(
             if name == "hand":
                 if expected_present:
                     previous_hand = planned, frame, offset
-                if prior_hand is not None:
-                    transition = _hand_transition(
-                        checkpoint, frame, planned, expected_present, prior_hand, offset
-                    )
+                if expected_present and prior_hand is not None:
+                    transition = _hand_transition(checkpoint, frame, planned, prior_hand, offset)
                     if transition is not None:
                         findings.append(transition)
                         continue
@@ -471,74 +463,87 @@ def _inspect(
     return findings
 
 
+def _observe_hand(
+    frame: memoryview,
+    offset: tuple[int, int] | None,
+    point: _Checkpoint,
+    prior: _Probe,
+    destination: _Probe,
+) -> tuple[_Probe | None, _Finding | None]:
+    if offset is None:
+        return None, _finding("insufficient_evidence", "Ground line could not be aligned.", point)
+    expected = point.subjects["hand"]
+    probe = expected.shifted(offset)
+    if not probe.in_frame():
+        return None, _finding("insufficient_evidence", "Hand path leaves the picture.", point, "hand")
+    previous = prior.shifted(offset)
+    separate = _disjoint(prior, expected)
+    if _matches_fill(frame, probe.box, probe.rgb):
+        if not separate and previous.in_frame() and _matches_fill(frame, previous.box, previous.rgb):
+            return prior, None
+        return expected, None
+    if _text_cover(frame, probe.box):
+        return None, _finding("occluded", "Text-like overlay crosses the moving hand.", point, "hand")
+    if not previous.in_frame() or not _matches_fill(frame, previous.box, previous.rgb):
+        return None, _finding("insufficient_evidence", "Hand motion cannot be located.", point, "hand")
+    if separate:
+        target = destination.shifted(offset)
+        if target.in_frame() and _matches_fill(frame, target.box, target.rgb):
+            return None, _finding("insufficient_evidence", "Both hand poses are visible.", point, "hand")
+    # An overlapping patch can keep the pose observable, but cannot prove lag.
+    return prior, None
+
+
 def _inspect_motion(
     scene: RenderedScene,
     plan: _Plan,
     start: _Checkpoint,
     end: _Checkpoint,
     samples: dict[int, memoryview],
-) -> Iterator[_Finding]:
+) -> tuple[list[_Finding], bool]:
     first = plan.hold_end if start.phase == "contact" else start.frame
     destination = end.subjects["hand"]
     prior = plan.poses[first]
-    # Start of the reach or end of the hold: only decoded fill can seed a pose.
-    first_frame = samples[first]
-    first_offset = _camera_offset(first_frame, plan.ground)
-    observed = False
-    if first_offset is not None:
-        seed = prior.shifted(first_offset)
-        observed = seed.in_frame() and _matches_fill(first_frame, seed.box, seed.rgb)
+    last_pose: _Probe | None = None
     unconfirmed: _Checkpoint | None = None
-    for number in range(first + 1, end.frame):
+    stall: _Checkpoint | None = None
+    uninterrupted = True
+    end_frozen = False
+    findings: list[_Finding] = []
+    for number in range(first, end.frame + 1):
         expected = plan.poses[number]
         point = _Checkpoint(end.phase, number, number * 1000 // scene.fps, {"hand": expected})
         frame = samples[number]
-        offset = _camera_offset(frame, plan.ground)
-        if offset is None:
-            yield _finding("insufficient_evidence", "Ground line could not be aligned.", point)
-            continue
-        probe = expected.shifted(offset)
-        if not probe.in_frame():
-            yield _finding("insufficient_evidence", "Hand path leaves the picture.", point, "hand")
-            continue
-        if _matches_fill(frame, probe.box, probe.rgb):
-            if _disjoint(prior, expected):
-                if unconfirmed is not None:
-                    yield _finding(
-                        "insufficient_evidence",
-                        "Prior pose was visible only once.",
-                        unconfirmed,
-                        "hand",
-                    )
-                    unconfirmed = None
-                prior = expected
-                observed = True
-            elif prior == expected:
-                observed = True
-            continue
-        if _text_cover(frame, probe.box):
-            yield _finding("occluded", "Text-like overlay crosses the moving hand.", point, "hand")
-            continue
-        previous = prior.shifted(offset)
-        if previous.in_frame() and _matches_fill(frame, previous.box, previous.rgb):
-            # Overlapping patches near an eased key cannot establish a stall.
-            if not _disjoint(prior, expected):
-                continue
-            target = destination.shifted(offset)
-            if target.in_frame() and _matches_fill(frame, target.box, target.rgb):
-                yield _finding("insufficient_evidence", "Both hand poses are visible.", point, "hand")
-            elif observed or unconfirmed is not None:
-                yield _finding(
-                    "frozen", "Hand remains behind its planned motion.", unconfirmed or point, "hand"
-                )
-                observed = True
+        pose, defect = _observe_hand(frame, _camera_offset(frame, plan.ground), point, prior, destination)
+        same_pose = pose is not None and pose == last_pose
+        lagging = pose is not None and _disjoint(pose, expected)
+        if unconfirmed is not None and not (same_pose and lagging):
+            findings.append(
+                _finding("insufficient_evidence", "Prior pose was visible only once.", unconfirmed, "hand")
+            )
+            unconfirmed = None
+        if lagging:
+            if same_pose:
+                stall = stall or unconfirmed or point
                 unconfirmed = None
+                if number == end.frame:
+                    end_frozen = True
+                    # Keep the keyframe timestamp only for a stall without an intervening gap or recovery.
+                    if uninterrupted:
+                        stall = end
             else:
                 unconfirmed = point
-        else:
-            yield _finding("insufficient_evidence", "Hand motion cannot be located.", point, "hand")
-    if unconfirmed is not None:
-        yield _finding("insufficient_evidence", "Prior pose was visible only once.", unconfirmed, "hand")
+        if pose is None or (stall is not None and not (same_pose and lagging)):
+            uninterrupted = False
+        if pose is not None:
+            prior = pose
+        # Only the immediately preceding decoded observation may corroborate a pose.
+        last_pose = pose
+        if first < number < end.frame and defect is not None:
+            findings.append(defect)
+    if stall is not None:
+        findings.append(_finding("frozen", "Hand remains behind its planned motion.", stall, "hand"))
+    return findings, end_frozen
 
 
 def _write_png(path: Path, frame: memoryview) -> None:
@@ -622,8 +627,16 @@ def _review_checkpoints(
             ):
                 findings.append(finding)
     for before, after in ((start, contact), (contact, end)):
+        motion, end_frozen = _inspect_motion(scene, plan, before, after, samples)
+        if end_frozen:
+            # The adjacent decoded frames establish the cause of this missing keyframe pose.
+            findings = [
+                f
+                for f in findings
+                if (f["code"], f["subject"], f["frame"]) != ("insufficient_evidence", "hand", after.frame)
+            ]
         # Keep diagnosed keyframes and the first occurrence of each other defect.
-        for defect in _inspect_motion(scene, plan, before, after, samples):
+        for defect in motion:
             if not any(
                 f["subject"] == defect["subject"]
                 and (

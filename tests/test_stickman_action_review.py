@@ -389,25 +389,40 @@ def test_renderer_can_extend_contact_without_moving_checkpoints(
 
 
 @pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
-@pytest.mark.parametrize("motion", ["normal", "stall", "single_reveal", "covered_stall"])
+@pytest.mark.parametrize(
+    ("motion", "caption_start"),
+    [
+        ("normal", 18),
+        ("stall", 18),
+        ("single_reveal", 16),
+        ("stall", 16),
+        ("single_reveal", 17),
+        ("reveal_pair", 17),
+        ("stall_through_contact", 17),
+        ("contact_only_reveal", 17),
+    ],
+)
 def test_caption_during_reach_does_not_decide_later_motion(
-    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, motion: str
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, motion: str, caption_start: int
 ) -> None:
     runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
     preview = channel / "videos/lamp/artifacts/preview"
     renderer = channel / "packs/stickman-b3/draw.mjs"
     drawing = renderer.read_text()
-    if motion in ("stall", "covered_stall"):
-        drawing = drawing.replace("keyState(hand, t)", "keyState(hand, t < press ? approach : t)")
-    elif motion == "single_reveal":
-        drawing = drawing.replace("keyState(hand, t)", "keyState(hand, t === 19 ? approach : t)")
-    hides_start = motion in ("single_reveal", "covered_stall")
-    caption_frames = "t >= 16 && t <= 18" if hides_start else "t === 18"
+    pose = {
+        "stall": "t < press ? approach : t",
+        "single_reveal": "t === 19 ? approach : t",
+        "reveal_pair": "t >= 19 && t <= 20 ? approach : t",
+        "stall_through_contact": "t <= press ? approach : t",
+        "contact_only_reveal": "t === press ? approach : t",
+    }.get(motion)
+    if pose is not None:
+        drawing = drawing.replace("keyState(hand, t)", f"keyState(hand, {pose})")
     renderer.write_text(
         drawing.replace(
             "  circle(x,y,handRadius,paper);",
             f"""  circle(x,y,handRadius,paper);
-  if ({caption_frames}) {{
+  if (t >= {caption_start} && t <= 18) {{
     ctx.fillStyle = '#000';
     ctx.fillRect(90, 480, 260, 64);
     ctx.fillStyle = '#fff';
@@ -418,15 +433,16 @@ def test_caption_during_reach_does_not_decide_later_motion(
     )
 
     report = _tick_report(runner, preview)
-    expected = (
-        [("occluded", "hand", "start", 16, 533), ("occluded", "hand", "contact", 17, 566)]
-        if hides_start
-        else [("occluded", "hand", "contact", 18, 600)]
-    )
-    if motion in ("stall", "covered_stall"):
+    caption_frame = max(17, caption_start)
+    expected = [("occluded", "hand", "contact", caption_frame, caption_frame * 1000 // 30)]
+    if caption_start == 16:
+        expected.insert(0, ("occluded", "hand", "start", 16, 533))
+    if motion in ("stall", "reveal_pair", "stall_through_contact"):
         expected.append(("frozen", "hand", "contact", 19, 633))
     elif motion == "single_reveal":
         expected.append(("insufficient_evidence", "hand", "contact", 19, 633))
+    elif motion == "contact_only_reveal":
+        expected.insert(0, ("insufficient_evidence", "hand", "contact", 30, 1000))
     assert report["status"] == "warning"
     locations = [(f["code"], f["subject"], f["phase"], f["frame"], f["time_ms"]) for f in report["findings"]]
     assert locations == expected
