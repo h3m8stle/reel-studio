@@ -395,6 +395,33 @@ def test_caption_evidence_matches_the_encoded_contact_and_is_replaced_on_rebuild
 
 
 @pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+def test_recovered_reach_stall_does_not_hide_missing_release_hand(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    preview = channel / "videos/lamp/artifacts/preview"
+    renderer = channel / "packs/stickman-b3/draw.mjs"
+    # Recover at contact and hold normally. Remove the arm and hand only on release frame 35.
+    drawing = renderer.read_text().replace("keyState(hand, t)", "keyState(hand, t < press ? approach : t)")
+    renderer.write_text(
+        drawing.replace("  line(paper, 15,", "  if (t !== press + 5) {\n  line(paper, 15,").replace(
+            "  circle(x,y,handRadius,paper);", "  circle(x,y,handRadius,paper);\n  }"
+        )
+    )
+
+    report = _tick_report(runner, preview)
+    assert report["status"] == "warning"
+    assert [(f["code"], f["subject"], f["phase"], f["frame"], f["time_ms"]) for f in report["findings"]] == [
+        ("frozen", "hand", "contact", 19, 633),
+        ("insufficient_evidence", "hand", "end", 35, 1166),
+    ]
+    for finding in report["findings"]:
+        assert _decode_picture(_evidence(preview, finding)) == _decode_picture(
+            preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{finding['frame']})"
+        )
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
 def test_renderer_can_extend_contact_without_moving_checkpoints(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
