@@ -121,6 +121,7 @@ def recording(digest: str, directory: Path) -> tuple[int, int]:
 def preview() -> None:
     # Capture the harness pin before loading the channel's copy of the runtime helpers.
     runtime_identity = os.environ.get("REEL_RUNTIME_IDENTITY")
+    from action_review import RenderedScene, review_action
     from runtime_identity import canvas_installation, caption_font, executable
 
     try:
@@ -145,7 +146,13 @@ def preview() -> None:
         )
         sources = {
             name: sha256_file(pack / name)
-            for name in ("preview.py", "runtime_identity.py", "draw.mjs", "b3-graphics.mjs")
+            for name in (
+                "preview.py",
+                "runtime_identity.py",
+                "draw.mjs",
+                "b3-graphics.mjs",
+                "action_review.py",
+            )
         }
         ffmpeg = executable("ffmpeg")
         ffmpeg_version = run(ffmpeg, "-version", cwd=directory).stdout.decode(errors="replace").splitlines()
@@ -174,6 +181,7 @@ def preview() -> None:
             str(frames),
             str(contact),
             str(canvas),
+            SCENE_ID,
             *font_args,
             cwd=pack,
         )
@@ -202,6 +210,7 @@ def preview() -> None:
         bundle = staging / "clip"
         bundle.mkdir()
         clip = (directory / CLIP).replace(bundle / CLIP)
+        clip_sha256 = sha256_file(clip)
         handoff = {
             "schema_version": 1,
             "fps": FPS,
@@ -211,7 +220,7 @@ def preview() -> None:
                 "end_frame": frames,
                 "contact_frame": contact,
                 "clip": CLIP,
-                "clip_sha256": sha256_file(clip),
+                "clip_sha256": clip_sha256,
             },
             "inputs": {"recording_sha256": digest, "press_ms": press_ms, "duration_ms": duration_ms},
             "caption_cues": captions,
@@ -225,6 +234,12 @@ def preview() -> None:
         }
         metadata = json.dumps(handoff, indent=2, sort_keys=True, ensure_ascii=False)
         (bundle / "scene.json").write_text(metadata + "\n", encoding="utf-8")
+        review_action(
+            RenderedScene(clip, clip_sha256, SCENE_ID, FPS, frames, contact),
+            directory / "action-plan.json",
+            staging / "action-evidence",
+            ffmpeg,
+        )
 
 
 def verify_preview(bundle: Path) -> None:
