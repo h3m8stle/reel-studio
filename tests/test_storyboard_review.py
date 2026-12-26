@@ -148,6 +148,58 @@ def test_diagnostics_cannot_bypass_storyboard_approval(storyboard_video):
     assert result.read_text().strip() == "ran"
 
 
+@pytest.mark.parametrize("storyboard_video", ["diagnostic"], indirect=True)
+@pytest.mark.parametrize("edited", ["report.txt", "render.json", "storyboard.html"])
+def test_mixed_storyboard_waits_for_whole_pair_rejection(storyboard_video, edited):
+    video, adapter, *_ = storyboard_video
+    board = video / "artifacts/collect-scenes"
+    result = video / "artifacts/consume/result"
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    initial = gate_revision(video, "storyboard", "collect-scenes")
+    path = board / edited
+    original = path.read_bytes()
+    path.write_bytes(b"edited")
+
+    shown = invoke("gate", "show", video.name, "storyboard")
+    assert "storyboard (collect-scenes): waiting" in shown
+    assert "same promotion" in shown
+    assert "report: " not in shown
+    rejection = shown.split("Revision: ", 1)[1].splitlines()[0]
+    assert rejection != initial
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    assert path.read_bytes() == b"edited"
+    assert not result.exists()
+    assert "nothing to approve" in invoke("approve", video.name, "storyboard", rejection, success=False)
+    note = ("--note", "Regenerate the entire storyboard.")
+    invoke("reject", video.name, "storyboard", rejection, "--item", "draw[scene-002]", *note, success=False)
+    invoke("reject", video.name, "storyboard", rejection, *note)
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    assert path.read_bytes() == original
+    assert adapter.drawn == SCENES
+    fresh = gate_revision(video, "storyboard", "collect-scenes")
+    assert fresh not in (initial, rejection)
+    invoke("approve", video.name, "storyboard", initial, success=False)
+    invoke("reject", video.name, "storyboard", fresh, *note, success=False)
+    assert not result.exists()
+    invoke("approve", video.name, "storyboard", fresh)
+    assert "is complete" in invoke("tick", video.name)
+    assert result.read_text().strip() == "ran"
+
+
+@pytest.mark.parametrize("storyboard_video", ["diagnostic"], indirect=True)
+def test_new_storyboard_producer_regenerates_without_rejecting_stale_pair(channel, storyboard_video):
+    video, *_ = storyboard_video
+    invoke("tick", video.name)
+    report = video / "artifacts/collect-scenes/report.txt"
+    report.write_text("edited")
+    collector = channel / "packs/science-shorts/storyboard_preview.py"
+    with collector.open("a") as script:
+        script.write('\n(staging / "report.txt").write_text("new producer")\n')
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    assert report.read_text() == "new producer"
+    assert not (video / "artifacts/consume").exists()
+
+
 def test_storyboard_repairs_wait_for_approval_before_render(storyboard_video, attempts, muxes):
     video, adapter, g2, style = storyboard_video
     artifacts = video / "artifacts"

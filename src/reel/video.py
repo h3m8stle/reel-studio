@@ -681,9 +681,13 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
                 close(fd)
 
 
-def _storyboard_outputs_match(video: Path, stage: Stage, progress: StageState) -> bool:
+def _storyboard_is_current(video: Path, stage: Stage, progress: StageState) -> bool:
     if progress.status != "complete":
         return False
+    # A mixed diagnostic pair needs a rejection decision, not automatic recollection.
+    # Let stage_gate_review inspect the pair while the producer fingerprint is current.
+    if stage.has_diagnostics:
+        return True
     if missing_artifacts(video, official_paths(stage).values()):
         return False
     hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
@@ -715,7 +719,7 @@ def stage_gate_review(
         if later.id not in stage.review_chain
     )
     if storyboard:
-        current = current and _storyboard_outputs_match(video, stage, state.stages[stage.id])
+        current = current and _storyboard_is_current(video, stage, state.stages[stage.id])
     reviewed = recorded_review(state, stage)
     record = gate_record(state, stage)
     media_current = False
@@ -2531,7 +2535,10 @@ def decide_gate(
 
         stage = next(stage for stage in pipeline.stages if stage.id == review.stage)
         drawing = storyboard_draw_stage(stage, pipeline.stages)
-        if item is not None or (drawing is not None and note is not None):
+        if drawing is not None and review.nothing_to_approve:
+            if item is not None:
+                raise ReelError("Reject the mismatched storyboard without --item to regenerate the pair.")
+        elif item is not None or (drawing is not None and note is not None):
             if item is None or drawing is None or note is None:
                 raise ReelError("Reject a storyboard with --item 'draw[scene-id]' and a note.")
             _reject_storyboard_item(video, state, stage, drawing, gate, revision, item, note)
@@ -3155,7 +3162,7 @@ def run_pipeline_pass(
         inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
         current = progress.fingerprint == inputs.fingerprint
         if current and drawing is not None:
-            current = _storyboard_outputs_match(video, stage, progress)
+            current = _storyboard_is_current(video, stage, progress)
         # The maker and review stage of a cross-review share the maker's gate cycle.
         maker = reviewed_stage(pipeline, index)
         cycle_stage = maker if maker is not None else (stage if stage.review is not None else None)
