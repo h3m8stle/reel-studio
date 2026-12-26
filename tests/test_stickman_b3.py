@@ -253,8 +253,9 @@ def test_b3_approval_binds_timing_and_rechecks_official_clip(
     assert shown.exit_code == 0, shown.output
     assert "same promotion" in shown.output
     assert "action-evidence" not in shown.output
-    assert "Revision:" not in shown.output
-    failed = runner.invoke(main, ["approve", "lamp", "style", revision])
+    rejection = style_revision(runner)
+    assert rejection != revision
+    failed = runner.invoke(main, ["approve", "lamp", "style", rejection])
     assert failed.exit_code == 1, failed.output
     assert "same promotion" in failed.output
     assert_invalid_preview(channel, bundle, "does not match the SHA-256 in scene.json")

@@ -175,9 +175,8 @@ def test_tick_reviews_regenerated_clip_not_diagnostics(
     if clip == "changed":
         # Restoring just the old clip must not bless the new clip's evidence.
         (report.parent.parent / "final.mp4").write_text("original")
-        mismatched = runner.invoke(main, ["tick", "rain"])
-        assert mismatched.exit_code == 1, mismatched.output
-        assert "same promotion" in mismatched.output
+        assert "Waiting for gate 'final-review'" in invoke(runner, "tick", "rain")
+        assert "same promotion" in invoke(runner, "gate", "show", "rain")
 
 
 def test_first_diagnostic_opt_in_reopens_legacy_approval(channel, tmp_path):
@@ -256,25 +255,37 @@ def test_checkout_recovers_only_the_approved_clip_with_new_evidence(
 
 
 @pytest.mark.parametrize("artifact", ["final.mp4", "evidence/report.json"])
-def test_approval_requires_media_and_evidence_from_the_same_run(channel, tmp_path, artifact):
+@pytest.mark.parametrize("approved", [False, True])
+def test_mixed_promotion_requires_rejection_before_regeneration(
+    channel, tmp_path, monkeypatch, artifact, approved
+):
     configure_preview(channel)
     runner = CliRunner()
     start_video(tmp_path, runner)
     invoke(runner, "tick", "rain")
     approve(runner, "voice-review")
     invoke(runner, "tick", "rain")
+    if approved:
+        approve(runner, "final-review")
+    output = channel / "videos/rain/artifacts/finish"
+    (output / artifact).write_text("edited")
     listing = invoke(runner, "gate", "show", "rain")
-    (channel / "videos/rain/artifacts/finish" / artifact).write_text("edited")
-    for command in (("gate", "show", "rain"), ("status", "rain")):
-        inspection = invoke(runner, *command)
-        assert "final-review (finish): blocked" in inspection
+    for inspection in (listing, invoke(runner, "status", "rain")):
+        assert "final-review (finish): waiting" in inspection
         assert "same promotion" in inspection
         assert "report: " not in inspection
-        assert "Revision: " not in inspection
-    revision = next(line.split(": ", 1)[1] for line in listing.splitlines() if line.startswith("Revision: "))
+    revision = listing.split("Revision: ", 1)[1].splitlines()[0]
     result = runner.invoke(main, ["approve", "rain", "final-review", revision])
     assert result.exit_code == 1, result.output
-    assert "same promotion" in result.output
+    assert "nothing to approve" in result.output
+    invoke(runner, "reject", "rain", "final-review", revision, "--note", "Regenerate the pair.")
+    monkeypatch.setenv("TEST_REPORT", "regenerated")
+    assert "Waiting for gate 'final-review'" in invoke(runner, "tick", "rain")
+    assert (output / "final.mp4").read_text() == "original"
+    assert (output / "evidence/report.json").read_text() == "regenerated"
+    assert "artifacts/finish/evidence" in invoke(runner, "gate", "show", "rain")
+    approve(runner, "final-review")
+    assert "is complete" in invoke(runner, "tick", "rain")
 
 
 @pytest.mark.parametrize("tamper", ["content", "mode", "missing"])
@@ -298,8 +309,13 @@ def test_diagnostic_integrity_is_required_even_after_approval(channel, tmp_path,
     else:
         report.write_text("edited")
     result = runner.invoke(main, ["tick", "rain"])
-    assert result.exit_code == 1, result.output
-    assert "evidence" in result.output
+    if tamper == "missing":
+        assert result.exit_code == 1, result.output
+        assert "evidence" in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert "Waiting for gate 'final-review'" in result.output
+        assert "same promotion" in invoke(runner, "gate", "show", "rain")
     assert (output / "final.mp4").read_text() == "original"
     assert "final-review (finish): approved" not in invoke(runner, "status", "rain")
 

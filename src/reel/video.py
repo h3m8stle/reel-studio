@@ -93,6 +93,7 @@ from reel.gates import (
     approval_output_digest,
     check_reviewed_artifacts,
     collection_revision,
+    empty_revision,
     foreach_gate,
     inspect_gate,
     item_review_digest,
@@ -686,7 +687,7 @@ def _storyboard_outputs_match(video: Path, stage: Stage, progress: StageState) -
     if missing_artifacts(video, official_paths(stage).values()):
         return False
     hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
-    return progress.artifacts == {name: artifact.official for name, artifact in hashes.items()}
+    return progress.artifacts == promoted_hashes(stage, hashes)
 
 
 def stage_gate_review(
@@ -749,10 +750,11 @@ def stage_gate_review(
         approval_block = (
             f"The cap of agent runs was reached before stage {stage.id!r} made anything to review"
         )
+    gate = state.gates.get(stage.gate, GateState())
     review = review_gate(
         video,
         stage,
-        state.gates.get(stage.gate, GateState()),
+        gate,
         complete=retained or (state.stages[stage.id].status == "complete" and review_clear),
         reachable=reachable,
         downstream_started=downstream_started,
@@ -765,22 +767,23 @@ def stage_gate_review(
         for name, digest in promoted_hashes(stage, review.artifact_hashes).items():
             if digest == promoted.get(name):
                 continue
+            # A mixed pair has no approvable artifact revision. Rejecting it starts a fresh run.
             return replace(
                 review,
-                status="blocked",
+                status="waiting" if reachable else "upcoming",
                 paths={key: path for key, path in review.paths.items() if not stage.produces[key].diagnostic},
-                revision=None,
+                revision=empty_revision(video, stage, gate.review_round, reviewed, gate.g1_generation)
+                if reachable
+                else None,
                 error=f"{review.paths[name]} changed. Media and diagnostics need the same promotion. "
-                "Restore the artifact or remove it and run reel tick to regenerate the stage.",
+                "Restore it or reject the gate with a note and run reel tick to regenerate the pair.",
+                nothing_to_approve=True,
                 artifact_hashes={},
             )
     if (
         storyboard
         and review.revision is not None
-        and (
-            {name: hashes.official for name, hashes in review.artifact_hashes.items()}
-            != state.stages[stage.id].artifacts
-        )
+        and promoted_hashes(stage, review.artifact_hashes) != state.stages[stage.id].artifacts
     ):
         return replace(review, status="upcoming", revision=None, artifact_hashes={})
     if (
