@@ -13,7 +13,8 @@ from test_video_review import VideoReviewer
 from reel import gates
 from reel.agents import AGENT_ADAPTERS
 from reel.cli import main
-from reel.video import VideoState, show_gate
+from reel.pipeline import load_pipeline
+from reel.video import VideoSettings, VideoState, show_gate
 
 
 @pytest.fixture
@@ -713,8 +714,10 @@ def seed_recording(channel, runner, adapter, tmp_path, monkeypatch, narration):
     state = VideoState.load(video)
     record = state.gates["g2"]
     record.approved_revision = gate.revision
+    pipeline = load_pipeline(channel, VideoSettings.read(video / "video.yaml").pipeline)
+    script = next(stage for stage in pipeline.stages if stage.id == gate.stage)
     record.approved_output = gates.approval_output_digest(
-        state.stages["script"].fingerprint, gate.artifact_hashes
+        script, state.stages[script.id].fingerprint, gate.artifact_hashes
     )
     record.cross_review.reset_cycle()
     state.save(video)

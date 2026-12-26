@@ -11,7 +11,7 @@ from typing import TypedDict
 
 import pytest
 from click.testing import CliRunner
-from test_stickman_b3 import setup_preview
+from test_stickman_b3 import setup_preview, style_revision
 
 from reel.cli import main
 
@@ -219,6 +219,33 @@ def _decode_picture(source: Path, *options: str) -> bytes:
         ],
         shell=False,
     )
+
+
+def test_retrying_decode_preserves_style_for_the_same_clip(
+    action_preview: tuple[CliRunner, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, "clear")
+    monkeypatch.setenv("REAL_FFMPEG", str(shutil.which("ffmpeg")))
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_text('#!/bin/sh\ncase " $* " in *" rawvideo "*) exit 1;; esac\nexec "$REAL_FFMPEG" "$@"\n')
+    ffmpeg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    first = _tick_report(runner, preview)
+    assert first["status"] == "insufficient_evidence"
+    revision = style_revision(runner)
+    approved = runner.invoke(main, ["approve", "lamp", "style", revision])
+    assert approved.exit_code == 0, approved.output
+
+    ffmpeg.unlink()
+    shutil.rmtree(preview / "action-evidence")
+    resumed = runner.invoke(main, ["tick", "lamp"])
+    assert resumed.exit_code == 0, resumed.output
+    assert "is complete" in resumed.output
+    assert style_revision(runner) == revision
+    report = json.loads((preview / "action-evidence/report.json").read_bytes())
+    assert report["status"] == "clear"
+    assert report["video_sha256"] == first["video_sha256"]
 
 
 def test_clear_action_can_hold_the_lamp_on(

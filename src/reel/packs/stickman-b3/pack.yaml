@@ -9,7 +9,7 @@ pipelines:
         gate: style
         produces:
           preview: {path: clip, media: true}
-          action-evidence: {path: action-evidence, media: true}
+          action-evidence: {path: action-evidence, media: true, diagnostic: true}
 checks:
   preview-clip:
     artifact: preview
