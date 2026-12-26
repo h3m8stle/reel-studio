@@ -262,8 +262,8 @@ def _displaced_prop_at_edge(frame: memoryview, probe: _Probe) -> bool:
                 if span // 2 <= run <= span + 4 and run >= 6:
                     middle = pos - run // 2
                     inset = min(8, depth // 3)
-                    start = edge if step == 1 else edge - inset + 1
-                    patch = (start, middle - 3, inset, 6) if vertical else (middle - 3, start, 6, inset)
+                    inner = edge + step * inset
+                    patch = (inner, middle - 3, 1, 6) if vertical else (middle - 3, inner, 6, 1)
                     if inset >= 2 and _matches_fill(frame, patch, probe.rgb):
                         return True
                 run = 0
@@ -491,6 +491,9 @@ def _inspect_motion(
             # Overlapping patches near an eased key cannot establish a stall.
             if not _disjoint(prior, expected):
                 continue
+            target = destination.shifted(offset)
+            if target.in_frame() and _matches_fill(frame, target.box, target.rgb):
+                return _finding("insufficient_evidence", "Both hand poses are visible.", point, "hand")
             return _finding("frozen", "Hand remains behind its planned motion.", point, "hand")
         return _finding("insufficient_evidence", "Hand motion cannot be located.", point, "hand")
     return None
@@ -565,16 +568,29 @@ def _review_checkpoints(
         return [_finding("insufficient_evidence", str(error), checkpoint) for checkpoint in checkpoints], {}
     findings = _inspect(ground, checkpoints, samples)
     start, contact, end = checkpoints
-    unavailable = {f["phase"] for f in findings if f["subject"] in (None, "hand")}
     for n in range(contact.frame + 1, contact.frame + CONTACT_HOLD + 1):
         point = _Checkpoint("contact", n, n * 1000 // scene.fps, contact.subjects)
         for finding in _inspect(ground, [point], samples):
-            if not any(f["phase"] == "contact" and f["subject"] == finding["subject"] for f in findings):
+            if not any(
+                f["phase"] == "contact"
+                and f["subject"] == finding["subject"]
+                and (f["code"] == finding["code"] or finding["code"] == "insufficient_evidence")
+                for f in findings
+            ):
                 findings.append(finding)
     for before, after in ((start, contact), (contact, end)):
-        if before.phase in unavailable or after.phase in unavailable:
-            continue
         defect = _inspect_motion(scene, ground, before, after, samples)
-        if defect:
+        if defect is None:
+            continue
+        # Keep the exact keyframe for an already diagnosed failed transition,
+        # but a covered endpoint does not rule out a separate stall.
+        if not any(
+            f["subject"] == defect["subject"]
+            and (
+                (f["phase"] == after.phase and f["code"] == defect["code"])
+                or (f["phase"] in (before.phase, after.phase) and defect["code"] == "insufficient_evidence")
+            )
+            for f in findings
+        ):
             findings.append(defect)
     return findings, samples
