@@ -528,6 +528,8 @@ class Pipeline(StrictModel):
                     raise ReelError(f"Stage {stage.id!r} must produce only media or only text artifacts.")
 
             if stage.has_diagnostics:
+                if stage.gate == "storyboard":
+                    raise ReelError(f"Stage {stage.id!r}: the storyboard gate cannot declare diagnostics.")
                 if (
                     not stage.produces_media
                     or stage.gate is None
