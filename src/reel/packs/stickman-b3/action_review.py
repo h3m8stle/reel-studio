@@ -481,6 +481,14 @@ def _inspect_motion(
     first = plan.hold_end if start.phase == "contact" else start.frame
     destination = end.subjects["hand"]
     prior = plan.poses[first]
+    # Start of the reach or end of the hold: only decoded fill can seed a pose.
+    first_frame = samples[first]
+    first_offset = _camera_offset(first_frame, plan.ground)
+    observed = False
+    if first_offset is not None:
+        seed = prior.shifted(first_offset)
+        observed = seed.in_frame() and _matches_fill(first_frame, seed.box, seed.rgb)
+    unconfirmed: _Checkpoint | None = None
     for number in range(first + 1, end.frame):
         expected = plan.poses[number]
         point = _Checkpoint(end.phase, number, number * 1000 // scene.fps, {"hand": expected})
@@ -495,7 +503,18 @@ def _inspect_motion(
             continue
         if _matches_fill(frame, probe.box, probe.rgb):
             if _disjoint(prior, expected):
+                if unconfirmed is not None:
+                    yield _finding(
+                        "insufficient_evidence",
+                        "Prior pose was visible only once.",
+                        unconfirmed,
+                        "hand",
+                    )
+                    unconfirmed = None
                 prior = expected
+                observed = True
+            elif prior == expected:
+                observed = True
             continue
         if _text_cover(frame, probe.box):
             yield _finding("occluded", "Text-like overlay crosses the moving hand.", point, "hand")
@@ -508,10 +527,18 @@ def _inspect_motion(
             target = destination.shifted(offset)
             if target.in_frame() and _matches_fill(frame, target.box, target.rgb):
                 yield _finding("insufficient_evidence", "Both hand poses are visible.", point, "hand")
+            elif observed or unconfirmed is not None:
+                yield _finding(
+                    "frozen", "Hand remains behind its planned motion.", unconfirmed or point, "hand"
+                )
+                observed = True
+                unconfirmed = None
             else:
-                yield _finding("frozen", "Hand remains behind its planned motion.", point, "hand")
+                unconfirmed = point
         else:
             yield _finding("insufficient_evidence", "Hand motion cannot be located.", point, "hand")
+    if unconfirmed is not None:
+        yield _finding("insufficient_evidence", "Prior pose was visible only once.", unconfirmed, "hand")
 
 
 def _write_png(path: Path, frame: memoryview) -> None:
@@ -602,8 +629,9 @@ def _review_checkpoints(
                 and (
                     (f["phase"] == after.phase and f["code"] == defect["code"])
                     or (
-                        f["phase"] in (before.phase, after.phase)
-                        and defect["code"] == "insufficient_evidence"
+                        defect["code"] == "insufficient_evidence"
+                        and f["phase"] in (before.phase, after.phase)
+                        and f["code"] in ("frozen", "insufficient_evidence")
                     )
                 )
                 for f in findings
