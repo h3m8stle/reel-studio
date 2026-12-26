@@ -38,6 +38,7 @@ from reel.artifacts import (
     inspect_artifacts,
     missing_artifacts,
     official_paths,
+    promoted_hashes,
     require_no_symlink,
     snapshot_artifacts,
 )
@@ -759,6 +760,23 @@ def stage_gate_review(
         reviewed=reviewed,
         approval_block=approval_block,
     )
+    if review.artifact_hashes and stage.has_diagnostics:
+        promoted = state.stages[stage.id].artifacts
+        for name, digest in promoted_hashes(stage, review.artifact_hashes).items():
+            # Show changed media for inspection and blocking checks, but never
+            # carry approval across a mix of different promotions.
+            if review.status != "approved" and not stage.produces[name].diagnostic:
+                continue
+            if digest == promoted.get(name):
+                continue
+            return replace(
+                review,
+                status="blocked",
+                revision=None,
+                error=f"{review.paths[name]} changed. Media and diagnostics need the same promotion. "
+                "Restore the artifact or remove it and run reel tick to regenerate the stage.",
+                artifact_hashes={},
+            )
     if (
         storyboard
         and review.revision is not None
@@ -2565,6 +2583,9 @@ def decide_gate(
                     warn,
                     reviewed=recorded_review(state, stage),
                 )
+                produced = promoted_hashes(stage, hashes)
+                if stage.has_diagnostics and produced != progress.artifacts:
+                    raise ReelError("The media and diagnostics must come from the same promotion.")
                 current_settings = VideoSettings.read(video / "video.yaml")
                 current = video_pipeline(root, current_settings, state, validate_checks=False)
                 if (
@@ -2585,11 +2606,11 @@ def decide_gate(
                 record.error_revision = artifact_revision
                 state.save(video)
                 raise
-            progress.artifacts = {name: digest.official for name, digest in hashes.items()}
+            progress.artifacts = produced
             if drawing is not None and record.approved_revision != revision:
                 record.archive_approval()
             record.approved_revision = revision
-            record.approved_output = approval_output_digest(progress.fingerprint, hashes)
+            record.approved_output = approval_output_digest(stage, progress.fingerprint, hashes)
             record.error = None
             record.error_revision = None
             reset_review_attempts(state, stage, rerun=False)
@@ -3165,7 +3186,7 @@ def run_pipeline_pass(
                     progress.failures = 0
                     progress.error = None
                     progress.attempt_fingerprint = None
-                    progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
+                    progress.artifacts = promoted_hashes(stage, hashes)
                     state.save(video)
                     if review.status != "approved" and review_clear:
                         review = stage_gate_review(video, pipeline, state, index, current=current)
@@ -3976,4 +3997,4 @@ def run_stage(
         if before_promotion is not None:
             before_promotion()
         promotion.install(candidate)
-        return {name: artifact.official for name, artifact in hashes.items()}
+        return promoted_hashes(stage, hashes)

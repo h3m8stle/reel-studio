@@ -157,6 +157,16 @@ other text artifacts in separate stages. For a new video, `reel new` adds each
 media path and staging to the video's Git ignore rules. After cloning a channel,
 run `reel status VIDEO` to see missing media and `reel tick VIDEO` to regenerate it.
 
+For a report generated alongside a clip, set `diagnostic: true` on the report
+in `produces`. The report remains required, checked, promoted and listed at the
+gate. Regenerating only its contents does not change the clip's approval or
+prevent recovery of that approval. Editing the report in place is not a rerun:
+restore it or remove the declared output and run `reel tick VIDEO` to regenerate
+the pair. By default every output counts toward approval.
+
+Use this flag only on a media stage with a direct gate, at least one
+non-diagnostic output and no `foreach` or cross-review. G3 does not allow it.
+
 Use `builtin` in place of `command` to check a media file with `ffprobe`.
 
 ```yaml

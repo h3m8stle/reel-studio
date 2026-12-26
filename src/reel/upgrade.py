@@ -5,7 +5,7 @@ from pathlib import Path
 from subprocess import run
 from tempfile import TemporaryDirectory
 
-from reel.artifacts import Promotion, artifact_hashes, official_paths, require_no_symlink
+from reel.artifacts import Promotion, inspect_artifacts, official_paths, promoted_hashes, require_no_symlink
 from reel.channel import ReelError, channel_path, independent_file
 from reel.integrity import ArtifactGuard
 from reel.pipeline import ResolvedPipeline, Stage, check_channel, load_pipeline
@@ -56,13 +56,12 @@ def verify_completed_prefix(
         inputs = stage_inputs(video, pipeline, stage, paths, settings.params, {})
         if inputs.fingerprint != progress.fingerprint:
             raise ReelError(f"Stage {stage.id!r} is stale; restore its original pipeline and inputs.")
-        hashes = {}
         for name, path in official_paths(stage).items():
             require_no_symlink(video, path)
             if not (video / path).exists():
                 raise ReelError(f"Stage {stage.id!r} is missing artifact {name!r}.")
-            hashes[name] = artifact_hashes(video / path).official
-        if hashes != progress.artifacts:
+        hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
+        if promoted_hashes(stage, hashes) != progress.artifacts:
             raise ReelError(f"Stage {stage.id!r} has changed artifact hashes.")
     reviews = inspect_pipeline(video, pipeline, state, settings.params).gates
     if {review.id for review in reviews} != state.gates.keys():
