@@ -460,6 +460,44 @@ def test_caption_then_missing_hand_across_release(
 
 
 @pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+@pytest.mark.parametrize(
+    ("missing", "expected"),
+    [
+        ([35, 39], [(35, 1166), (39, 1300)]),
+        ([35, 36, 38, 39, 44], [(35, 1166), (38, 1266), (44, 1466)]),
+        ([35, 39, 40, 41, 42, 43, 44], [(35, 1166), (44, 1466)]),
+        ([29, 30, 31, 32, 33, 34, 35, 39], [(30, 1000), (39, 1300)]),
+    ],
+)
+def test_distinct_hand_gaps_keep_separate_decoded_evidence(
+    channel: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: list[int],
+    expected: list[tuple[int, int]],
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    preview = channel / "videos/lamp/artifacts/preview"
+    renderer = channel / "packs/stickman-b3/draw.mjs"
+    drawing = renderer.read_text().replace(
+        "  line(paper, 15,", f"  if (!{json.dumps(missing)}.includes(t)) {{\n  line(paper, 15,"
+    )
+    renderer.write_text(
+        drawing.replace("  circle(x,y,handRadius,paper);", "  circle(x,y,handRadius,paper);\n  }")
+    )
+
+    report = _tick_report(runner, preview)
+    assert report["status"] == "insufficient_evidence"
+    assert sorted((f["code"], f["subject"], f["frame"], f["time_ms"]) for f in report["findings"]) == [
+        ("insufficient_evidence", "hand", frame, time_ms) for frame, time_ms in expected
+    ]
+    for finding in report["findings"]:
+        assert _decode_picture(_evidence(preview, finding)) == _decode_picture(
+            preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{finding['frame']})"
+        )
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
 def test_renderer_can_extend_contact_without_moving_checkpoints(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

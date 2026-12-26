@@ -500,7 +500,6 @@ def _inspect_motion(
     start: _Checkpoint,
     end: _Checkpoint,
     samples: dict[int, memoryview],
-    covered_gaps: set[tuple[int | None, Subject | None]],
 ) -> tuple[list[_Finding], bool]:
     first = plan.hold_end if start.phase == "contact" else start.frame
     destination = end.subjects["hand"]
@@ -510,7 +509,6 @@ def _inspect_motion(
     stall: _Checkpoint | None = None
     uninterrupted = True
     end_frozen = False
-    previous_defect: _Finding | None = None
     findings: list[_Finding] = []
     for number in range(first, end.frame + 1):
         expected = plan.poses[number]
@@ -541,21 +539,8 @@ def _inspect_motion(
             prior = pose
         # Only the immediately preceding decoded observation may corroborate a pose.
         last_pose = pose
-        if number == first:
-            # A raw observation alone cannot suppress the first warning of the next motion.
-            if defect is not None and (first, defect["subject"]) in covered_gaps:
-                previous_defect = defect
-            continue
-        if number < end.frame and defect is not None:
-            continuing_gap = (
-                defect["code"] == "insufficient_evidence"
-                and previous_defect is not None
-                and previous_defect["code"] == defect["code"]
-                and previous_defect["subject"] == defect["subject"]
-            )
-            if not continuing_gap:
-                findings.append(defect)
-        previous_defect = defect
+        if first < number < end.frame and defect is not None:
+            findings.append(defect)
     if stall is not None:
         findings.append(_finding("frozen", "Hand remains behind its planned motion.", stall, "hand"))
     return findings, end_frozen
@@ -616,6 +601,31 @@ def review_action(scene: RenderedScene, plan_path: Path, destination: Path, ffmp
     (destination / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
+def _distinct_gaps(
+    findings: list[_Finding], checkpoints: list[_Checkpoint], frozen_endpoints: set[int]
+) -> list[_Finding]:
+    """Keep one image per uninterrupted loss, preferring a diagnosed checkpoint in that span."""
+    gaps = {
+        (number, finding["subject"])
+        for finding in findings
+        if finding["code"] == "insufficient_evidence" and (number := finding["frame"]) is not None
+    }
+    if not gaps:
+        return findings
+    keep = set()
+    for first, subject in gaps:
+        if (first - 1, subject) in gaps:
+            continue
+        last = first
+        while (last + 1, subject) in gaps:
+            last += 1
+        if subject == "hand" and any(first <= frame <= last for frame in frozen_endpoints):
+            continue  # Adjacent poses proved a stall at this missing endpoint.
+        frame = next((point.frame for point in checkpoints if first <= point.frame <= last), first)
+        keep.add((frame, subject))
+    return [f for f in findings if f["code"] != "insufficient_evidence" or (f["frame"], f["subject"]) in keep]
+
+
 def _review_checkpoints(
     scene: RenderedScene, plan_path: Path, ffmpeg: str
 ) -> tuple[list[_Finding], dict[int, memoryview]]:
@@ -631,38 +641,27 @@ def _review_checkpoints(
         return [_finding("insufficient_evidence", str(error), checkpoint) for checkpoint in checkpoints], {}
     findings = _inspect(plan.ground, checkpoints, samples)
     start, contact, end = checkpoints
-    # Track only gaps represented by a checkpoint or the first warning of a continuous hold gap.
-    covered_gaps = {(f["frame"], f["subject"]) for f in findings if f["code"] == "insufficient_evidence"}
     for n in range(contact.frame + 1, plan.hold_end + 1):
         point = _Checkpoint("contact", n, n * 1000 // scene.fps, contact.subjects)
         for finding in _inspect(plan.ground, [point], samples):
-            if finding["code"] == "insufficient_evidence":
-                if (n - 1, finding["subject"]) not in covered_gaps:
-                    findings.append(finding)
-                covered_gaps.add((n, finding["subject"]))
-            elif not any(
+            if finding["code"] == "insufficient_evidence" or not any(
                 f["phase"] == "contact"
                 and f["subject"] == finding["subject"]
                 and f["code"] == finding["code"]
                 for f in findings
             ):
                 findings.append(finding)
+    frozen_endpoints: set[int] = set()
     for before, after in ((start, contact), (contact, end)):
-        motion, end_frozen = _inspect_motion(scene, plan, before, after, samples, covered_gaps)
+        motion, end_frozen = _inspect_motion(scene, plan, before, after, samples)
         if end_frozen:
-            # The adjacent decoded frames establish the cause of this missing keyframe pose.
-            findings = [
-                f
-                for f in findings
-                if (f["code"], f["subject"], f["frame"]) != ("insufficient_evidence", "hand", after.frame)
-            ]
-        # Keep diagnosed keyframes and the first occurrence of each other defect.
+            frozen_endpoints.add(after.frame)
         for defect in motion:
-            if not any(
+            if defect["code"] == "insufficient_evidence" or not any(
                 f["subject"] == defect["subject"]
                 and f["phase"] == after.phase
                 and f["code"] == defect["code"]
                 for f in findings
             ):
                 findings.append(defect)
-    return findings, samples
+    return _distinct_gaps(findings, checkpoints, frozen_endpoints), samples
