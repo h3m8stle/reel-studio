@@ -56,8 +56,10 @@ The style gate also lists `action-evidence`. Open its `report.json` and match
 reason, subject, frame and time in milliseconds when known, plus a relative
 PNG path when the matching decoded picture is available. Use these to locate
 the action at approach, contact or release, then watch it with sound at 1×.
-A clear report only covers these three samples. The lamp may stay lit after
-contact; changing text or TV noise is not evidence that the hand moved.
+The report checks the hand throughout the reach and release, including the
+four-frame hold after contact. It checks the switch and lamp at the three
+poses and during the hold. The lamp may stay lit after contact; changing
+text or TV noise is not evidence that the hand moved.
 The ground line lets the review distinguish a modest camera translation from
 hand movement. If the reference cannot be located, it reports insufficient
 evidence rather than treating camera motion as proof of action.

@@ -1,4 +1,4 @@
-"""Review three encoded checkpoints in the B3 lamp study, not the intervening motion."""
+"""Review the encoded reach, contact hold and release in the B3 lamp study."""
 
 from __future__ import annotations
 
@@ -10,12 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from runtime_identity import executable
-
 WIDTH, HEIGHT = 540, 960
 FRAME_BYTES = WIDTH * HEIGHT * 3
 PLAN_LIMIT = 8192
 CHANNEL_TOLERANCE = 20
+CONTACT_HOLD = 4  # draw.mjs keeps the hand on the switch through press + 4.
 
 Phase = Literal["start", "contact", "end"]
 Subject = Literal["hand", "switch", "lamp"]
@@ -128,9 +127,9 @@ def _read_plan(path: Path, scene: RenderedScene) -> tuple[_GroundLine, list[_Che
     checkpoints: list[_Checkpoint] = []
     contact = scene.contact_frame
     timing = {
-        "start": (0, contact),
+        "start": (max(0, contact - scene.fps), contact),
         "contact": (contact, contact + 1),
-        "end": (contact + 1, scene.frame_count),
+        "end": (contact + CONTACT_HOLD + 1, min(scene.frame_count, contact + scene.fps + 1)),
     }
     for phase, sample in zip(PHASES, samples, strict=True):
         if (
@@ -151,58 +150,10 @@ def _read_plan(path: Path, scene: RenderedScene) -> tuple[_GroundLine, list[_Che
     return ground, checkpoints
 
 
-def _matches_clip(scene: RenderedScene) -> bool:
-    # Guard the raw-frame dimensions here. The blocking clip check still verifies
-    # the full decoded count, audio sync and handoff before promotion.
-    result = _run(
-        scene.clip,
-        executable("ffprobe"),
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames",
-        "-of",
-        "json",
-        "-protocol_whitelist",
-        "file",
-        "-f",
-        "mp4",
-        "-i",
-        scene.clip.name,
-    )
-    if result.returncode:
-        return False
-    metadata: object = json.loads(result.stdout)
-    rate = f"{scene.fps}/1"
-    return isinstance(metadata, dict) and metadata.get("streams") == [
-        {
-            "width": WIDTH,
-            "height": HEIGHT,
-            "r_frame_rate": rate,
-            "avg_frame_rate": rate,
-            "nb_frames": str(scene.frame_count),
-        }
-    ]
-
-
-def _run(media: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        list(args),
-        cwd=media.parent,
-        shell=False,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=20,
-    )
-
-
-def _decode(media: Path, checkpoints: list[_Checkpoint], ffmpeg: str) -> dict[Phase, memoryview]:
-    selection = "+".join(f"eq(n\\,{checkpoint.frame})" for checkpoint in checkpoints)
-    result = _run(
-        media,
+def _decode(media: Path, frames: range, ffmpeg: str) -> dict[int, memoryview]:
+    # Use the renderer's CFR timeline. The blocking preview-clip check verifies
+    # the stream dimensions, decoded count and rate before artifact promotion.
+    command = [
         ffmpeg,
         "-v",
         "error",
@@ -220,11 +171,9 @@ def _decode(media: Path, checkpoints: list[_Checkpoint], ffmpeg: str) -> dict[Ph
         "-map",
         "0:v:0",
         "-vf",
-        # Pack the selected frames at the input CFR so no sync option has
-        # to suppress duplication across the gaps in their original PTS.
-        f"select={selection},setpts=N/(FRAME_RATE*TB)",
+        f"trim=start_frame={frames.start}:end_frame={frames.stop},setpts=PTS-STARTPTS",
         "-frames:v",
-        str(len(checkpoints)),
+        str(len(frames)),
         "-c:v",
         "rawvideo",
         "-threads:v",
@@ -234,17 +183,23 @@ def _decode(media: Path, checkpoints: list[_Checkpoint], ffmpeg: str) -> dict[Ph
         "-f",
         "rawvideo",
         "pipe:1",
+    ]
+    result = subprocess.run(
+        command,
+        cwd=media.parent,
+        shell=False,
+        check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=20,
     )
     if result.returncode:
         detail = result.stderr[-240:].decode(errors="replace").strip()
         raise ValueError(f"Checkpoint decoder exited with status {result.returncode}: {detail}")
-    if len(result.stdout) != len(checkpoints) * FRAME_BYTES:
-        raise ValueError("Decoder did not return all three complete checkpoint pictures.")
+    if len(result.stdout) != len(frames) * FRAME_BYTES:
+        raise ValueError("Decoder did not return the complete action window.")
     raw = memoryview(result.stdout)
-    return {
-        checkpoint.phase: raw[index * FRAME_BYTES : (index + 1) * FRAME_BYTES]
-        for index, checkpoint in enumerate(checkpoints)
-    }
+    return {number: raw[i * FRAME_BYTES : (i + 1) * FRAME_BYTES] for i, number in enumerate(frames)}
 
 
 def _matches_fill(frame: memoryview, box: _Box, rgb: tuple[int, int, int]) -> bool:
@@ -290,11 +245,34 @@ def _camera_offset(frame: memoryview, ground: _GroundLine) -> tuple[int, int] | 
     return rows[len(rows) // 2]
 
 
-def _visible_at_edge(frame: memoryview, probe: _Probe, *, planned_only: bool) -> bool:
+def _displaced_prop_at_edge(frame: memoryview, probe: _Probe) -> bool:
+    # A clipped switch or lamp leaves a contiguous chord of its fill. Reject
+    # isolated pixels, long borders and thin lines without an interior patch.
+    _, _, width, height = probe.bounds
+    for vertical in (True, False):
+        span, depth = (height, width) if vertical else (width, height)
+        length, across = (HEIGHT, WIDTH) if vertical else (WIDTH, HEIGHT)
+        for edge, step in ((0, 1), (across - 1, -1)):
+            run = 0
+            for pos in range(length + 1):
+                x, y = (edge, pos) if vertical else (pos, edge)
+                if pos < length and _matches_fill(frame, (x, y, 1, 1), probe.rgb):
+                    run += 1
+                    continue
+                if span // 2 <= run <= span + 4 and run >= 6:
+                    middle = pos - run // 2
+                    inset = min(8, depth // 3)
+                    start = edge if step == 1 else edge - inset + 1
+                    patch = (start, middle - 3, inset, 6) if vertical else (middle - 3, start, 6, inset)
+                    if inset >= 2 and _matches_fill(frame, patch, probe.rgb):
+                        return True
+                run = 0
+    return False
+
+
+def _visible_at_edge(frame: memoryview, probe: _Probe) -> bool:
     bx, by, bw, bh = probe.bounds
     x, y, w, h = probe.box
-    # If the probe is missing, also look for its signature on the same row
-    # or column at a picture edge (for a displaced prop with unchanged intent).
     top, bottom = max(0, y), min(HEIGHT, y + h)
     left, right = max(0, x), min(WIDTH, x + w)
     edges = (
@@ -303,10 +281,7 @@ def _visible_at_edge(frame: memoryview, probe: _Probe, *, planned_only: bool) ->
         (by < 0 < by + bh and left < right, (left, 0, right - left, 1)),
         (by < HEIGHT < by + bh and left < right, (left, HEIGHT - 1, right - left, 1)),
     )
-    return any(
-        box[2] > 0 and box[3] > 0 and (crossed or not planned_only) and _matches_fill(frame, box, probe.rgb)
-        for crossed, box in edges
-    )
+    return any(crossed and _matches_fill(frame, box, probe.rgb) for crossed, box in edges)
 
 
 def _text_cover(frame: memoryview, box: _Box) -> bool:
@@ -394,16 +369,13 @@ def _hand_transition(
 
 
 def _inspect(
-    ground: _GroundLine, checkpoints: list[_Checkpoint], samples: dict[Phase, memoryview]
+    ground: _GroundLine, checkpoints: list[_Checkpoint], samples: dict[int, memoryview]
 ) -> list[_Finding]:
     findings: list[_Finding] = []
     previous_hand: tuple[_Probe, memoryview, tuple[int, int]] | None = None
     for checkpoint in checkpoints:
         prior_hand, previous_hand = previous_hand, None
-        frame = samples.get(checkpoint.phase)
-        if frame is None:
-            findings.append(_finding("insufficient_evidence", "Checkpoint could not be decoded.", checkpoint))
-            continue
+        frame = samples[checkpoint.frame]
         offset = _camera_offset(frame, ground)
         if offset is None:
             findings.append(
@@ -413,7 +385,7 @@ def _inspect(
         for name, planned in checkpoint.subjects.items():
             probe = planned.shifted(offset)
             if not probe.in_frame():
-                if _visible_at_edge(frame, probe, planned_only=True):
+                if _visible_at_edge(frame, probe):
                     finding = _finding(
                         "out_of_frame", "Expected fill reaches the crossed edge.", checkpoint, name
                     )
@@ -462,7 +434,7 @@ def _inspect(
                         name,
                     )
                 )
-            elif name != "hand" and _visible_at_edge(frame, probe, planned_only=False):
+            elif name != "hand" and _displaced_prop_at_edge(frame, probe):
                 findings.append(
                     _finding("out_of_frame", "Missing prop fill matches at the frame edge.", checkpoint, name)
                 )
@@ -476,6 +448,52 @@ def _inspect(
                     )
                 )
     return findings
+
+
+def _inspect_motion(
+    scene: RenderedScene,
+    ground: _GroundLine,
+    start: _Checkpoint,
+    end: _Checkpoint,
+    samples: dict[int, memoryview],
+) -> _Finding | None:
+    # Follow keyState's smoothstep in scene coordinates, not screen pixels.
+    # The contact pose holds for four more frames before release begins.
+    first = start.frame + (CONTACT_HOLD if start.phase == "contact" else 0)
+    origin = start.subjects["hand"]
+    destination = end.subjects["hand"]
+    prior = origin
+    for number in range(first + 1, end.frame):
+        t = (number - first) / (end.frame - first)
+        reach = t * t * (3 - 2 * t)
+        expected = origin.shifted(
+            (
+                round((destination.box[0] - origin.box[0]) * reach),
+                round((destination.box[1] - origin.box[1]) * reach),
+            )
+        )
+        point = _Checkpoint(end.phase, number, number * 1000 // scene.fps, {"hand": expected})
+        frame = samples[number]
+        offset = _camera_offset(frame, ground)
+        if offset is None:
+            return _finding("insufficient_evidence", "Ground line could not be aligned.", point)
+        probe = expected.shifted(offset)
+        if not probe.in_frame():
+            return _finding("insufficient_evidence", "Hand path leaves the picture.", point, "hand")
+        if _matches_fill(frame, probe.box, probe.rgb):
+            if _disjoint(prior, expected):
+                prior = expected
+            continue
+        if _text_cover(frame, probe.box):
+            return _finding("occluded", "Text-like overlay crosses the moving hand.", point, "hand")
+        previous = prior.shifted(offset)
+        if previous.in_frame() and _matches_fill(frame, previous.box, previous.rgb):
+            # Overlapping patches near an eased key cannot establish a stall.
+            if not _disjoint(prior, expected):
+                continue
+            return _finding("frozen", "Hand remains behind its planned motion.", point, "hand")
+        return _finding("insufficient_evidence", "Hand motion cannot be located.", point, "hand")
+    return None
 
 
 def _write_png(path: Path, frame: memoryview) -> None:
@@ -502,21 +520,20 @@ def _write_png(path: Path, frame: memoryview) -> None:
 def review_action(scene: RenderedScene, plan_path: Path, destination: Path, ffmpeg: str) -> None:
     """Write advisory findings and lossless snapshots of the encoded picture.
 
-    A clear report means the local fill probes support the expected poses at
-    the checkpoints. It does not assess motion between them or approve style.
+    A clear report supports the sampled action, not approval of the style.
     """
     findings, samples = _review_checkpoints(scene, plan_path, ffmpeg)
 
     destination.mkdir(parents=True, exist_ok=True)
-    images: dict[Phase, str] = {}
+    images: dict[int, str] = {}
     for finding in findings:
-        phase = finding["phase"]
-        if phase is not None and phase in samples:
-            if phase not in images:
-                image = f"{scene.scene_id}-{phase}.png"
-                _write_png(destination / image, samples[phase])
-                images[phase] = image
-            finding["image"] = images[phase]
+        number = finding["frame"]
+        if number is not None and number in samples:
+            if number not in images:
+                image = f"{scene.scene_id}-{finding['phase']}-{number}.png"
+                _write_png(destination / image, samples[number])
+                images[number] = image
+            finding["image"] = images[number]
 
     status = "clear"
     if findings:
@@ -536,20 +553,28 @@ def review_action(scene: RenderedScene, plan_path: Path, destination: Path, ffmp
 
 def _review_checkpoints(
     scene: RenderedScene, plan_path: Path, ffmpeg: str
-) -> tuple[list[_Finding], dict[Phase, memoryview]]:
+) -> tuple[list[_Finding], dict[int, memoryview]]:
     try:
         ground, checkpoints = _read_plan(plan_path, scene)
     except (OSError, ValueError, RecursionError):
         return [_finding("insufficient_evidence", "Renderer checkpoint plan is unreadable or invalid.")], {}
     try:
-        matches_clip = _matches_clip(scene)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        matches_clip = False
-    if not matches_clip:
-        reason = "Could not verify the encoded picture dimensions, rate and frame count."
-        return [_finding("insufficient_evidence", reason, checkpoint) for checkpoint in checkpoints], {}
-    try:
-        samples = _decode(scene.clip, checkpoints, ffmpeg)
+        frames = range(checkpoints[0].frame, checkpoints[-1].frame + 1)
+        samples = _decode(scene.clip, frames, ffmpeg)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return [_finding("insufficient_evidence", str(error), checkpoint) for checkpoint in checkpoints], {}
-    return _inspect(ground, checkpoints, samples), samples
+    findings = _inspect(ground, checkpoints, samples)
+    start, contact, end = checkpoints
+    unavailable = {f["phase"] for f in findings if f["subject"] in (None, "hand")}
+    for n in range(contact.frame + 1, contact.frame + CONTACT_HOLD + 1):
+        point = _Checkpoint("contact", n, n * 1000 // scene.fps, contact.subjects)
+        for finding in _inspect(ground, [point], samples):
+            if not any(f["phase"] == "contact" and f["subject"] == finding["subject"] for f in findings):
+                findings.append(finding)
+    for before, after in ((start, contact), (contact, end)):
+        if before.phase in unavailable or after.phase in unavailable:
+            continue
+        defect = _inspect_motion(scene, ground, before, after, samples)
+        if defect:
+            findings.append(defect)
+    return findings, samples

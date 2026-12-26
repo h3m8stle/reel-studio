@@ -77,8 +77,11 @@ def _write_renderer(channel: Path, scenario: str) -> None:
     plan_offset = 1 if scenario == "shifted_clock" else 0
     resting_hand = (196, 506, 24, 24)
     contact_hand = (324, 432, 24, 24)
-    for phase, frame in (("start", 16), ("contact", 30), ("end", 44)):
-        hand = contact_hand if phase == "contact" else resting_hand
+    for frame in range(16, 45):
+        phase = "start" if frame < 30 else "contact" if frame < 44 else "end"
+        progress = (frame - 16) / 14 if frame < 30 else min(1, (44 - frame) / 10)
+        reach = progress**2 * (3 - 2 * progress)
+        hand = (196 + round(128 * reach), 506 - round(74 * reach), 24, 24)
         # Only the switch's extent crosses the edge; its center sample stays visible.
         switch_x = 534 if scenario in ("clipped_switch", "unseen_edge") and phase == "end" else 366
         switch = (switch_x - 10, 434, 20, 24)
@@ -89,9 +92,12 @@ def _write_renderer(channel: Path, scenario: str) -> None:
             "switch": {"box": (switch_x - 4, 442, 8, 8), "bounds": switch, "rgb": switch_rgb},
             "lamp": {"box": (386, 236, 8, 8), "bounds": lamp, "rgb": lamp_rgb},
         }
-        checkpoints.append({"phase": phase, "frame": frame + plan_offset, "subjects": subjects})
+        if frame in (16, 30, 44):
+            checkpoints.append({"phase": phase, "frame": frame + plan_offset, "subjects": subjects})
         rectangles = [(lamp, lamp_rgb), ((48, 662, 444, 4), OFF)]
-        if not (scenario == "unseen_edge" and phase == "end"):
+        if scenario == "edge_line" and phase == "end":
+            rectangles.append(((538, 550, 2, 24), MINT))
+        elif not (scenario == "unseen_edge" and phase == "end"):
             rectangles.append((switch, switch_rgb))
         if scenario in ("frozen_hand", "static_both_hands") and phase == "contact":
             # The text and TV noise change without any motion at either hand location.
@@ -102,16 +108,19 @@ def _write_renderer(channel: Path, scenario: str) -> None:
             ]
         if scenario == "static_both_hands" and phase != "end":
             rectangles += [(resting_hand, PAPER), (contact_hand, PAPER)]
-        elif scenario == "frozen_hand" and phase == "contact":
+        elif scenario == "both_snapped":
+            rectangles.append((contact_hand if phase == "contact" else resting_hand, PAPER))
+        elif scenario == "frozen_hand":
             rectangles.append((resting_hand, PAPER))
-        elif not (scenario == "missing_hand" and phase == "start"):
+        elif not (scenario == "missing_hand" and frame == 16):
             rectangles.append((hand, PAPER))
-        if scenario == "covered_hand" and phase == "contact":
+        if scenario == "covered_hand" and frame == 30:
             rectangles += [((90, 412, 264, 64), BLACK)]
             # Opaque caption covering the hand but not the switch.
             rectangles += [((x, 433, 4, 24), WHITE) for x in range(107, 349, 12)]
-        # A sync square marks only the precise sample, not its neighbors.
-        pictures.append((_png(rectangles), _png([*rectangles, ((32, 32, 24, 24), WHITE)])))
+        if frame in (16, 30, 44):
+            rectangles.append(((32, 32, 24, 24), WHITE))
+        pictures.append(_png(rectangles))
 
     plan = {
         "scene_id": "scene-001",
@@ -128,12 +137,10 @@ if (count !== '60' || contact !== '30') {
 """
         f"const plan = {json.dumps(plan)};\n"
         f"const pictures = {json.dumps(pictures)};\n"
-        """const frames = pictures.map(pair => pair.map(png => Buffer.from(png, 'base64')));
-const sampleFrames = [16, 30, 44];
+        """const frames = pictures.map(png => Buffer.from(png, 'base64'));
 for (let t = 0; t < Number(count); ++t) {
-    const phase = t < 30 ? 0 : t < 44 ? 1 : 2;
-    const sample = t === sampleFrames[phase];
-    writeFileSync(join(directory, String(t).padStart(3, '0') + '.png'), frames[phase][Number(sample)]);
+    const index = Math.max(0, Math.min(t - 16, frames.length - 1));
+    writeFileSync(join(directory, String(t).padStart(3, '0') + '.png'), frames[index]);
 }
 writeFileSync(join(directory, 'action-plan.json'), JSON.stringify(plan));
 console.log(JSON.stringify({node: process.versions.node, platform: process.platform, arch: process.arch}));
@@ -208,14 +215,26 @@ def _decode_picture(source: Path, *options: str) -> bytes:
     )
 
 
-def test_clear_action_can_hold_the_lamp_on(action_preview: tuple[CliRunner, Path, Path]) -> None:
+def test_clear_action_can_hold_the_lamp_on(
+    action_preview: tuple[CliRunner, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runner, channel, preview = action_preview
     _write_renderer(channel, "clear")
+    # Only the blocking clip check may depend on ffprobe.
+    probe = tmp_path / "ffprobe"
+    monkeypatch.setenv("REAL_FFPROBE", str(shutil.which("ffprobe")))
+    probe.write_text(
+        '#!/bin/sh\ncase " $* " in *" -count_frames "*) exec "$REAL_FFPROBE" "$@";; *) exit 1;; esac\n'
+    )
+    probe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
     report = _tick_report(runner, preview)
 
     assert report["status"] == "clear"
     assert report["findings"] == []
+    probe.unlink()
+    assert _tick_report(runner, preview) == report
 
 
 @pytest.mark.parametrize(
@@ -225,6 +244,7 @@ def test_clear_action_can_hold_the_lamp_on(action_preview: tuple[CliRunner, Path
         ("clipped_switch", "warning", "out_of_frame", "switch", "end", 44, 1466),
         ("missing_hand", "insufficient_evidence", "insufficient_evidence", "hand", "start", 16, 533),
         ("unseen_edge", "insufficient_evidence", "insufficient_evidence", "switch", "end", 44, 1466),
+        ("edge_line", "insufficient_evidence", "insufficient_evidence", "switch", "end", 44, 1466),
     ],
 )
 def test_action_review_points_to_the_affected_subject_and_time(
@@ -250,6 +270,19 @@ def test_action_review_points_to_the_affected_subject_and_time(
     assert _decode_picture(image) == _decode_picture(
         preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{frame})"
     )
+
+
+def test_matching_poses_do_not_hide_two_stalls(action_preview: tuple[CliRunner, Path, Path]) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, "both_snapped")
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == "warning"
+    assert [(f["code"], f["phase"], f["frame"]) for f in report["findings"]] == [
+        ("frozen", "contact", 19),
+        ("frozen", "end", 36),
+    ]
 
 
 def test_unchanged_hand_probes_do_not_prove_movement(action_preview: tuple[CliRunner, Path, Path]) -> None:
@@ -314,7 +347,11 @@ def test_caption_evidence_matches_the_encoded_contact_and_is_replaced_on_rebuild
         ("frozen", "frozen", "hand", 30, 1000),
         ("pan", "frozen", "hand", 30, 1000),
         ("covered_contact", "occluded", "hand", 30, 1000),
+        ("late_caption", "occluded", "hand", 31, 1033),
+        ("snap_reach", "frozen", "hand", 19, 633),
+        ("snap_release", "frozen", "hand", 36, 1200),
         ("clipped_output", "out_of_frame", "switch", 44, 1466),
+        ("diagonal", "out_of_frame", "switch", 44, 1466),
     ],
 )
 def test_action_review_on_b3_canvas(
@@ -348,17 +385,24 @@ const switchAt = frame => frame >= release ? {...buttonBase, x: 519} : buttonBas
             )
             .replace("  const lit = t >= press;", "  const lit = t >= press;\n  const button = switchAt(t);")
         )
-    elif scenario in ("frozen", "pan"):
+    elif scenario in ("frozen", "pan", "snap_reach", "snap_release"):
         # Freeze only the photographed character. The plan, lamp and cue stay unchanged.
-        modified = modified.replace("keyState(hand, t)", "keyState(hand, approach)")
-        if scenario == "pan":
+        pose = {
+            "snap_reach": "t < press ? approach : t",
+            "snap_release": "t > press && t < release ? press : t",
+        }.get(scenario, "approach")
+        modified = modified.replace("keyState(hand, t)", f"keyState(hand, {pose})")
+        if scenario in ("pan", "snap_reach"):
             modified = modified.replace(
                 "  line(unlit, 4, [ground.left,ground.y], [ground.right,ground.y]);",
-                "  ctx.save();\n  if (t >= press) ctx.translate(-32, 24);\n"
+                "  ctx.save();\n  ctx.translate(-2 * (t - press), t - press);\n"
                 "  line(unlit, 4, [ground.left,ground.y], [ground.right,ground.y]);",
             ).replace("  circle(x,y,handRadius,paper);", "  circle(x,y,handRadius,paper);\n  ctx.restore();")
-    elif scenario == "clipped_output":
-        modified = modified.replace("shape(button.x,button.y", "shape(t >= release ? 519 : button.x,button.y")
+    elif scenario in ("clipped_output", "diagonal"):
+        y = 550 if scenario == "diagonal" else 422
+        modified = modified.replace(
+            "shape(button.x,button.y", f"shape(t >= release ? 519 : button.x,t >= release ? {y} : button.y"
+        )
     overlay = {
         "covered": """
   if (t >= press && t < press + 4) {
@@ -394,7 +438,9 @@ const switchAt = frame => frame >= release ? {...buttonBase, x: 519} : buttonBas
     ctx.fillRect(0, y, 540, 1);
   }
 """,
-    }.get(scenario)
+    }.get({"snap_reach": "frozen", "late_caption": "covered"}.get(scenario, scenario))
+    if overlay and scenario == "late_caption":
+        overlay = overlay.replace("t >= press && t < press + 4", "t > press && t <= press + 4")
     if overlay:
         modified = modified.replace(
             "  writeFileSync(join(directory, String(t)", overlay + "  writeFileSync(join(directory, String(t)"
