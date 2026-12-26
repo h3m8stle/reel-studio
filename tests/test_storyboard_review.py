@@ -195,9 +195,20 @@ def test_new_storyboard_producer_regenerates_without_rejecting_stale_pair(channe
     collector = channel / "packs/science-shorts/storyboard_preview.py"
     with collector.open("a") as script:
         script.write('\n(staging / "report.txt").write_text("new producer")\n')
+    shown = invoke("gate", "show", video.name, "storyboard")
+    assert "Revision: " not in shown
+    for inspection in (shown, invoke("status", video.name)):
+        assert "storyboard (collect-scenes): upcoming" in inspection
+        assert "report.txt" not in inspection
     assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
     assert report.read_text() == "new producer"
+    assert str(report) in invoke("gate", "show", video.name, "storyboard")
+    assert str(report) in invoke("status", video.name)
     assert not (video / "artifacts/consume").exists()
+    revision = gate_revision(video, "storyboard", "collect-scenes")
+    invoke("approve", video.name, "storyboard", revision)
+    assert "is complete" in invoke("tick", video.name)
+    assert (video / "artifacts/consume/result").read_text().strip() == "ran"
 
 
 def test_storyboard_repairs_wait_for_approval_before_render(storyboard_video, attempts, muxes):

@@ -681,6 +681,10 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
                 close(fd)
 
 
+def _product_paths(stage: Stage, review: GateReview) -> dict[str, Path]:
+    return {name: path for name, path in review.paths.items() if not stage.produces[name].diagnostic}
+
+
 def _storyboard_is_current(video: Path, stage: Stage, progress: StageState) -> bool:
     if progress.status != "complete":
         return False
@@ -766,6 +770,9 @@ def stage_gate_review(
         reviewed=reviewed,
         approval_block=approval_block,
     )
+    if review.status == "upcoming" and stage.has_diagnostics:
+        # No verified promotion is available for this producer yet.
+        return replace(review, paths=_product_paths(stage, review))
     if review.artifact_hashes and stage.has_diagnostics:
         promoted = state.stages[stage.id].artifacts
         for name, digest in promoted_hashes(stage, review.artifact_hashes).items():
@@ -775,7 +782,7 @@ def stage_gate_review(
             return replace(
                 review,
                 status="waiting" if reachable else "upcoming",
-                paths={key: path for key, path in review.paths.items() if not stage.produces[key].diagnostic},
+                paths=_product_paths(stage, review),
                 revision=empty_revision(video, stage, gate.review_round, reviewed, gate.g1_generation)
                 if reachable
                 else None,

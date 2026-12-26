@@ -167,6 +167,8 @@ and hides the diagnostic listing until the pair matches again. To regenerate
 both outputs instead of restoring them, use the displayed revision with
 `reel reject VIDEO GATE REVISION --note "Regenerate the pair"`, then run
 `reel tick VIDEO`. The regenerated clip needs a new approval.
+If the producer itself has changed, the gate is `upcoming` and hides the old
+diagnostic. Run `reel tick VIDEO` to regenerate the pair without rejecting it.
 
 By default every output counts toward approval. If you mark a previously
 approved output as diagnostic for the first time, run `reel tick VIDEO` and

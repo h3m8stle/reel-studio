@@ -509,6 +509,7 @@ def _inspect_motion(
     stall: _Checkpoint | None = None
     uninterrupted = True
     end_frozen = False
+    previous_defect: _Finding | None = None
     findings: list[_Finding] = []
     for number in range(first, end.frame + 1):
         expected = plan.poses[number]
@@ -540,7 +541,17 @@ def _inspect_motion(
         # Only the immediately preceding decoded observation may corroborate a pose.
         last_pose = pose
         if first < number < end.frame and defect is not None:
-            findings.append(defect)
+            # The first frame was already inspected at the checkpoint or end of the hold.
+            # Only an unbroken gap can carry that missing evidence into this motion.
+            continuing_gap = (
+                defect["code"] == "insufficient_evidence"
+                and previous_defect is not None
+                and previous_defect["code"] == defect["code"]
+                and previous_defect["subject"] == defect["subject"]
+            )
+            if not continuing_gap:
+                findings.append(defect)
+        previous_defect = defect
     if stall is not None:
         findings.append(_finding("frozen", "Hand remains behind its planned motion.", stall, "hand"))
     return findings, end_frozen
@@ -639,14 +650,8 @@ def _review_checkpoints(
         for defect in motion:
             if not any(
                 f["subject"] == defect["subject"]
-                and (
-                    (f["phase"] == after.phase and f["code"] == defect["code"])
-                    or (
-                        defect["code"] == "insufficient_evidence"
-                        and f["phase"] in (before.phase, after.phase)
-                        and f["code"] in ("frozen", "insufficient_evidence")
-                    )
-                )
+                and f["phase"] == after.phase
+                and f["code"] == defect["code"]
                 for f in findings
             ):
                 findings.append(defect)
