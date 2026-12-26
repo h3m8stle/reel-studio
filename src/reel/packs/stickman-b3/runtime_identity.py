@@ -5,7 +5,14 @@ import os
 import platform
 import shutil
 import subprocess
+from hashlib import file_digest
 from pathlib import Path
+
+SYSTEM_CAPTION_FONTS = (
+    Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
+)
 
 
 def executable(name: str) -> str:
@@ -36,16 +43,54 @@ def canvas_installation(pack: Path) -> tuple[Path, str]:
     return package, version
 
 
+def caption_font(pack: Path) -> Path | None:
+    configured = os.environ.get("REEL_B3_FONT")
+    path = Path(configured) if configured else next((p for p in SYSTEM_CAPTION_FONTS if p.is_file()), None)
+    if path is None:
+        return None
+    if not path.is_absolute():
+        raise ValueError("Set REEL_B3_FONT to an absolute font file outside the channel.")
+    path = path.resolve(strict=True)
+    if not path.is_file() or path.is_relative_to(pack.resolve().parent.parent):
+        raise ValueError("Use a caption font file outside the channel.")
+    if path.suffix.lower() not in {".ttf", ".otf"}:
+        raise ValueError("Use a .ttf or .otf caption font file.")
+    return path
+
+
+def _uses_captions() -> bool:
+    path = os.environ.get("REEL_BRIEF")
+    if not path:
+        return False
+    try:
+        brief = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # The renderer owns brief validation and its diagnostics.
+        return False
+    return isinstance(brief, dict) and bool(brief.get("caption_cues"))
+
+
 if __name__ == "__main__":
     pack = Path.cwd()
     _, version = canvas_installation(pack)
+    font = caption_font(pack) if _uses_captions() else None
+    font_identity = None
+    if font is not None:
+        with font.open("rb") as stream:
+            font_identity = (font.name, file_digest(stream, "sha256").hexdigest())
     node = subprocess.check_output([executable("node"), "--version"], cwd=pack, shell=False, timeout=4)
     ffmpeg = subprocess.check_output([executable("ffmpeg"), "-version"], cwd=pack, shell=False, timeout=4)
+    # Latin-1 maps each byte to one JSON character without changing ASCII version identities.
     print(
-        platform.python_version(),
-        platform.system(),
-        platform.machine(),
-        node.strip(),
-        version,
-        ffmpeg.splitlines()[0],
+        json.dumps(
+            {
+                "python": platform.python_version(),
+                "system": platform.system(),
+                "machine": platform.machine(),
+                "node": node.strip().decode("latin-1"),
+                "canvas": version,
+                "ffmpeg": ffmpeg.splitlines()[0].decode("latin-1"),
+                "caption_font": font_identity,
+            }
+        )
     )

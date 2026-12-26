@@ -1,6 +1,6 @@
 # Stickman B3 action preview
 
-This experimental pack animates **one** original shot: a person presses a
+This experimental pack animates **one** original scene: a person presses a
 switch and the lamp lights up. It uses the B3 drawing and keyframe engine,
 not Autopilot, a text-to-video model, or a full Retro TV treatment. It does
 not generate narration or infer timing. The only gate is `style`; this clip
@@ -35,9 +35,39 @@ reel tick lamp
 reel status lamp
 ```
 
+Omit `caption_cues` for a preview without captions. To show two captions on
+the same scene and recording, replace the `printf` line above with:
+
+```sh
+cat > lamp.md <<EOF
+{
+  "recording_sha256": "$digest",
+  "press_ms": 1400,
+  "caption_cues": [
+    {"start_ms": 117, "end_ms": 1257, "text": "Đưa tay về phía công tắc."},
+    {"start_ms": 1257, "end_ms": 2820, "text": "Ấn công tắc,\nđèn sáng lên."}
+  ]
+}
+EOF
+```
+
+Caption times are integer milliseconds on the recording clock. Each cue is
+visible from the first frame at or after its start until the first frame at
+or after its end (exclusive). List cues in start-time order. Cues can touch
+or leave a gap, but cannot overlap, extend beyond the recording, or have
+no visible frame. Use one or two short lines; `\n` marks a line break.
+Captioned previews pin a font file with Vietnamese glyphs. The defaults are
+Arial Bold from the macOS supplemental fonts directory, or DejaVu Sans Bold
+and Noto Sans Bold from their standard `/usr/share/fonts/truetype` directories.
+If those files are absent or you want a different font, set `REEL_B3_FONT`
+to an absolute `.ttf` or `.otf` file outside the channel. No fonts ship with
+the pack. Captions use only the selected file, not the system family search.
+
 Use `reel gate show lamp style` to find the `clip` bundle and review revision.
 Play its `preview.mp4` at normal speed with sound. Check the approach, hand
-contact, lighting change and release against speech. The blocking check
+contact, lighting change and release against speech. Check that the captions
+appear in order with legible Vietnamese accents and that the action does not
+restart when the text changes. The blocking check
 validates the encoded clip before promotion and checks the exact bundle
 being approved if its previous check result no longer applies. Do not infer
 approval from a successful encode.
@@ -50,6 +80,13 @@ at or after `inputs.press_ms`. `scene.clip` is relative to the bundle and
 `scene.clip_sha256` binds those coordinates to the exact MP4. The gate
 revision includes this metadata, so a changed cue needs review even when it
 rounds to the same frame and leaves the MP4 unchanged.
+`inputs.duration_ms` is the recording length rounded down to milliseconds.
+The renderer pins the verified WAV's SHA-256, sample count and sample rate
+in the MP4 comment. The blocking check uses that clock to verify the scene
+length and each cue's half-open `on`/`off` frame range without reopening the
+WAV. Only clips from the original pre-caption renderer without this pin can
+omit both `duration_ms` and `caption_cues`. Cue count does not change the scene ID, and
+changing the text does not change the motion or narration.
 
 `build` records the renderer source hashes, upstream B3 revision, Python
 and FFmpeg versions, and the Node and Canvas versions used for the render.
@@ -60,10 +97,17 @@ status and review. Rendering loads that same installation by absolute path.
 Relative `PATH` entries are interpreted from the channel's `packs/stickman-b3`
 directory. Keep Node, FFmpeg and ffprobe outside the channel. Their absolute
 entry points are used even when encoding or checking in a different directory.
-A version change makes the preview stale even if the brief is unchanged.
+The runtime probe reads the selected font as data without loading Canvas or
+channel JavaScript. Its filename and content hash are fingerprinted before
+rendering and recorded for captioned output as `build.runtime.caption_font`
+and `build.runtime.caption_font_sha256`. Changing the font makes captioned
+previews stale. If the staged font differs from the one Reel fingerprinted,
+the render stops before drawing and keeps the previous preview. With no
+cues, Reel ignores the font, even if `REEL_B3_FONT`
+points to a missing file.
 The picture and audio must start within one frame of zero and of each other.
 
-For the real renderer test,
+For the real renderer tests,
 run `REEL_TEST_B3=1 uv run pytest tests/test_stickman_b3.py` from the repo
 with `NODE_PATH` set as above.
 
