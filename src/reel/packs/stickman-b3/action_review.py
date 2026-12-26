@@ -6,6 +6,7 @@ import json
 import struct
 import subprocess
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -14,7 +15,6 @@ WIDTH, HEIGHT = 540, 960
 FRAME_BYTES = WIDTH * HEIGHT * 3
 PLAN_LIMIT = 8192
 CHANNEL_TOLERANCE = 20
-CONTACT_HOLD = 4  # draw.mjs keeps the hand on the switch through press + 4.
 
 Phase = Literal["start", "contact", "end"]
 Subject = Literal["hand", "switch", "lamp"]
@@ -101,7 +101,15 @@ def _probe(value: object) -> _Probe:
     return _Probe((bx, by, bw, bh), (x, y, w, h), (r, g, b))
 
 
-def _read_plan(path: Path, scene: RenderedScene) -> tuple[_GroundLine, list[_Checkpoint]]:
+@dataclass(frozen=True)
+class _Plan:
+    ground: _GroundLine
+    checkpoints: list[_Checkpoint]
+    hold_end: int
+    poses: dict[int, _Probe]
+
+
+def _read_plan(path: Path, scene: RenderedScene) -> _Plan:
     with path.open("rb") as stream:
         data = stream.read(PLAN_LIMIT + 1)
     if len(data) > PLAN_LIMIT:
@@ -109,7 +117,7 @@ def _read_plan(path: Path, scene: RenderedScene) -> tuple[_GroundLine, list[_Che
     value: object = json.loads(data)
     if (
         not isinstance(value, dict)
-        or value.keys() != {"scene_id", "ground", "checkpoints"}
+        or value.keys() != {"scene_id", "ground", "checkpoints", "hold_end", "poses"}
         or value["scene_id"] != scene.scene_id
     ):
         raise ValueError("Expected the lamp study sampling plan.")
@@ -129,7 +137,7 @@ def _read_plan(path: Path, scene: RenderedScene) -> tuple[_GroundLine, list[_Che
     timing = {
         "start": (max(0, contact - scene.fps), contact),
         "contact": (contact, contact + 1),
-        "end": (contact + CONTACT_HOLD + 1, min(scene.frame_count, contact + scene.fps + 1)),
+        "end": (contact + 1, min(scene.frame_count, contact + scene.fps + 1)),
     }
     for phase, sample in zip(PHASES, samples, strict=True):
         if (
@@ -147,7 +155,20 @@ def _read_plan(path: Path, scene: RenderedScene) -> tuple[_GroundLine, list[_Che
             raise ValueError("Expected three subject probes at each checkpoint.")
         probes = {name: _probe(subjects[name]) for name in SUBJECTS}
         checkpoints.append(_Checkpoint(phase, frame, frame * 1000 // scene.fps, probes))
-    return ground, checkpoints
+    first, touch, last = checkpoints
+    hold_end: object = value["hold_end"]
+    if type(hold_end) is not int or not contact <= hold_end < last.frame:
+        raise ValueError("Expected a contact hold ending before release.")
+    frames = range(first.frame, last.frame + 1)
+    poses: object = value["poses"]
+    if not isinstance(poses, list) or len(poses) != len(frames):
+        raise ValueError("Expected one hand pose per action frame.")
+    path_by_frame = {n: _probe(pose) for n, pose in zip(frames, poses, strict=True)}
+    if any(path_by_frame[p.frame] != p.subjects["hand"] for p in checkpoints) or any(
+        path_by_frame[n] != touch.subjects["hand"] for n in range(contact + 1, hold_end + 1)
+    ):
+        raise ValueError("Hand path disagrees with the checkpoints or contact hold.")
+    return _Plan(ground, checkpoints, hold_end, path_by_frame)
 
 
 def _decode(media: Path, frames: range, ffmpeg: str) -> dict[int, memoryview]:
@@ -452,40 +473,33 @@ def _inspect(
 
 def _inspect_motion(
     scene: RenderedScene,
-    ground: _GroundLine,
+    plan: _Plan,
     start: _Checkpoint,
     end: _Checkpoint,
     samples: dict[int, memoryview],
-) -> _Finding | None:
-    # Follow keyState's smoothstep in scene coordinates, not screen pixels.
-    # The contact pose holds for four more frames before release begins.
-    first = start.frame + (CONTACT_HOLD if start.phase == "contact" else 0)
-    origin = start.subjects["hand"]
+) -> Iterator[_Finding]:
+    first = plan.hold_end if start.phase == "contact" else start.frame
     destination = end.subjects["hand"]
-    prior = origin
+    prior = plan.poses[first]
     for number in range(first + 1, end.frame):
-        t = (number - first) / (end.frame - first)
-        reach = t * t * (3 - 2 * t)
-        expected = origin.shifted(
-            (
-                round((destination.box[0] - origin.box[0]) * reach),
-                round((destination.box[1] - origin.box[1]) * reach),
-            )
-        )
+        expected = plan.poses[number]
         point = _Checkpoint(end.phase, number, number * 1000 // scene.fps, {"hand": expected})
         frame = samples[number]
-        offset = _camera_offset(frame, ground)
+        offset = _camera_offset(frame, plan.ground)
         if offset is None:
-            return _finding("insufficient_evidence", "Ground line could not be aligned.", point)
+            yield _finding("insufficient_evidence", "Ground line could not be aligned.", point)
+            continue
         probe = expected.shifted(offset)
         if not probe.in_frame():
-            return _finding("insufficient_evidence", "Hand path leaves the picture.", point, "hand")
+            yield _finding("insufficient_evidence", "Hand path leaves the picture.", point, "hand")
+            continue
         if _matches_fill(frame, probe.box, probe.rgb):
             if _disjoint(prior, expected):
                 prior = expected
             continue
         if _text_cover(frame, probe.box):
-            return _finding("occluded", "Text-like overlay crosses the moving hand.", point, "hand")
+            yield _finding("occluded", "Text-like overlay crosses the moving hand.", point, "hand")
+            continue
         previous = prior.shifted(offset)
         if previous.in_frame() and _matches_fill(frame, previous.box, previous.rgb):
             # Overlapping patches near an eased key cannot establish a stall.
@@ -493,10 +507,11 @@ def _inspect_motion(
                 continue
             target = destination.shifted(offset)
             if target.in_frame() and _matches_fill(frame, target.box, target.rgb):
-                return _finding("insufficient_evidence", "Both hand poses are visible.", point, "hand")
-            return _finding("frozen", "Hand remains behind its planned motion.", point, "hand")
-        return _finding("insufficient_evidence", "Hand motion cannot be located.", point, "hand")
-    return None
+                yield _finding("insufficient_evidence", "Both hand poses are visible.", point, "hand")
+            else:
+                yield _finding("frozen", "Hand remains behind its planned motion.", point, "hand")
+        else:
+            yield _finding("insufficient_evidence", "Hand motion cannot be located.", point, "hand")
 
 
 def _write_png(path: Path, frame: memoryview) -> None:
@@ -558,7 +573,8 @@ def _review_checkpoints(
     scene: RenderedScene, plan_path: Path, ffmpeg: str
 ) -> tuple[list[_Finding], dict[int, memoryview]]:
     try:
-        ground, checkpoints = _read_plan(plan_path, scene)
+        plan = _read_plan(plan_path, scene)
+        checkpoints = plan.checkpoints
     except (OSError, ValueError, RecursionError):
         return [_finding("insufficient_evidence", "Renderer checkpoint plan is unreadable or invalid.")], {}
     try:
@@ -566,11 +582,11 @@ def _review_checkpoints(
         samples = _decode(scene.clip, frames, ffmpeg)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return [_finding("insufficient_evidence", str(error), checkpoint) for checkpoint in checkpoints], {}
-    findings = _inspect(ground, checkpoints, samples)
+    findings = _inspect(plan.ground, checkpoints, samples)
     start, contact, end = checkpoints
-    for n in range(contact.frame + 1, contact.frame + CONTACT_HOLD + 1):
+    for n in range(contact.frame + 1, plan.hold_end + 1):
         point = _Checkpoint("contact", n, n * 1000 // scene.fps, contact.subjects)
-        for finding in _inspect(ground, [point], samples):
+        for finding in _inspect(plan.ground, [point], samples):
             if not any(
                 f["phase"] == "contact"
                 and f["subject"] == finding["subject"]
@@ -579,18 +595,18 @@ def _review_checkpoints(
             ):
                 findings.append(finding)
     for before, after in ((start, contact), (contact, end)):
-        defect = _inspect_motion(scene, ground, before, after, samples)
-        if defect is None:
-            continue
-        # Keep the exact keyframe for an already diagnosed failed transition,
-        # but a covered endpoint does not rule out a separate stall.
-        if not any(
-            f["subject"] == defect["subject"]
-            and (
-                (f["phase"] == after.phase and f["code"] == defect["code"])
-                or (f["phase"] in (before.phase, after.phase) and defect["code"] == "insufficient_evidence")
-            )
-            for f in findings
-        ):
-            findings.append(defect)
+        # Keep diagnosed keyframes and the first occurrence of each other defect.
+        for defect in _inspect_motion(scene, plan, before, after, samples):
+            if not any(
+                f["subject"] == defect["subject"]
+                and (
+                    (f["phase"] == after.phase and f["code"] == defect["code"])
+                    or (
+                        f["phase"] in (before.phase, after.phase)
+                        and defect["code"] == "insufficient_evidence"
+                    )
+                )
+                for f in findings
+            ):
+                findings.append(defect)
     return findings, samples

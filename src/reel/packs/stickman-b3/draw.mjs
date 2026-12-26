@@ -39,13 +39,21 @@ function circleBounds(x, y, r) {
   const left = Math.floor(x - r), top = Math.floor(y - r);
   return [left, top, Math.ceil(x + r) - left, Math.ceil(y + r) - top];
 }
+const poses = Array.from({length: release - approach + 1}, (_, i) => {
+  const {x, y} = keyState(hand, approach + i);
+  // Round the actual center, not the midpoint of outward-rounded bounds.
+  return {
+    bounds: circleBounds(x, y, handRadius),
+    box: [Math.round(x) - 4, Math.round(y) - 4, 8, 8],
+    rgb: rgb(paper),
+  };
+});
 const checkpoints = [['start', approach], ['contact', press], ['end', release]].map(([phase, frame]) => {
-  const {x, y} = keyState(hand, frame);
   const lit = frame >= press;
   return {
     phase, frame,
     subjects: {
-      hand: probe(circleBounds(x, y, handRadius), paper),
+      hand: poses[frame - approach],
       switch: probe([button.x, button.y, button.w, button.h], buttonColor(lit)),
       lamp: probe(circleBounds(lamp.x, lamp.y, lamp.r), lampColor(lit)),
     },
@@ -53,6 +61,7 @@ const checkpoints = [['start', approach], ['contact', press], ['end', release]].
 });
 writeFileSync(join(directory, 'action-plan.json'), JSON.stringify({
   scene_id: sceneId, ground: {line: [ground.left, ground.right, ground.y], rgb: rgb(unlit)}, checkpoints,
+  hold_end: hand.keys[2].t, poses,
 }));
 function shape(x, y, layer) {
   validateB3([layer]);
