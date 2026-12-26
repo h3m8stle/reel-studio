@@ -176,7 +176,10 @@ so the same clip may need a new approval.
 Use this flag only on a media stage with a direct gate, at least one
 non-diagnostic output and no `foreach` or cross-review. G3 does not allow it.
 On a storyboard, keep the preview and render list as non-diagnostic outputs:
-the owner must approve them before rendering.
+the owner must approve them before rendering. If a promoted storyboard and
+its diagnostic no longer match, `reel tick` waits. Reject without `--item` to
+regenerate the pair without redrawing a scene. For a matching storyboard,
+use `--item` as usual to request a drawing change.
 
 Use `builtin` in place of `command` to check a media file with `ffprobe`.
 
