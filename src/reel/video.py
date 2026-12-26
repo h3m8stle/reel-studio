@@ -1059,7 +1059,7 @@ def _legacy_review_inputs_match(
             return True
         # The owner may have edited the draft since the repair. Try the maker's
         # recorded output instead; any change to the rubric still fails the match.
-        return promoted == stage_fingerprint(
+        historical, _ = stage_fingerprint(
             reviewer,
             inputs.paths,
             inputs.params,
@@ -1069,6 +1069,7 @@ def _legacy_review_inputs_match(
             pack_dir=pipeline.pack_dir,
             recorded_files=state.stages[maker.id].artifacts,
         )
+        return promoted == historical
     except (ReelError, OSError):
         return False
 
@@ -1282,6 +1283,7 @@ class StageInputs:
     fingerprint: str
     used_files: dict[str, Path]
     prompt: str
+    runtime_identity: bytes | None = None
     item: Item | None = None
     collections: dict[str, Collection] = field(default_factory=dict)
     dependencies: dict[str, ResolvedDependency] = field(default_factory=dict)
@@ -1309,7 +1311,7 @@ def stage_inputs(
         name: resolve_used_file(pipeline.pack_dir, f"Stage {stage.id!r}", name) for name in stage.uses
     }
     stage_deps = select_dependencies(f"Stage {stage.id!r}", stage.dependencies, pipeline.dependencies)
-    fingerprint = stage_fingerprint(
+    fingerprint, runtime_identity = stage_fingerprint(
         stage, selected, params, used_files, prompt, stage_deps, pack_dir=pipeline.pack_dir
     )
     selected_collections = {}
@@ -1330,6 +1332,7 @@ def stage_inputs(
         fingerprint,
         used_files,
         prompt,
+        runtime_identity=runtime_identity,
         collections=selected_collections,
         dependencies=stage_deps,
     )
@@ -3916,6 +3919,9 @@ def run_stage(
                     "REEL_PARAMS": dumps(inputs.params, sort_keys=True, allow_nan=False),
                     "REEL_STAGING": str(work),
                 }
+                env.pop("REEL_RUNTIME_IDENTITY", None)
+                if inputs.runtime_identity is not None:
+                    env["REEL_RUNTIME_IDENTITY"] = inputs.runtime_identity.decode("ascii")
                 env.pop(REVIEW_DEFECTS_ENV, None)
                 if defects:
                     # Commands do not read prompts, so defects arrive as a file (ADR-0017).
