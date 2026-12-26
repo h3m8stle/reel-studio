@@ -128,6 +128,34 @@ def test_runtime_change_invalidates_before_render(
     assert "preview: stale" in status.output
 
 
+@pytest.mark.usefixtures("stub_b3_drawing")
+@pytest.mark.parametrize(("tool", "flag"), [("node", "--version"), ("ffmpeg", "-version")])
+def test_non_utf8_tool_versions_remain_distinct(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, flag: str
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    executable = shutil.which(tool)
+    assert executable is not None
+    monkeypatch.setenv("ORIGINAL_TOOL", executable)
+    version = tmp_path / "version"
+    monkeypatch.setenv("VERSION_FILE", str(version))
+    wrapper = tmp_path / tool
+    wrapper.write_text(
+        f'#!/bin/sh\nif [ "$1" = "{flag}" ]; then exec cat "$VERSION_FILE"; fi\nexec "$ORIGINAL_TOOL" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+    version.write_bytes(b"version \xff\n")
+    rendered = runner.invoke(main, ["tick", "lamp"])
+    assert rendered.exit_code == 0, rendered.output
+    current = runner.invoke(main, ["status", "lamp"])
+    assert "preview: complete" in current.output
+    version.write_bytes(b"version \xfe\n")
+    changed = runner.invoke(main, ["status", "lamp"])
+    assert "preview: stale" in changed.output
+
+
 def test_nonregular_brief_is_rejected_before_runtime_probe(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
 ) -> None:

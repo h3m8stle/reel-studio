@@ -80,15 +80,16 @@ if __name__ == "__main__":
             font_identity = (font.name, file_digest(stream, "sha256").hexdigest())
     node = subprocess.check_output([executable("node"), "--version"], cwd=pack, shell=False, timeout=4)
     ffmpeg = subprocess.check_output([executable("ffmpeg"), "-version"], cwd=pack, shell=False, timeout=4)
+    # Latin-1 maps each byte to one JSON character without changing ASCII version identities.
     print(
         json.dumps(
             {
                 "python": platform.python_version(),
                 "system": platform.system(),
                 "machine": platform.machine(),
-                "node": node.strip().decode("utf-8"),
+                "node": node.strip().decode("latin-1"),
                 "canvas": version,
-                "ffmpeg": ffmpeg.splitlines()[0].decode("utf-8"),
+                "ffmpeg": ffmpeg.splitlines()[0].decode("latin-1"),
                 "caption_font": font_identity,
             }
         )
