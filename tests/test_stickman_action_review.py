@@ -670,10 +670,12 @@ const switchAt = frame => frame >= release ? {...buttonBase, x: 519} : buttonBas
 """,
             )
             .replace(
-                "  const lit = frame >= press;",
-                "  const lit = frame >= press;\n  const button = switchAt(frame);",
+                "  const lit = lampIsLit(frame);",
+                "  const lit = lampIsLit(frame);\n  const button = switchAt(frame);",
             )
-            .replace("  const lit = t >= press;", "  const lit = t >= press;\n  const button = switchAt(t);")
+            .replace(
+                "  const lit = lampIsLit(t);", "  const lit = lampIsLit(t);\n  const button = switchAt(t);"
+            )
         )
     elif scenario in ("frozen", "pan", "snap_reach", "snap_release"):
         # Freeze only the photographed character. The plan, lamp and cue stay unchanged.

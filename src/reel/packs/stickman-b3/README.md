@@ -1,6 +1,8 @@
-# Stickman B3 action preview
+# Stickman B3
 
-This experimental pack animates **one** original scene: a person presses a
+## Single-scene preview
+
+The `preview` pipeline animates **one** original scene: a person presses a
 switch and the lamp lights up. It uses the B3 drawing and keyframe engine,
 not Autopilot, a text-to-video model, or a full Retro TV treatment. It does
 not generate narration or infer timing. The only gate is `style`; this clip
@@ -126,8 +128,94 @@ cues, Reel ignores the font, even if `REEL_B3_FONT`
 points to a missing file.
 The picture and audio must start within one frame of zero and of each other.
 
+## Narrated Short
+
+`stickman-b3.short` is a separate vertical pipeline for an on/off switch
+explanation. Use the runtime above, with the installed Reel environment on
+`PATH` (including `python3`) and Codex configured for independent reviews.
+Review runs use your configured account. Do not run them without authorization.
+Use only a recording you can use and an accurate timed transcript. No speech
+or music is generated. The Short accepts 12–60 seconds of the same PCM format,
+up to 12 MB, under its SHA-256 filename.
+
+For a 16-second recording, replace the digest and adapt the words and
+timings to the actual take in `short.md`:
+
+```json
+{
+  "recording_sha256": "<lowercase SHA-256 of the WAV>",
+  "difficult_scene": "disconnect",
+  "scenes": [
+    {"id": "connect", "end_ms": 10500, "press_ms": 5100, "action": "on"},
+    {"id": "disconnect", "end_ms": 16000, "press_ms": 13200, "action": "off"}
+  ],
+  "caption_cues": [
+    {"start_ms": 0, "end_ms": 4800, "text": "Vì sao đèn sáng?"},
+    {"start_ms": 4800, "end_ms": 10200, "text": "Đóng mạch, đèn sáng."},
+    {"start_ms": 10800, "end_ms": 15700, "text": "Ngắt mạch, đèn tắt."}
+  ]
+}
+```
+
+All times are absolute milliseconds. Each scene starts at the previous end
+(the first at zero); end the last at the WAV duration rounded down to whole
+milliseconds. Use distinct IDs, a 10–20 second opening hook and a different
+scene for the difficult action. Each scene needs at least two seconds, 500 ms
+either side of contact and one or more cues entirely inside it. Use `on` to
+light the lamp or `off` to extinguish it. These are separate demonstrations;
+choose the sequence to match what the audience should see at each cut.
+
+```sh
+reel new circuit --pipeline stickman-b3.short --brief short.md
+reel check
+reel tick circuit
+reel status circuit
+reel gate show circuit g2
+```
+
+Only the owner decides each revision. After each approval, run `reel tick
+circuit` again and inspect the next gate with `reel gate show circuit GATE`.
+
+1. `g2`: compare the reviewed `script.json` transcript, actions and timing
+   with the recording. Correct the video's `brief.md` to change the plan.
+2. `style`: play **both** `hook.mp4` and `difficult.mp4` with sound. Check
+   the cut, contact, caption boundaries and legibility. `scenes.json` maps
+   IDs to half-open global frame ranges, sample hashes and local cue frames.
+   Neither this decision nor the standalone preview approves a final.
+3. `g3`: the approved sample pictures and remaining clips are joined in scene
+   order with a single encode of the original recording. Compare the final
+   SHA-256 with `evidence/index.json` and the independent review. The reviewer
+   sees sampled images and the supplied transcript, not continuous audio.
+   Check the before/after lamp findings for each scene. Missing samples
+   require an owner decision, not an automatic pass or another render.
+   The displayed 0–10 second interval is an opening reference only. Watch
+   and listen to the **entire** exact MP4 at 1× on a phone, including every cut.
+   Record the actual result (`pass`, `finding` or `unavailable`) separately:
+
+   ```sh
+   reel gate show circuit g3
+   reel gate playback circuit PLAYBACK_REVISION short RESULT --reason "What I observed"
+   reel gate show circuit g3
+   ```
+
+   Use `Playback revision` for the receipt and `Revision` for the decision.
+   Playback never resolves an `insufficient evidence` finding. If a change
+   is needed, run `reel reject circuit g3 REVISION --note "What must change"`.
+   If the owner explicitly accepts the outstanding findings after inspection,
+   the command is:
+
+   ```sh
+   reel approve circuit g3 REVISION --accept-defects --reason "Why I accept the remaining findings"
+   ```
+
+   Without open findings use `reel approve circuit g3 REVISION`. Never reuse
+   a receipt for another playback revision. There is no automatic scene repair.
+   Only a current approved G3 can be handed off.
+
+## Tests and attribution
+
 For the real renderer tests,
-run `REEL_TEST_B3=1 uv run pytest tests/test_stickman_b3.py` from the repo
+run `REEL_TEST_B3=1 uv run pytest tests/test_stickman_b3.py tests/test_b3_short.py` from the repo
 with `NODE_PATH` set as above.
 
 `b3-graphics.mjs` is copied (one trailing blank line removed) from [Stickman Video Director, fe587eb](https://github.com/doorlessai/stickman-video-director/blob/fe587eb7ffb79d36af65e1d264fb1878eefe3f0a/skills/directing-stickman-videos/scripts/b3-graphics.mjs).

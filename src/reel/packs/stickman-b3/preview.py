@@ -12,12 +12,13 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
-from typing import TypedDict
+from typing import Literal, TypedDict
 from unicodedata import category
 
 FPS = 30
 SCENE_ID = "scene-001"
 CLIP = "preview.mp4"
+CANVAS_VERSION = "0.1.100"
 B3_REVISION = "fe587eb7ffb79d36af65e1d264fb1878eefe3f0a"
 # The sole bundled renderer before caption support (d6f926f).
 LEGACY_PREVIEW_SHA256 = "1f1473054e8d607bdb61ae0ed296f5c6a8bf58f80f21346093c2017a7553e77e"
@@ -36,7 +37,7 @@ def sha256_file(path: Path) -> str:
         return file_digest(stream, "sha256").hexdigest()
 
 
-def _frame_at_or_after(ms: int) -> int:
+def frame_at_or_after(ms: int) -> int:
     return (ms * FPS + 999) // 1000
 
 
@@ -48,7 +49,7 @@ class CaptionCue(TypedDict):
     off: int
 
 
-def _caption_cues(value: object, duration_ms: int, *, canonical: bool = False) -> list[CaptionCue]:
+def caption_cues(value: object, duration_ms: int, *, canonical: bool = False) -> list[CaptionCue]:
     if not isinstance(value, list):
         raise ValueError("Expected caption_cues to be a list.")
     fields = {"start_ms", "end_ms", "text"}
@@ -66,7 +67,7 @@ def _caption_cues(value: object, duration_ms: int, *, canonical: bool = False) -
             raise ValueError(f"{label}: cues must be ordered by start_ms.")
         if cues and start < cues[-1]["end_ms"]:
             raise ValueError(f"{label}: cues must not overlap.")
-        on, off = _frame_at_or_after(start), _frame_at_or_after(end)
+        on, off = frame_at_or_after(start), frame_at_or_after(end)
         if on == off:
             raise ValueError(f"{label}: cue has no visible frame.")
         if canonical and (
@@ -86,31 +87,35 @@ def _caption_cues(value: object, duration_ms: int, *, canonical: bool = False) -
     return cues
 
 
-def _require_recording_bounds(samples: int, rate: int) -> None:
-    if not (8000 <= rate <= 48000 and 2 * rate <= samples <= 10 * rate):
-        raise ValueError("Expected a 2–10 second PCM WAV at 8–48 kHz.")
+def _require_recording_bounds(samples: int, rate: int, *, short: bool = False) -> None:
+    minimum, maximum = (12, 60) if short else (2, 10)
+    if not (8000 <= rate <= 48000 and minimum * rate <= samples <= maximum * rate):
+        raise ValueError(f"Expected a {minimum}–{maximum} second PCM WAV at 8–48 kHz.")
 
 
-def _recording_clock(samples: int, rate: int) -> tuple[int, int]:
+def recording_clock(samples: int, rate: int) -> tuple[int, int]:
     return (samples * FPS + rate - 1) // rate, samples * 1000 // rate
 
 
-def recording(digest: str, directory: Path) -> tuple[int, int]:
+def recording(digest: str, directory: Path, *, short: bool = False) -> tuple[int, int]:
+    """Stage the pinned recording as voice.wav and return its sample count and rate."""
     root = Path(os.environ.get("REEL_RECORDINGS", ""))
     if not root.is_absolute() or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Set absolute REEL_RECORDINGS and a lowercase recording_sha256.")
+    limit_mb = 12 if short else 5
+    limit_bytes = limit_mb * 1_000_000
     source = root / f"{digest}.wav"
     with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         if not S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Expected a regular recording.")
-        data = stream.read(5_000_001)
-    if len(data) > 5_000_000 or sha256(data).hexdigest() != digest:
-        raise ValueError("Recording exceeds 5 MB or SHA-256 mismatch.")
+        data = stream.read(limit_bytes + 1)
+    if len(data) > limit_bytes or sha256(data).hexdigest() != digest:
+        raise ValueError(f"Recording exceeds {limit_mb} MB or SHA-256 mismatch.")
     take = directory / "voice.wav"
     take.write_bytes(data)
     with wave.open(str(take)) as wav:
         rate, samples = int(wav.getframerate()), int(wav.getnframes())
-        _require_recording_bounds(samples, rate)
+        _require_recording_bounds(samples, rate, short=short)
         if wav.getnchannels() not in (1, 2) or wav.getsampwidth() != 2:
             raise ValueError("Expected mono or stereo 16-bit PCM.")
         if len(wav.readframes(samples)) != samples * 2 * wav.getnchannels():
@@ -118,11 +123,64 @@ def recording(digest: str, directory: Path) -> tuple[int, int]:
     return samples, rate
 
 
+def draw(
+    directory: Path,
+    frames: int,
+    contact: int,
+    captions: list[CaptionCue],
+    runtime_identity: str | None,
+    scene_id: str,
+    action: Literal["on", "off"] = "on",
+) -> tuple[subprocess.CompletedProcess[bytes], dict[str, str]]:
+    """Draw numbered PNG frames and return the Node result and caption font identity."""
+    from media_tools import executable
+    from runtime_identity import canvas_installation, caption_font
+
+    pack = Path(__file__).parent
+    (directory / "caption-cues.json").write_text(json.dumps(captions, ensure_ascii=False), encoding="utf-8")
+    canvas, version = canvas_installation(pack)
+    if version != CANVAS_VERSION:
+        raise ValueError(f"Use @napi-rs/canvas {CANVAS_VERSION}. See the pack README.")
+    font_args: list[str] = []
+    font_identity: dict[str, str] = {}
+    if captions:
+        font = caption_font(pack)
+        if font is None:
+            raise ValueError("Set REEL_B3_FONT to a Vietnamese .ttf or .otf; no default font found.")
+        staged_font = directory / f"caption-font{font.suffix.lower()}"
+        shutil.copyfile(font, staged_font)
+        digest_font = sha256_file(staged_font)
+        expected = json.loads(runtime_identity or "{}")
+        if expected.get("caption_font") != [font.name, digest_font]:
+            raise ValueError("Caption font changed since fingerprinting. Retry with a stable font.")
+        font_args = [str(staged_font), f"Reel B3 {digest_font}"]
+        font_identity = {"caption_font": font.name, "caption_font_sha256": digest_font}
+
+    action_args: list[str] = []
+    if action != "on":
+        # Keep the two optional font argument positions even without captions.
+        action_args = [action] if font_args else ["", "", action]
+    runtime = run(
+        executable("node"),
+        "draw.mjs",
+        "--",
+        str(directory),
+        str(frames),
+        str(contact),
+        str(canvas),
+        scene_id,
+        *font_args,
+        *action_args,
+        cwd=pack,
+    )
+    return runtime, font_identity
+
+
 def preview() -> None:
     # Capture the harness pin before loading the channel's copy of the runtime helpers.
     runtime_identity = os.environ.get("REEL_RUNTIME_IDENTITY")
     from action_review import RenderedScene, review_action
-    from runtime_identity import canvas_installation, caption_font, executable
+    from media_tools import executable
 
     try:
         brief = json.loads(Path(os.environ["REEL_BRIEF"]).read_text(encoding="utf-8"))
@@ -136,19 +194,17 @@ def preview() -> None:
         directory = Path(scratch)
         digest, press_ms = brief["recording_sha256"], brief["press_ms"]
         samples, rate = recording(digest, directory)
-        frames, duration_ms = _recording_clock(samples, rate)
+        frames, duration_ms = recording_clock(samples, rate)
         if type(press_ms) is not int or not 500 <= press_ms <= duration_ms - 500:
             raise ValueError("Leave at least half a second before and after press_ms.")
-        contact = _frame_at_or_after(press_ms)
-        captions = _caption_cues(brief.get("caption_cues", []), duration_ms)
-        (directory / "caption-cues.json").write_text(
-            json.dumps(captions, ensure_ascii=False), encoding="utf-8"
-        )
+        contact = frame_at_or_after(press_ms)
+        captions = caption_cues(brief.get("caption_cues", []), duration_ms)
         sources = {
             name: sha256_file(pack / name)
             for name in (
                 "preview.py",
                 "runtime_identity.py",
+                "media_tools.py",
                 "draw.mjs",
                 "b3-graphics.mjs",
                 "action_review.py",
@@ -156,35 +212,7 @@ def preview() -> None:
         }
         ffmpeg = executable("ffmpeg")
         ffmpeg_version = run(ffmpeg, "-version", cwd=directory).stdout.decode(errors="replace").splitlines()
-        canvas, version = canvas_installation(pack)
-        if version != "0.1.100":
-            raise ValueError("Use @napi-rs/canvas 0.1.100. See the pack README.")
-        font_args: list[str] = []
-        font_identity: dict[str, str] = {}
-        if captions:
-            font = caption_font(pack)
-            if font is None:
-                raise ValueError("Set REEL_B3_FONT to a Vietnamese .ttf or .otf; no default font found.")
-            staged_font = directory / f"caption-font{font.suffix.lower()}"
-            shutil.copyfile(font, staged_font)
-            digest_font = sha256_file(staged_font)
-            expected = json.loads(runtime_identity or "{}")
-            if expected.get("caption_font") != [font.name, digest_font]:
-                raise ValueError("Caption font changed since fingerprinting. Retry with a stable font.")
-            font_args = [str(staged_font), f"Reel B3 {digest_font}"]
-            font_identity = {"caption_font": font.name, "caption_font_sha256": digest_font}
-        runtime = run(
-            executable("node"),
-            "draw.mjs",
-            "--",
-            str(directory),
-            str(frames),
-            str(contact),
-            str(canvas),
-            SCENE_ID,
-            *font_args,
-            cwd=pack,
-        )
+        runtime, font_identity = draw(directory, frames, contact, captions, runtime_identity, SCENE_ID)
         run(
             ffmpeg,
             "-v",
@@ -227,7 +255,7 @@ def preview() -> None:
             "build": {
                 "b3_revision": B3_REVISION,
                 "renderer_files": sources,
-                "runtime": {**json.loads(runtime.stdout), "canvas": version, **font_identity},
+                "runtime": {**json.loads(runtime.stdout), "canvas": CANVAS_VERSION, **font_identity},
                 "ffmpeg": ffmpeg_version[0],
                 "python": platform.python_version(),
             },
@@ -243,7 +271,7 @@ def preview() -> None:
 
 
 def verify_preview(bundle: Path) -> None:
-    from runtime_identity import executable
+    from media_tools import executable
 
     try:
         handoff = json.loads((bundle / "scene.json").read_bytes())
@@ -261,7 +289,7 @@ def verify_preview(bundle: Path) -> None:
             and type(frames) is int
             and 2 * FPS <= frames <= 10 * FPS
             and type(cue) is int
-            and 0 < scene["contact_frame"] == _frame_at_or_after(cue) < frames
+            and 0 < scene["contact_frame"] == frame_at_or_after(cue) < frames
         )
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid B3 scene metadata.") from error
@@ -327,14 +355,14 @@ def verify_preview(bundle: Path) -> None:
         raise ValueError("Invalid B3 recording pin.")
     samples, rate = int(clock[2]), int(clock[3])
     _require_recording_bounds(samples, rate)
-    expected_frames, duration_ms = _recording_clock(samples, rate)
+    expected_frames, duration_ms = recording_clock(samples, rate)
     if (
         type(inputs.get("duration_ms")) is not int
         or inputs["duration_ms"] != duration_ms
         or frames != expected_frames
     ):
         raise ValueError("Invalid B3 recording duration.")
-    _caption_cues(handoff.get("caption_cues"), duration_ms, canonical=True)
+    caption_cues(handoff.get("caption_cues"), duration_ms, canonical=True)
 
 
 if __name__ == "__main__":

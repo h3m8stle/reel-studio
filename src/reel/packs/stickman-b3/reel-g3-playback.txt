@@ -1,0 +1,12 @@
+reel:g3-playback:v1
+{
+  "final": "final",
+  "criteria": [
+    {
+      "id": "short",
+      "intervals": [{"start_ms": 0, "end_ms": 10000}],
+      "keep": "0–10 s is an opening reference only. Play the entire Short at 1× with sound. Check speech across every cut, legible Vietnamese captions and visible hand contact.",
+      "change": "Check that each press changes the lamp as narrated, especially in the difficult scene. Caption changes must not restart the action."
+    }
+  ]
+}

@@ -3,8 +3,8 @@
 import json
 import os
 import platform
-import shutil
 import subprocess
+import sys
 from hashlib import file_digest
 from pathlib import Path
 
@@ -13,17 +13,6 @@ SYSTEM_CAPTION_FONTS = (
     Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
     Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
 )
-
-
-def executable(name: str) -> str:
-    # Probe, stage and check all start in the pack. Bind PATH before changing child cwd.
-    entry = shutil.which(name)
-    if entry is None:
-        raise FileNotFoundError(f"Cannot find {name} on PATH.")
-    path = Path(entry).absolute()
-    if path.resolve().is_relative_to(Path.cwd().parent.parent):
-        raise ValueError(f"Use a {name} installation outside the channel.")
-    return str(path)
 
 
 def canvas_installation(pack: Path) -> tuple[Path, str]:
@@ -61,7 +50,9 @@ def caption_font(pack: Path) -> Path | None:
 def _uses_captions() -> bool:
     path = os.environ.get("REEL_BRIEF")
     if not path:
-        return False
+        # Short style and scene items do not depend on the entire brief.
+        # Every Short scene has captions; only the pilot can omit them.
+        return True
     try:
         brief = json.loads(Path(path).read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -71,26 +62,27 @@ def _uses_captions() -> bool:
 
 
 if __name__ == "__main__":
+    # The harness uses -I. Load only the installed sibling, never a helper from cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from media_tools import executable, version
+
     pack = Path.cwd()
-    _, version = canvas_installation(pack)
+    _, canvas_version = canvas_installation(pack)
     font = caption_font(pack) if _uses_captions() else None
     font_identity = None
     if font is not None:
         with font.open("rb") as stream:
             font_identity = (font.name, file_digest(stream, "sha256").hexdigest())
     node = subprocess.check_output([executable("node"), "--version"], cwd=pack, shell=False, timeout=4)
-    ffmpeg = subprocess.check_output([executable("ffmpeg"), "-version"], cwd=pack, shell=False, timeout=4)
-    # Latin-1 maps each byte to one JSON character without changing ASCII version identities.
-    print(
-        json.dumps(
-            {
-                "python": platform.python_version(),
-                "system": platform.system(),
-                "machine": platform.machine(),
-                "node": node.strip().decode("latin-1"),
-                "canvas": version,
-                "ffmpeg": ffmpeg.splitlines()[0].decode("latin-1"),
-                "caption_font": font_identity,
-            }
-        )
-    )
+    identity = {
+        "python": platform.python_version(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "node": node.strip().decode("latin-1"),
+        "canvas": canvas_version,
+        "ffmpeg": version("ffmpeg"),
+        "caption_font": font_identity,
+    }
+    if not os.environ.get("REEL_BRIEF"):
+        identity["ffprobe"] = version("ffprobe")
+    print(json.dumps(identity))

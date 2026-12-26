@@ -1,4 +1,4 @@
-// Original action study: press the switch, light the lamp, release the hand.
+// Original action study: press the switch, toggle the lamp, release the hand.
 import {createRequire} from 'node:module';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -9,7 +9,9 @@ const node = process.versions.node;
 if (Number(node.split('.')[0]) < 20) {
   throw new Error('Use Node >=20. See the pack README.');
 }
-const [, , , directory, count, cue, canvasPath, sceneId, fontPath, captionFont] = process.argv;
+const [, , , directory, count, cue, canvasPath, sceneId, fontPath, captionFont, action = 'on'] = process.argv;
+// The pilot omits the action; Short scenes name the lamp state after contact.
+if (action !== 'on' && action !== 'off') throw new Error('Expected action on or off.');
 if (fontPath) process.env.DISABLE_SYSTEM_FONTS_LOAD = '1';
 const {createCanvas, GlobalFonts} = require(canvasPath);
 const press = Number(cue);
@@ -25,6 +27,7 @@ const hand = {keys: [
   {t: approach, x: 209, y: 518}, {t: press, x: 336, y: 445},
   {t: press + 4, x: 336, y: 445}, {t: release, x: 209, y: 518},
 ]};
+const lampIsLit = frame => action === 'off' ? frame < press : frame >= press;
 const lampColor = lit => lit ? gold : unlit;
 const buttonColor = lit => lit ? mint : gold;
 const rgb = fill => [1, 3, 5].map(start => Number.parseInt(fill.slice(start, start + 2), 16));
@@ -50,7 +53,7 @@ const poses = Array.from({length: release - approach + 1}, (_, i) => {
   };
 });
 const checkpoints = [['start', approach], ['contact', press], ['end', release]].map(([phase, frame]) => {
-  const lit = frame >= press;
+  const lit = lampIsLit(frame);
   return {
     phase, frame,
     subjects: {
@@ -106,7 +109,7 @@ function drawCaption({lines, font}) {
 }
 let captionIndex = 0;
 for (let t = 0; t < Number(count); ++t) {
-  const lit = t >= press;
+  const lit = lampIsLit(t);
   const {x, y} = keyState(hand, t);
   const reach = (x - 209) / 127;
   ctx.fillStyle = ink;
@@ -117,10 +120,11 @@ for (let t = 0; t < Number(count); ++t) {
     const glow = ctx.createRadialGradient(389,239,30,389,239,136);
     glow.addColorStop(0, '#ffc93f88'); glow.addColorStop(1, '#ffc93f00');
     ctx.fillStyle = glow; ctx.fillRect(249,99,280,280);
+    const rayEnd = action === 'off' ? 88 : 88 + 14*Math.exp(-(t-press)/5);
     for (let i = 0; i < 7; i++) {
       const a = Math.PI * (0.8 + i * 1.4 / 6);
       const ray = r => [389 + Math.cos(a)*r, 239 + Math.sin(a)*r];
-      line(gold, 6, ray(70), ray(88 + 14*Math.exp(-(t-press)/5)));
+      line(gold, 6, ray(70), ray(rayEnd));
     }
   }
   circle(lamp.x,lamp.y,lamp.r,lampColor(lit));
