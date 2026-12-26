@@ -26,7 +26,7 @@ CAPTIONS = ["Vì sao ly lạnh bị ướt?", "Hơi nước trong\nkhông khí g
 
 @pytest.fixture(params=["short", "long"])
 def storyboard_video(channel, tmp_path, monkeypatch, request):
-    video_format = request.param
+    video_format = "short" if request.param == "diagnostic" else request.param
     pipeline = f"{video_format}-storyboard"
     dossier = (channel / "g1/positioning.yaml").read_text()
     approve_positioning(
@@ -37,6 +37,8 @@ def storyboard_video(channel, tmp_path, monkeypatch, request):
         .replace("YouTube Shorts", "YouTube"),
     )
     invoke("pack", "add", "science-shorts")
+    if request.param == "diagnostic":
+        configure_storyboard_diagnostics(channel)
     if video_format == "long":
         # Keep the Long stages and landscape framing, but encode the same three
         # short scenes as the Short. The existing Long suite covers real duration bounds.
@@ -101,15 +103,17 @@ def assert_storyboard(board, colors):
     return items
 
 
-def test_diagnostics_cannot_bypass_storyboard_approval(channel, tmp_path):
-    invoke("pack", "add", "science-shorts")
+def configure_storyboard_diagnostics(channel):
     manifest = channel / "packs/science-shorts/pack.yaml"
     pack = yaml.safe_load(manifest.read_text())
     stages = pack["pipelines"]["short-storyboard"]["stages"]
     board = next(stage for stage in stages if stage.get("gate") == "storyboard")
     for output in board["produces"].values():
         output["media"] = True
-    board["produces"]["storyboard-preview"]["diagnostic"] = True
+    board["produces"]["report"] = {"path": "report.txt", "media": True, "diagnostic": True}
+    collector = manifest.parent / "storyboard_preview.py"
+    with collector.open("a") as script:
+        script.write('\n(staging / "report.txt").write_text("checked")\n')
     # Unlike the bundled foreach renderer, a direct consumer accepts media.
     stages[stages.index(board) + 1 :] = [
         {
@@ -121,13 +125,27 @@ def test_diagnostics_cannot_bypass_storyboard_approval(channel, tmp_path):
         }
     ]
     manifest.write_text(yaml.safe_dump(pack))
-    brief = tmp_path / "brief.md"
-    brief.write_text("Why is the glass wet?")
-    error = invoke(
-        "new", "dew", "--pipeline", "science-shorts.short-storyboard", "--brief", str(brief), success=False
-    )
-    assert "storyboard gate cannot declare diagnostics" in error
-    assert not (channel / "videos/dew").exists()
+
+
+@pytest.mark.parametrize("storyboard_video", ["diagnostic"], indirect=True)
+def test_diagnostics_cannot_bypass_storyboard_approval(storyboard_video):
+    video, *_ = storyboard_video
+    board = video / "artifacts/collect-scenes"
+    result = video / "artifacts/consume/result"
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    revision = gate_revision(video, "storyboard", "collect-scenes")
+    assert (board / "report.txt").read_text() == "checked"
+    for name in ("render.json", "storyboard.html", "report.txt"):
+        path = board / name
+        original = path.read_bytes()
+        path.write_bytes(original + b"edited")
+        invoke("approve", video.name, "storyboard", revision, success=False)
+        path.write_bytes(original)
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    assert not result.exists()
+    invoke("approve", video.name, "storyboard", revision)
+    assert "is complete" in invoke("tick", video.name)
+    assert result.read_text().strip() == "ran"
 
 
 def test_storyboard_repairs_wait_for_approval_before_render(storyboard_video, attempts, muxes):
