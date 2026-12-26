@@ -26,8 +26,8 @@ def digest_payload(payload: object) -> str:
     return sha256(dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def _runtime_digest(pack_dir: Path, probe: Path) -> str:
-    env = {**os.environ, IN_STAGE_ENV: "1"}
+def _runtime_digest(pack_dir: Path, probe: Path, brief: Path | None) -> str:
+    env = {**os.environ, IN_STAGE_ENV: "1", "REEL_BRIEF": str(brief) if brief else ""}
     env.pop("NODE_OPTIONS", None)
     try:
         result = subprocess.run(
@@ -70,7 +70,7 @@ def stage_fingerprint(
     if isinstance(stage, CommandStage) and "runtime_identity.py" in used_files:
         probe = Path(__file__).parent / "packs" / pack_dir.name / "runtime_identity.py"
         if probe.is_file():
-            runtime = _runtime_digest(pack_dir, probe)
+            runtime = _runtime_digest(pack_dir, probe, inputs.get("brief"))
             dependencies[probe.name] = digest_payload([dependencies[probe.name], runtime])
 
     # Distinguish an artifact directory from a file containing its hash inventory.

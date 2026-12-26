@@ -58,10 +58,22 @@ def caption_font(pack: Path) -> Path | None:
     return path
 
 
+def _uses_captions() -> bool:
+    path = os.environ.get("REEL_BRIEF")
+    if not path:
+        return False
+    try:
+        brief = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # The renderer owns brief validation and its diagnostics.
+        return False
+    return isinstance(brief, dict) and bool(brief.get("caption_cues"))
+
+
 if __name__ == "__main__":
     pack = Path.cwd()
     _, version = canvas_installation(pack)
-    font = caption_font(pack)
+    font = caption_font(pack) if _uses_captions() else None
     font_identity = None
     if font is not None:
         with font.open("rb") as stream:

@@ -81,9 +81,11 @@ at or after `inputs.press_ms`. `scene.clip` is relative to the bundle and
 revision includes this metadata, so a changed cue needs review even when it
 rounds to the same frame and leaves the MP4 unchanged.
 `inputs.duration_ms` is the recording length rounded down to milliseconds.
-The blocking check validates `caption_cues` against that limit and verifies
-each cue's resolved half-open `on`/`off` frame range. Legacy bundles without
-either field still work. Cue count does not change the scene ID, and
+The renderer pins the verified WAV's SHA-256, sample count and sample rate
+in the MP4 comment. The blocking check uses that clock to verify the scene
+length and each cue's half-open `on`/`off` frame range without reopening the
+WAV. Only clips from the original pre-caption renderer without this pin can
+omit both `duration_ms` and `caption_cues`. Cue count does not change the scene ID, and
 changing the text does not change the motion or narration.
 
 `build` records the renderer source hashes, upstream B3 revision, Python
@@ -98,9 +100,9 @@ entry points are used even when encoding or checking in a different directory.
 The runtime probe reads the selected font as data without loading Canvas or
 channel JavaScript. Its filename and content hash are fingerprinted before
 rendering and recorded for captioned output as `build.runtime.caption_font`
-and `build.runtime.caption_font_sha256`. A version or font change makes the
-preview stale even if the brief is unchanged, including previews without
-captions. Without an override or a default font, captionless previews still work.
+and `build.runtime.caption_font_sha256`. Changing the font makes captioned
+previews stale. With no cues, Reel ignores the font, even if `REEL_B3_FONT`
+points to a missing file.
 The picture and audio must start within one frame of zero and of each other.
 
 For the real renderer tests,

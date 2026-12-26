@@ -15,7 +15,12 @@ from reel.cli import main
 
 
 def setup_preview(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, press_ms: int, *, silent: bool = False
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    press_ms: int,
+    *,
+    silent: bool = False,
+    extra_samples: int = 0,
 ) -> CliRunner:
     runner = CliRunner()
     monkeypatch.setenv("REEL_RECORDINGS", str(tmp_path))
@@ -23,7 +28,8 @@ def setup_preview(
     with wave.open(str(take), "wb") as audio:
         audio.setparams((1, 2, 48000, 0, "NONE", ""))
         pulse = (b"\x00\x40" * 48 + b"\x00\xc0" * 48) * 100
-        audio.writeframes(bytes(96 * 2000) if silent else bytes(96 * 990) + pulse + bytes(96 * 810))
+        samples = bytes(96 * 2000) if silent else bytes(96 * 990) + pulse + bytes(96 * 810)
+        audio.writeframes(samples + bytes(2 * extra_samples))
     digest = sha256(take.read_bytes()).hexdigest()
     take.rename(tmp_path / f"{digest}.wav")
     brief = tmp_path / "brief.md"
@@ -253,11 +259,31 @@ def test_b3_approval_binds_timing_and_rechecks_official_clip(
     approved = runner.invoke(main, ["approve", "lamp", "style", revision])
     assert approved.exit_code == 0, approved.output
 
-    # The original B3 bundle had neither caption cues nor a recording duration field.
+    # Original B3 clips had no recording pin in the MP4 or caption fields in the handoff.
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", media.name, "-map_metadata", "-1", "-c", "copy", "legacy.mp4"],
+        cwd=bundle,
+        check=True,
+        shell=False,
+    )
+    (bundle / "legacy.mp4").replace(media)
     metadata = bundle / "scene.json"
     legacy = json.loads(metadata.read_bytes())
     del legacy["caption_cues"]
-    legacy["inputs"].pop("duration_ms", None)
+    del legacy["inputs"]["duration_ms"]
+    legacy["scene"]["clip_sha256"] = sha256(media.read_bytes()).hexdigest()
+    metadata.write_text(json.dumps(legacy))
+    stripped = runner.invoke(main, ["approve", "lamp", "style", style_revision(runner)])
+    assert stripped.exit_code == 1, stripped.output
+    assert "recording pin" in stripped.output
+
+    # Reproduce the source inventory of the original d6f926f renderer.
+    legacy["build"]["renderer_files"] = {
+        "preview.py": "1f1473054e8d607bdb61ae0ed296f5c6a8bf58f80f21346093c2017a7553e77e",
+        "runtime_identity.py": "9c708eb76020d56f01000022ceff4d8a9df2efb223818a3cbc562b3103bcc917",
+        "draw.mjs": "55b1df575d662f65a7f9ce941255e505dc06ca6bdb1a7873a3fb97f1774bf3b2",
+        "b3-graphics.mjs": "b7492d4b69ec93b5a9869e670392238d5163d0f166de380d23330abb8b65a9dd",
+    }
     metadata.write_text(json.dumps(legacy))
     approved_legacy = runner.invoke(main, ["approve", "lamp", "style", style_revision(runner)])
     assert approved_legacy.exit_code == 0, approved_legacy.output
@@ -394,6 +420,32 @@ def set_caption_cues(brief: Path, *cues: tuple[int, int, str]) -> None:
 
 
 @pytest.mark.usefixtures("stub_b3_drawing")
+def test_captionless_preview_ignores_font_changes_and_missing_override(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    font = tmp_path / "Missing.ttf"
+    monkeypatch.setenv("REEL_B3_FONT", str(font))
+    first = runner.invoke(main, ["tick", "lamp"])
+    assert first.exit_code == 0, first.output
+    revision = style_revision(runner)
+    for contents in (b"first", b"replacement"):
+        font.write_bytes(contents)
+        status = runner.invoke(main, ["status", "lamp"])
+        assert "preview: complete" in status.output
+        assert style_revision(runner) == revision
+    font.unlink()
+    brief = channel / "videos/lamp/brief.md"
+    set_caption_cues(brief)
+    empty = runner.invoke(main, ["tick", "lamp"])
+    assert empty.exit_code == 0, empty.output
+    set_caption_cues(brief, (117, 757, "Đưa tay tới."))
+    missing = runner.invoke(main, ["tick", "lamp"])
+    assert missing.exit_code == 1, missing.output
+    assert "Cannot determine runtime" in missing.output
+
+
+@pytest.mark.usefixtures("stub_b3_drawing")
 def test_b3_selected_font_bytes_invalidate_preview(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -448,6 +500,64 @@ def test_gate_rechecks_caption_handoff_even_when_the_clip_is_unchanged(
         assert "preview-clip did not pass" in failed.output
         assert reason in failed.output
     assert clip.read_bytes() == original_clip
+
+
+@pytest.mark.usefixtures("stub_b3_drawing")
+def test_caption_recheck_uses_pinned_clock_without_external_wav(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One extra sample adds a frame but not a whole millisecond.
+    runner = setup_preview(tmp_path, monkeypatch, 990, extra_samples=1)
+    video = channel / "videos/lamp"
+    set_caption_cues(video / "brief.md", (757, 2000, "Ấn công tắc."))
+    rendered = runner.invoke(main, ["tick", "lamp"])
+    assert rendered.exit_code == 0, rendered.output
+    metadata = video / "artifacts/preview/clip/scene.json"
+    handoff = json.loads(metadata.read_bytes())
+    assert handoff["scene"]["end_frame"] == 61
+    assert handoff["inputs"]["duration_ms"] == 2000
+    assert handoff["caption_cues"][0]["off"] == 60
+    monkeypatch.delenv("REEL_RECORDINGS")
+    metadata.write_text(json.dumps(handoff))
+    checked = runner.invoke(main, ["approve", "lamp", "style", style_revision(runner)])
+    assert checked.exit_code == 0, checked.output
+
+
+@pytest.mark.usefixtures("stub_b3_drawing")
+@pytest.mark.parametrize("change", ["extend", "strip", "replace-pin"])
+def test_gate_binds_caption_clock_to_recording(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990, extra_samples=48)
+    video = channel / "videos/lamp"
+    bundle = video / "artifacts/preview/clip"
+    set_caption_cues(video / "brief.md", (757, 2001, "Ấn công tắc."))
+    rendered = runner.invoke(main, ["tick", "lamp"])
+    assert rendered.exit_code == 0, rendered.output
+    clip = bundle / "preview.mp4"
+    original = clip.read_bytes()
+    metadata = bundle / "scene.json"
+    handoff = json.loads(metadata.read_bytes())
+    assert handoff["scene"]["end_frame"] == handoff["caption_cues"][0]["off"] == 61
+    if change == "strip":
+        del handoff["caption_cues"]
+        del handoff["inputs"]["duration_ms"]
+    else:
+        handoff["inputs"]["duration_ms"] = handoff["caption_cues"][0]["end_ms"] = 2033
+        if change == "replace-pin":
+            with wave.open(str(tmp_path / "other.wav"), "wb") as audio:
+                audio.setparams((1, 2, 48000, 0, "NONE", ""))
+                audio.writeframes(bytes(96 * 2033))
+            other = tmp_path / "other.wav"
+            digest = sha256(other.read_bytes()).hexdigest()
+            other.rename(tmp_path / f"{digest}.wav")
+            handoff["inputs"]["recording_sha256"] = digest
+    metadata.write_text(json.dumps(handoff))
+    failed = runner.invoke(main, ["approve", "lamp", "style", style_revision(runner)])
+    assert failed.exit_code == 1, failed.output
+    assert "preview-clip did not pass" in failed.output
+    assert "recording" in failed.output
+    assert clip.read_bytes() == original
 
 
 @pytest.mark.usefixtures("stub_b3_drawing")
@@ -553,6 +663,10 @@ def test_caption_boundary_and_text_only_edit_keep_scene_motion(
             expected, unexpected = difference(image, want), difference(image, other)
             assert expected < unexpected / 4, f"Unexpected glyphs at frame {22 + index}"
 
+    # Keep the base letters (including Đ), layout and cue boundary identical.
+    render((117, 757, "An cong tac."), (757, 1751, "Đen sang!"))
+    unaccented = caption_images()[22:25]
+
     # 757 ms is between frames 22 and 23, while the hand is still reaching.
     render((117, 757, first), (757, 1751, second))
     handoff = json.loads(scene.read_bytes())
@@ -589,6 +703,10 @@ def test_caption_boundary_and_text_only_edit_keep_scene_motion(
     captions = caption_images()
     assert caption_rows(captions) == [absent] * 4 + [one_line] * 49 + [absent] * 7
     assert_caption_text(captions)
+    for frame, plain in enumerate(unaccented, start=22):
+        # Count bright strokes absent from the plain text, not small codec differences.
+        added = sum(a > 180 and b < 80 for a, b in zip(captions[frame], plain, strict=True))
+        assert added > 40, f"Missing Vietnamese diacritics at frame {frame}"
     motion = action()
     assert_same_motion(pilot_motion, motion)
     assert difference(motion[22], motion[23]) > 0.3

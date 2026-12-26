@@ -21,6 +21,8 @@ FPS = 30
 SCENE_ID = "scene-001"
 CLIP = "preview.mp4"
 B3_REVISION = "fe587eb7ffb79d36af65e1d264fb1878eefe3f0a"
+# The sole bundled renderer before caption support (d6f926f).
+LEGACY_PREVIEW_SHA256 = "1f1473054e8d607bdb61ae0ed296f5c6a8bf58f80f21346093c2017a7553e77e"
 
 
 def run(*args: str, cwd: Path) -> subprocess.CompletedProcess[bytes]:
@@ -86,6 +88,12 @@ def _caption_cues(value: object, duration_ms: int, *, canonical: bool = False) -
     return cues
 
 
+def _recording_clock(samples: int, rate: int) -> tuple[int, int]:
+    if not (8000 <= rate <= 48000 and 2 * rate <= samples <= 10 * rate):
+        raise ValueError("Expected a 2–10 second PCM WAV at 8–48 kHz.")
+    return (samples * FPS + rate - 1) // rate, samples * 1000 // rate
+
+
 def recording(digest: str, directory: Path) -> tuple[int, int]:
     root = Path(os.environ.get("REEL_RECORDINGS", ""))
     if not root.is_absolute() or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
@@ -101,13 +109,11 @@ def recording(digest: str, directory: Path) -> tuple[int, int]:
     take.write_bytes(data)
     with wave.open(str(take)) as wav:
         rate, samples = int(wav.getframerate()), int(wav.getnframes())
-        if not (8000 <= rate <= 48000 and 2 * rate <= samples <= 10 * rate):
-            raise ValueError("Expected a 2–10 second PCM WAV at 8–48 kHz.")
         if wav.getnchannels() not in (1, 2) or wav.getsampwidth() != 2:
             raise ValueError("Expected mono or stereo 16-bit PCM.")
         if len(wav.readframes(samples)) != samples * 2 * wav.getnchannels():
             raise ValueError("Truncated WAV.")
-    return (samples * FPS + rate - 1) // rate, samples * 1000 // rate
+    return samples, rate
 
 
 def preview() -> None:
@@ -122,7 +128,8 @@ def preview() -> None:
     with TemporaryDirectory(dir=staging) as scratch:
         directory = Path(scratch)
         digest, press_ms = brief["recording_sha256"], brief["press_ms"]
-        frames, duration_ms = recording(digest, directory)
+        samples, rate = recording(digest, directory)
+        frames, duration_ms = _recording_clock(samples, rate)
         if type(press_ms) is not int or not 500 <= press_ms <= duration_ms - 500:
             raise ValueError("Leave at least half a second before and after press_ms.")
         contact = _frame_at_or_after(press_ms)
@@ -178,6 +185,8 @@ def preview() -> None:
             "yuv420p",
             "-c:a",
             "aac",
+            "-metadata",
+            f"comment=reel-b3:{digest}:{samples}:{rate}",
             CLIP,
             cwd=directory,
         )
@@ -216,6 +225,7 @@ def verify_preview(bundle: Path) -> None:
         frames = scene["end_frame"]
         inputs = handoff["inputs"]
         cue = inputs["press_ms"]
+        renderer = handoff["build"]["renderer_files"]["preview.py"]
         valid_timing = (
             handoff["schema_version"] == 1
             and handoff["fps"] == FPS
@@ -231,16 +241,6 @@ def verify_preview(bundle: Path) -> None:
         raise ValueError("Invalid B3 scene metadata.") from error
     if not valid_timing:
         raise ValueError("Invalid B3 scene timing.")
-    if "caption_cues" in handoff or "duration_ms" in inputs:
-        duration_ms = inputs.get("duration_ms")
-        # The source duration is floored to integer milliseconds; scene frames are rounded up.
-        if (
-            type(duration_ms) is not int
-            or not 2000 <= duration_ms <= 10000
-            or not _frame_at_or_after(duration_ms) <= frames <= _frame_at_or_after(duration_ms + 1)
-        ):
-            raise ValueError("Invalid B3 recording duration.")
-        _caption_cues(handoff.get("caption_cues"), duration_ms, canonical=True)
     probe = run(
         executable("ffprobe"),
         "-v",
@@ -250,7 +250,8 @@ def verify_preview(bundle: Path) -> None:
         "-f",
         "mov",
         "-count_frames",
-        "-show_streams",
+        "-show_entries",
+        "stream:format_tags=comment",
         "-of",
         "json",
         CLIP,
@@ -260,7 +261,9 @@ def verify_preview(bundle: Path) -> None:
         detail = probe.stderr[-800:].decode(errors="replace").strip()
         raise ValueError(f"ffprobe reported a decode error: {detail}")
     try:
-        video, audio = json.loads(probe.stdout)["streams"]
+        info = json.loads(probe.stdout)
+        video, audio = info["streams"]
+        pin = info["format"].get("tags", {}).get("comment")
         picture_start = float(video["start_time"])
         sound_start = float(audio["start_time"])
         valid = (
@@ -284,6 +287,26 @@ def verify_preview(bundle: Path) -> None:
         raise ValueError("Encoded preview does not match the recording timeline.")
     if scene.get("clip_sha256") != sha256_file(bundle / CLIP):
         raise ValueError("Encoded preview does not match the SHA-256 in scene.json.")
+    if (
+        renderer == LEGACY_PREVIEW_SHA256
+        and pin is None
+        and "caption_cues" not in handoff
+        and "duration_ms" not in inputs
+    ):
+        return
+    # Rechecks are cached by bundle hash. Use the exact WAV clock embedded at
+    # encode time, not a mutable external file or the padded AAC duration.
+    clock = re.fullmatch(r"reel-b3:([0-9a-f]{64}):([0-9]{1,6}):([0-9]{1,5})", pin or "")
+    if clock is None or clock[1] != inputs.get("recording_sha256"):
+        raise ValueError("Invalid B3 recording pin.")
+    expected_frames, duration_ms = _recording_clock(int(clock[2]), int(clock[3]))
+    if (
+        type(inputs.get("duration_ms")) is not int
+        or inputs["duration_ms"] != duration_ms
+        or frames != expected_frames
+    ):
+        raise ValueError("Invalid B3 recording duration.")
+    _caption_cues(handoff.get("caption_cues"), duration_ms, canonical=True)
 
 
 if __name__ == "__main__":
