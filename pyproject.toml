@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "click>=8.1",
     "pydantic>=2.7",
-    "pyyaml>=6",
+    "pyyaml>=6.0.5",
     "jsonschema>=4.22",
 ]
 
@@ -16,15 +16,15 @@ reel = "reel.cli:main"
 
 [dependency-groups]
 dev = [
-    "commitizen>=4.20.1",
-    "mypy>=2.4.1",
+    "commitizen>=4.21.0",
+    "mypy>=2.5.0",
     "pre-commit>=4.7.0",
     "pytest>=8",
     "pytest-cov>=7.1.0",
-    "pytest-xdist>=3.8.0",
-    "ruff>=0.17.6",
-    "types-jsonschema>=4.26.0.20261006",
-    "types-pyyaml>=6.0.12.20261122",
+    "pytest-xdist>=3.9.0",
+    "ruff>=0.17.8",
+    "types-jsonschema>=4.26.0.20261220",
+    "types-pyyaml>=6.0.12.20261220",
 ]
 
 [build-system]
