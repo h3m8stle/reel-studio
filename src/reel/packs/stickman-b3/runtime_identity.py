@@ -81,11 +81,15 @@ if __name__ == "__main__":
     node = subprocess.check_output([executable("node"), "--version"], cwd=pack, shell=False, timeout=4)
     ffmpeg = subprocess.check_output([executable("ffmpeg"), "-version"], cwd=pack, shell=False, timeout=4)
     print(
-        platform.python_version(),
-        platform.system(),
-        platform.machine(),
-        node.strip(),
-        version,
-        ffmpeg.splitlines()[0],
-        font_identity,
+        json.dumps(
+            {
+                "python": platform.python_version(),
+                "system": platform.system(),
+                "machine": platform.machine(),
+                "node": node.strip().decode("utf-8"),
+                "canvas": version,
+                "ffmpeg": ffmpeg.splitlines()[0].decode("utf-8"),
+                "caption_font": font_identity,
+            }
+        )
     )

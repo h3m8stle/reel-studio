@@ -26,7 +26,7 @@ def digest_payload(payload: object) -> str:
     return sha256(dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def _runtime_digest(pack_dir: Path, probe: Path, brief: Path | None) -> str:
+def _runtime_identity(pack_dir: Path, probe: Path, brief: Path | None) -> bytes:
     env = {**os.environ, IN_STAGE_ENV: "1", "REEL_BRIEF": str(brief) if brief else ""}
     env.pop("NODE_OPTIONS", None)
     try:
@@ -44,7 +44,7 @@ def _runtime_digest(pack_dir: Path, probe: Path, brief: Path | None) -> str:
         raise StagePrerequisiteError(
             f"Cannot determine runtime for {pack_dir.name!r}. Check the pack's runtime requirements."
         ) from error
-    return sha256(result.stdout).hexdigest()
+    return result.stdout
 
 
 def stage_fingerprint(
@@ -57,7 +57,8 @@ def stage_fingerprint(
     *,
     pack_dir: Path,
     recorded_files: Mapping[str, str] | None = None,
-) -> str:
+) -> tuple[str, bytes | None]:
+    """Return the fingerprint and the exact installed probe output it binds."""
     brief = inputs.get("brief")
     # The installed probe may open the brief; never pass it a special file.
     if brief is not None and not brief.is_file():
@@ -70,12 +71,14 @@ def stage_fingerprint(
             dependencies[name] = file_digest(stream, "sha256").hexdigest()
     if isinstance(stage, AgentStage):
         dependencies[stage.prompt] = sha256(prompt.encode("utf-8")).hexdigest()
+    runtime = None
     # Only run an installed probe, never channel code, during status or gate inspection.
     if isinstance(stage, CommandStage) and "runtime_identity.py" in used_files:
         probe = Path(__file__).parent / "packs" / pack_dir.name / "runtime_identity.py"
         if probe.is_file():
-            runtime = _runtime_digest(pack_dir, probe, brief)
-            dependencies[probe.name] = digest_payload([dependencies[probe.name], runtime])
+            runtime = _runtime_identity(pack_dir, probe, brief)
+            runtime_digest = sha256(runtime).hexdigest()
+            dependencies[probe.name] = digest_payload([dependencies[probe.name], runtime_digest])
 
     # Distinguish an artifact directory from a file containing its hash inventory.
     artifacts = {}
@@ -107,4 +110,4 @@ def stage_fingerprint(
         declaration["dependencies"] = {
             name: list(pack_dependencies[name].resolve_identity()) for name in stage.dependencies
         }
-    return digest_payload([1, declaration, dependencies, artifacts, params])
+    return digest_payload([1, declaration, dependencies, artifacts, params]), runtime

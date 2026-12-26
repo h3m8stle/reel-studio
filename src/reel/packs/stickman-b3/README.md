@@ -101,7 +101,9 @@ The runtime probe reads the selected font as data without loading Canvas or
 channel JavaScript. Its filename and content hash are fingerprinted before
 rendering and recorded for captioned output as `build.runtime.caption_font`
 and `build.runtime.caption_font_sha256`. Changing the font makes captioned
-previews stale. With no cues, Reel ignores the font, even if `REEL_B3_FONT`
+previews stale. If the staged font differs from the one Reel fingerprinted,
+the render stops before drawing and keeps the previous preview. With no
+cues, Reel ignores the font, even if `REEL_B3_FONT`
 points to a missing file.
 The picture and audio must start within one frame of zero and of each other.
 

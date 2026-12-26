@@ -15,8 +15,6 @@ from tempfile import TemporaryDirectory
 from typing import TypedDict
 from unicodedata import category
 
-from runtime_identity import canvas_installation, caption_font, executable
-
 FPS = 30
 SCENE_ID = "scene-001"
 CLIP = "preview.mp4"
@@ -121,6 +119,10 @@ def recording(digest: str, directory: Path) -> tuple[int, int]:
 
 
 def preview() -> None:
+    # Capture the harness pin before loading the channel's copy of the runtime helpers.
+    runtime_identity = os.environ.get("REEL_RUNTIME_IDENTITY")
+    from runtime_identity import canvas_installation, caption_font, executable
+
     try:
         brief = json.loads(Path(os.environ["REEL_BRIEF"]).read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
@@ -159,6 +161,9 @@ def preview() -> None:
             staged_font = directory / f"caption-font{font.suffix.lower()}"
             shutil.copyfile(font, staged_font)
             digest_font = sha256_file(staged_font)
+            expected = json.loads(runtime_identity or "{}")
+            if expected.get("caption_font") != [font.name, digest_font]:
+                raise ValueError("Caption font changed since fingerprinting. Retry with a stable font.")
             font_args = [str(staged_font), f"Reel B3 {digest_font}"]
             font_identity = {"caption_font": font.name, "caption_font_sha256": digest_font}
         runtime = run(
@@ -223,6 +228,8 @@ def preview() -> None:
 
 
 def verify_preview(bundle: Path) -> None:
+    from runtime_identity import executable
+
     try:
         handoff = json.loads((bundle / "scene.json").read_bytes())
         scene = handoff["scene"]

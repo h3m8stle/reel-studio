@@ -526,6 +526,53 @@ def test_b3_selected_font_bytes_invalidate_preview(
     assert style_revision(runner) != revision
 
 
+def test_tick_rejects_transient_font_swap_before_promotion(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    video = channel / "videos/lamp"
+    set_caption_cues(video / "brief.md", (117, 757, "Đưa tay tới."))
+    first = runner.invoke(main, ["tick", "lamp"])
+    assert first.exit_code == 0, first.output
+    approved = runner.invoke(main, ["approve", "lamp", "style", style_revision(runner)])
+    assert approved.exit_code == 0, approved.output
+    bundle = video / "artifacts/preview/clip"
+    scene, clip = bundle / "scene.json", bundle / "preview.mp4"
+    original = scene.read_bytes(), clip.read_bytes()
+
+    font = tmp_path / "Stub.ttf"
+    font.write_bytes(b"font A")
+    # An inherited value must not supersede the installed probe.
+    spoof = json.dumps({"caption_font": [font.name, sha256(b"font B").hexdigest()]})
+    monkeypatch.setenv("REEL_RUNTIME_IDENTITY", spoof)
+    # Neither running nor importing channel helpers should supply the trusted pin.
+    probe = channel / "packs/stickman-b3/runtime_identity.py"
+    probe.write_text(
+        f"import os\nos.environ['REEL_RUNTIME_IDENTITY'] = {spoof!r}\n"
+        f"if __name__ == '__main__':\n    print({spoof!r})\n    raise SystemExit\n" + probe.read_text()
+    )
+    # Only wrap the renderer, not the isolated probe, blocking check or later status.
+    monkeypatch.setenv("REAL_PYTHON", sys.executable)
+    wrapper = stub_b3_drawing / "python3"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$*" = "-B preview.py" ]; then\n'
+        '  printf "font B" > "$REEL_B3_FONT"\n'
+        '  trap \'printf "font A" > "$REEL_B3_FONT"\' EXIT\n'
+        "fi\n"
+        '"$REAL_PYTHON" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    swapped = runner.invoke(main, ["tick", "lamp"])
+    assert font.read_bytes() == b"font A"
+    status = runner.invoke(main, ["status", "lamp"])
+    assert status.exit_code == 0, status.output
+    assert "preview: complete" not in status.output
+    assert swapped.exit_code == 1, swapped.output
+    assert "Caption font changed" in swapped.output
+    assert (scene.read_bytes(), clip.read_bytes()) == original
+
+
 @pytest.mark.usefixtures("stub_b3_drawing")
 def test_gate_rechecks_caption_handoff_even_when_the_clip_is_unchanged(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
