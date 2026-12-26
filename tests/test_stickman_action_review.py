@@ -73,6 +73,7 @@ def _png(rectangles: list[tuple[Box, RGB]]) -> str:
 
 def _write_renderer(channel: Path, scenario: str) -> None:
     checkpoints = []
+    poses = []
     pictures = []
     plan_offset = 1 if scenario == "shifted_clock" else 0
     resting_hand = (196, 506, 24, 24)
@@ -94,6 +95,7 @@ def _write_renderer(channel: Path, scenario: str) -> None:
         }
         if frame in (16, 30, 44):
             checkpoints.append({"phase": phase, "frame": frame + plan_offset, "subjects": subjects})
+        poses.append(subjects["hand"])
         rectangles = [(lamp, lamp_rgb), ((48, 662, 444, 4), OFF)]
         if scenario == "edge_line" and phase == "end":
             rectangles.append(((536, 550, 4, 24), MINT))
@@ -128,6 +130,8 @@ def _write_renderer(channel: Path, scenario: str) -> None:
         "scene_id": "scene-001",
         "ground": {"line": [48, 492, 664], "rgb": OFF},
         "checkpoints": checkpoints,
+        "hold_end": 34,
+        "poses": poses,
     }
     (channel / "packs/stickman-b3/draw.mjs").write_text(
         """import { writeFileSync } from 'node:fs';
@@ -361,6 +365,65 @@ def test_caption_evidence_matches_the_encoded_contact_and_is_replaced_on_rebuild
     assert rebuilt["status"] == "clear"
     assert rebuilt["findings"] == []
     assert not image.exists()
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+def test_renderer_can_extend_contact_without_moving_checkpoints(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    preview = channel / "videos/lamp/artifacts/preview"
+    renderer = channel / "packs/stickman-b3/draw.mjs"
+    original = renderer.read_text()
+    extended = original.replace("press + 4", "press + 8")
+    assert extended != original
+    renderer.write_text(extended)
+    report = _tick_report(runner, preview)
+    assert report["status"] == "clear"
+    assert report["findings"] == []
+
+    renderer.write_text(extended.replace("keyState(hand, t)", "keyState(hand, Math.min(t, press))"))
+    missing = _tick_report(runner, preview)
+    assert missing["status"] == "warning"
+    assert [(f["code"], f["phase"], f["frame"]) for f in missing["findings"]] == [("frozen", "end", 44)]
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+@pytest.mark.parametrize("stall", [False, True])
+def test_caption_during_reach_does_not_decide_later_motion(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall: bool
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    preview = channel / "videos/lamp/artifacts/preview"
+    renderer = channel / "packs/stickman-b3/draw.mjs"
+    drawing = renderer.read_text()
+    if stall:
+        drawing = drawing.replace("keyState(hand, t)", "keyState(hand, t < press ? approach : t)")
+    renderer.write_text(
+        drawing.replace(
+            "  circle(x,y,handRadius,paper);",
+            """  circle(x,y,handRadius,paper);
+  if (t === 18) {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(90, 480, 260, 64);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 26px sans-serif';
+    ctx.fillText('Turn the lamp on', 109, 520);
+  }""",
+        )
+    )
+
+    report = _tick_report(runner, preview)
+    expected = [("occluded", "hand", "contact", 18, 600)]
+    if stall:
+        expected.append(("frozen", "hand", "contact", 19, 633))
+    assert report["status"] == "warning"
+    locations = [(f["code"], f["subject"], f["phase"], f["frame"], f["time_ms"]) for f in report["findings"]]
+    assert locations == expected
+    for finding in report["findings"]:
+        assert _decode_picture(_evidence(preview, finding)) == _decode_picture(
+            preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{finding['frame']})"
+        )
 
 
 @pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
