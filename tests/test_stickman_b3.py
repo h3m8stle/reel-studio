@@ -1,0 +1,372 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import wave
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from reel.cli import main
+
+
+def setup_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, press_ms: int) -> CliRunner:
+    runner = CliRunner()
+    monkeypatch.setenv("REEL_RECORDINGS", str(tmp_path))
+    take = tmp_path / "take.wav"
+    with wave.open(str(take), "wb") as audio:
+        audio.setparams((1, 2, 48000, 0, "NONE", ""))
+        pulse = (b"\x00\x40" * 48 + b"\x00\xc0" * 48) * 100
+        audio.writeframes(bytes(96 * 990) + pulse + bytes(96 * 810))
+    digest = sha256(take.read_bytes()).hexdigest()
+    take.rename(tmp_path / f"{digest}.wav")
+    brief = tmp_path / "brief.md"
+    brief.write_text(json.dumps({"recording_sha256": digest, "press_ms": press_ms}))
+    for args in (
+        ["pack", "add", "stickman-b3"],
+        ["new", "lamp", "--pipeline", "stickman-b3.preview", "--brief", str(brief)],
+        ["check"],
+    ):
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+    return runner
+
+
+@pytest.fixture
+def stub_b3_drawing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        pytest.skip("Needs FFmpeg and ffprobe")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    modules = tmp_path / "node_modules"
+    canvas = modules / "@napi-rs/canvas"
+    canvas.mkdir(parents=True)
+    (canvas / "package.json").write_text('{"name":"@napi-rs/canvas","version":"0.1.100"}')
+    monkeypatch.setenv("NODE_PATH", str(modules))
+    node = bindir / "node"
+    # Replace only drawing. Encoding and probing use real files and programs.
+    node.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        """runtime='{"node":"20.0.0","canvas":"0.1.100","platform":"test","arch":"test"}'\n"""
+        'if [ "$1" = "--version" ]; then echo v20.0.0; exit 0; fi\n'
+        'cd "$3"\n'
+        "ffmpeg -v error -f lavfi -i color=s=540x960 -frames:v 1 -threads 1 000.png\n"
+        "i=1\n"
+        'while [ "$i" -lt "$4" ]; do\n'
+        '  ln 000.png "$(printf \'%03d.png\' "$i")"\n'
+        "  i=$((i+1))\n"
+        "done\n"
+        'echo "$runtime"\n'
+    )
+    node.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    return bindir
+
+
+def style_revision(runner: CliRunner) -> str:
+    result = runner.invoke(main, ["gate", "show", "lamp", "style"])
+    assert result.exit_code == 0, result.output
+    return next(
+        line.removeprefix("Revision: ")
+        for line in result.output.splitlines()
+        if line.startswith("Revision: ")
+    )
+
+
+def change_cue(video: Path, press_ms: int) -> None:
+    brief = video / "brief.md"
+    data = json.loads(brief.read_bytes())
+    data["press_ms"] = press_ms
+    brief.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["regular", "internal-symlink"])
+def test_runtime_change_invalidates_before_render(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path, nested: bool
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    if nested:
+        probe = channel / "packs/stickman-b3/runtime_identity.py"
+        target = probe.parent / "tools/runtime_identity.py"
+        target.parent.mkdir()
+        probe.rename(target)
+        probe.symlink_to("tools/runtime_identity.py")
+    first = runner.invoke(main, ["tick", "lamp"])
+    assert first.exit_code == 0, first.output
+    revision = style_revision(runner)
+    scene = channel / "videos/lamp/artifacts/preview/clip/scene.json"
+    original = scene.read_bytes()
+    node = stub_b3_drawing / "node"
+    node.write_text(node.read_text().replace("20.0.0", "22.0.0"))
+    status = runner.invoke(main, ["status", "lamp"])
+    assert status.exit_code == 0, status.output
+    assert "preview: stale" in status.output
+    assert scene.read_bytes() == original
+    rerender = runner.invoke(main, ["tick", "lamp"])
+    assert rerender.exit_code == 0, rerender.output
+    assert json.loads(scene.read_bytes())["build"]["runtime"]["node"] == "22.0.0"
+    assert style_revision(runner) != revision
+    manifest = tmp_path / "node_modules/@napi-rs/canvas/package.json"
+    manifest.write_text(manifest.read_text().replace("0.1.100", "0.1.101"))
+    status = runner.invoke(main, ["status", "lamp"])
+    assert "preview: stale" in status.output
+
+
+def test_relative_path_tracks_the_tools_used_for_render_and_check(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    pack = channel / "packs/stickman-b3"
+    tools = tmp_path / "render-tools"
+    tools.mkdir()
+    node = tools / "node"
+    shutil.copy(stub_b3_drawing / "node", node)
+    for name in ("ffmpeg", "ffprobe"):
+        wrapper = tools / name
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "if sys.argv[1:] == ['-version']:\n"
+            "    print('ffmpeg version fixture-1')\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[-1] == 'preview.mp4':\n"
+            "    Path(__file__).with_suffix('.cwd').write_text(os.getcwd())\n"
+            f"os.execv({shutil.which(name)!r}, sys.argv)\n"
+        )
+        wrapper.chmod(0o755)
+    # Outside the pack, the same relative entry falls through to different tools.
+    monkeypatch.setenv("PATH", f"{os.path.relpath(tools, pack)}:{os.environ['PATH']}")
+    rendered = runner.invoke(main, ["tick", "lamp"])
+    assert rendered.exit_code == 0, rendered.output
+    scene = channel / "videos/lamp/artifacts/preview/clip/scene.json"
+    assert json.loads(scene.read_bytes())["build"]["ffmpeg"] == "ffmpeg version fixture-1"
+    assert (tools / "ffmpeg.cwd").read_text() != str(pack)
+    assert (tools / "ffprobe.cwd").read_text() != str(pack)
+
+    node.write_text(node.read_text().replace("20.0.0", "22.0.0"))
+    status = runner.invoke(main, ["status", "lamp"])
+    assert "preview: stale" in status.output
+    updated = runner.invoke(main, ["tick", "lamp"])
+    assert updated.exit_code == 0, updated.output
+    assert json.loads(scene.read_bytes())["build"]["runtime"]["node"] == "22.0.0"
+    encoder = tools / "ffmpeg"
+    encoder.write_text(encoder.read_text().replace("fixture-1", "fixture-2"))
+    status = runner.invoke(main, ["status", "lamp"])
+    assert "preview: stale" in status.output
+    updated = runner.invoke(main, ["tick", "lamp"])
+    assert updated.exit_code == 0, updated.output
+    assert json.loads(scene.read_bytes())["build"]["ffmpeg"] == "ffmpeg version fixture-2"
+
+
+def test_b3_probe_rejection_keeps_promoted_preview(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    first = runner.invoke(main, ["tick", "lamp"])
+    assert first.exit_code == 0, first.output
+    video = channel / "videos/lamp"
+    bundle = video / "artifacts/preview/clip"
+    state = video / "state.json"
+    previous_hashes = json.loads(state.read_bytes())["stages"]["preview"]["artifacts"]
+    previous_clip = sha256((bundle / "preview.mp4").read_bytes()).hexdigest()
+    previous_scene = (bundle / "scene.json").read_bytes()
+
+    encoder = stub_b3_drawing / "ffmpeg"
+    encoder.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"args = [{shutil.which('ffmpeg')!r}, *sys.argv[1:]]\n"
+        "if args[-1] == 'preview.mp4':\n"
+        "    args.insert(-1, '-an')\n"
+        "os.execv(args[0], args)\n"
+    )
+    encoder.chmod(0o755)
+    change_cue(video, 1200)
+    failed = runner.invoke(main, ["tick", "lamp"])
+    assert failed.exit_code == 1, failed.output
+    assert "preview-clip did not pass" in failed.output
+    assert "Expected one picture and one sound stream from ffprobe" in failed.output
+    assert sha256((bundle / "preview.mp4").read_bytes()).hexdigest() == previous_clip
+    assert (bundle / "scene.json").read_bytes() == previous_scene
+    assert json.loads(state.read_bytes())["stages"]["preview"]["artifacts"] == previous_hashes
+
+
+def test_b3_approval_binds_timing_and_rechecks_official_clip(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    first = runner.invoke(main, ["tick", "lamp"])
+    assert first.exit_code == 0, first.output
+    video = channel / "videos/lamp"
+    bundle = video / "artifacts/preview/clip"
+    media = bundle / "preview.mp4"
+    original = media.read_bytes()
+    first_revision = style_revision(runner)
+    approved = runner.invoke(main, ["approve", "lamp", "style", first_revision])
+    assert approved.exit_code == 0, approved.output
+
+    # These two cues have the same contact frame, and even the MP4 bytes are unchanged.
+    change_cue(video, 995)
+    rendered = runner.invoke(main, ["tick", "lamp"])
+    assert rendered.exit_code == 0, rendered.output
+    assert "Waiting for gate 'style'" in rendered.output
+    assert media.read_bytes() == original
+    handoff = json.loads((bundle / "scene.json").read_bytes())
+    assert handoff["schema_version"] == 1
+    assert handoff["fps"] == 30
+    assert handoff["inputs"]["press_ms"] == 995
+    assert handoff["scene"] == {
+        "id": "scene-001",
+        "start_frame": 0,
+        "end_frame": 60,
+        "contact_frame": 30,
+        "clip": "preview.mp4",
+        "clip_sha256": sha256(original).hexdigest(),
+    }
+    revision = style_revision(runner)
+    assert revision != first_revision
+    stale = runner.invoke(main, ["approve", "lamp", "style", first_revision])
+    assert stale.exit_code == 1, stale.output
+
+    # An external change offers new bytes for review. Even a structurally valid
+    # MP4 that differs only by a padding box cannot replace the bound clip.
+    media.write_bytes(original + b"\x00\x00\x00\x08free")
+    replaced = style_revision(runner)
+    assert replaced != revision
+    failed = runner.invoke(main, ["approve", "lamp", "style", replaced])
+    assert failed.exit_code == 1, failed.output
+    assert "preview-clip did not pass" in failed.output
+    assert "does not match the SHA-256 in scene.json" in failed.output
+
+    media.write_bytes(original)
+    approved = runner.invoke(main, ["approve", "lamp", "style", revision])
+    assert approved.exit_code == 0, approved.output
+
+
+@pytest.mark.usefixtures("stub_b3_drawing")
+def test_gate_rejects_delayed_audio_with_matching_clip_hash(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    rendered = runner.invoke(main, ["tick", "lamp"])
+    assert rendered.exit_code == 0, rendered.output
+    bundle = channel / "videos/lamp/artifacts/preview/clip"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            "preview.mp4",
+            "-itsoffset",
+            "0.5",
+            "-i",
+            "preview.mp4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c",
+            "copy",
+            "delayed.mp4",
+        ],
+        cwd=bundle,
+        check=True,
+        shell=False,
+    )
+    clip = (bundle / "delayed.mp4").replace(bundle / "preview.mp4")
+    metadata = bundle / "scene.json"
+    handoff = json.loads(metadata.read_bytes())
+    handoff["scene"]["clip_sha256"] = sha256(clip.read_bytes()).hexdigest()
+    metadata.write_text(json.dumps(handoff))
+    failed = runner.invoke(main, ["approve", "lamp", "style", style_revision(runner)])
+    assert failed.exit_code == 1, failed.output
+    assert "preview-clip did not pass" in failed.output
+    assert "presentation start" in failed.output
+
+
+@pytest.mark.usefixtures("stub_b3_drawing")
+def test_b3_rejects_out_of_range_contact_before_render(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, 1999)
+    result = runner.invoke(main, ["tick", "lamp"])
+    assert result.exit_code != 0, result.output
+    assert "press_ms" in result.output
+    assert not (channel / "videos/lamp/artifacts/preview/clip").exists()
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+def test_b3_action_and_sound_share_contact_frame(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A channel name is not part of FFmpeg's image sequence pattern.
+    channel = channel.rename(tmp_path / "100% ready")
+    monkeypatch.chdir(channel)
+    # 990 ms falls between frames 29 and 30. Do not light the lamp early.
+    runner = setup_preview(tmp_path, monkeypatch, 990)
+    result = runner.invoke(main, ["tick", "lamp"])
+    assert result.exit_code == 0, result.output
+    video = channel / "videos/lamp"
+    media = video / "artifacts/preview/clip/preview.mp4"
+    provenance = json.loads(media.with_name("scene.json").read_bytes())["build"]
+    assert provenance["runtime"]["canvas"] == "0.1.100"
+    assert (
+        provenance["renderer_files"]["draw.mjs"]
+        == sha256((channel / "packs/stickman-b3/draw.mjs").read_bytes()).hexdigest()
+    )
+    status = runner.invoke(main, ["status", "lamp"])
+    assert status.exit_code == 0, status.output
+    assert "style (preview): waiting" in status.output
+
+    def decode(*args: str) -> bytes:
+        return subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", media.name, *args, "-"], cwd=media.parent
+        )
+
+    frames = decode("-vf", "crop=4:4:388:238", "-pix_fmt", "gray", "-f", "rawvideo")
+    assert len(frames) == 60 * 16
+    assert frames[29 * 16] < 140 < frames[30 * 16]
+    hand = decode("-vf", "crop=4:4:334:444", "-pix_fmt", "gray", "-f", "rawvideo")
+    assert hand[15 * 16] < 140 < hand[30 * 16]
+    assert hand[45 * 16] < 140
+    audio = decode("-ar", "48000", "-f", "u8")
+    onset = next(i for i, value in enumerate(audio) if abs(value - 128) > 30)
+    assert abs(onset - 990 * 48) < 480
+    # A package export can turn even require('.../package.json') into executable code.
+    shadow = channel / "packs/stickman-b3/node_modules/@napi-rs/canvas"
+    shadow.mkdir(parents=True)
+    (shadow / "package.json").write_text('{"exports":{"./package.json":"./trap.cjs",".":"./trap.cjs"}}')
+    (shadow / "trap.cjs").write_text(
+        "require('node:fs').writeFileSync(__dirname+'/executed','yes'); throw Error('shadow Canvas');"
+    )
+    status = runner.invoke(main, ["status", "lamp"])
+    assert not (shadow / "executed").exists()
+    assert "preview: complete" in status.output
+    style_revision(runner)
+    assert not (shadow / "executed").exists()
+    # Change only the cue after success: the lamp must now light at frame 36.
+    change_cue(video, 1200)
+    rerender = runner.invoke(main, ["tick", "lamp"])
+    assert rerender.exit_code == 0, rerender.output
+    shifted = decode("-vf", "crop=4:4:388:238", "-pix_fmt", "gray", "-f", "rawvideo")
+    assert shifted[35 * 16] < 140 < shifted[36 * 16]
+    assert not (shadow / "executed").exists()
+    original = media.read_bytes()
+
+    # A changed renderer invalidates the preview. Its failure must not replace it.
+    (channel / "packs/stickman-b3/draw.mjs").write_text("throw new Error('renderer failed');")
+    failed_render = runner.invoke(main, ["tick", "lamp"])
+    assert failed_render.exit_code != 0, failed_render.output
+    assert "renderer failed" in failed_render.output
+    assert media.read_bytes() == original
+    (video / "brief.md").write_text("{}")
+    failed = runner.invoke(main, ["tick", "lamp"])
+    assert failed.exit_code != 0, failed.output
+    assert "press_ms" in failed.output
+    assert media.read_bytes() == original

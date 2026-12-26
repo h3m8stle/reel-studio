@@ -1,0 +1,219 @@
+"""Render a short, owner-timed B3 action study, not a final video."""
+
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import wave
+from hashlib import file_digest, sha256
+from pathlib import Path
+from stat import S_ISREG
+from tempfile import TemporaryDirectory
+
+from runtime_identity import canvas_installation, executable
+
+FPS = 30
+SCENE_ID = "scene-001"
+CLIP = "preview.mp4"
+B3_REVISION = "fe587eb7ffb79d36af65e1d264fb1878eefe3f0a"
+
+
+def run(*args: str, cwd: Path) -> subprocess.CompletedProcess[bytes]:
+    result = subprocess.run(list(args), cwd=cwd, check=False, shell=False, capture_output=True)
+    if result.returncode:
+        detail = result.stderr[-800:].decode(errors="replace").strip()
+        raise ValueError(f"{args[0]} exited with status {result.returncode}: {detail}")
+    return result
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def contact_frame(cue_ms: int) -> int:
+    return (cue_ms * FPS + 999) // 1000
+
+
+def recording(digest: str, directory: Path) -> tuple[int, int]:
+    root = Path(os.environ.get("REEL_RECORDINGS", ""))
+    if not root.is_absolute() or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("Set absolute REEL_RECORDINGS and a lowercase recording_sha256.")
+    source = root / f"{digest}.wav"
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Expected a regular recording.")
+        data = stream.read(5_000_001)
+    if len(data) > 5_000_000 or sha256(data).hexdigest() != digest:
+        raise ValueError("Recording exceeds 5 MB or SHA-256 mismatch.")
+    take = directory / "voice.wav"
+    take.write_bytes(data)
+    with wave.open(str(take)) as wav:
+        rate, samples = int(wav.getframerate()), int(wav.getnframes())
+        if not (8000 <= rate <= 48000 and 2 * rate <= samples <= 10 * rate):
+            raise ValueError("Expected a 2–10 second PCM WAV at 8–48 kHz.")
+        if wav.getnchannels() not in (1, 2) or wav.getsampwidth() != 2:
+            raise ValueError("Expected mono or stereo 16-bit PCM.")
+        if len(wav.readframes(samples)) != samples * 2 * wav.getnchannels():
+            raise ValueError("Truncated WAV.")
+    return (samples * FPS + rate - 1) // rate, samples * 1000 // rate
+
+
+def preview() -> None:
+    try:
+        brief = json.loads(Path(os.environ["REEL_BRIEF"]).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError("Expected a JSON brief with recording_sha256 and press_ms.") from error
+    if not isinstance(brief, dict) or brief.keys() != {"recording_sha256", "press_ms"}:
+        raise ValueError("Expected recording_sha256 and press_ms in the JSON brief.")
+    staging = Path(os.environ["REEL_STAGING"])
+    pack = Path(__file__).parent
+    with TemporaryDirectory(dir=staging) as scratch:
+        directory = Path(scratch)
+        frames, duration_ms = recording(brief["recording_sha256"], directory)
+        cue = brief["press_ms"]
+        if type(cue) is not int or not 500 <= cue <= duration_ms - 500:
+            raise ValueError("Leave at least half a second before and after press_ms.")
+        contact = contact_frame(cue)
+        sources = {
+            name: sha256_file(pack / name)
+            for name in ("preview.py", "runtime_identity.py", "draw.mjs", "b3-graphics.mjs")
+        }
+        ffmpeg = executable("ffmpeg")
+        ffmpeg_version = run(ffmpeg, "-version", cwd=directory).stdout.decode(errors="replace").splitlines()
+        canvas, version = canvas_installation(pack)
+        if version != "0.1.100":
+            raise ValueError("Use @napi-rs/canvas 0.1.100. See the pack README.")
+        runtime = run(
+            executable("node"),
+            "draw.mjs",
+            "--",
+            str(directory),
+            str(frames),
+            str(contact),
+            str(canvas),
+            cwd=pack,
+        )
+        run(
+            ffmpeg,
+            "-v",
+            "error",
+            "-nostdin",
+            "-framerate",
+            str(FPS),
+            "-i",
+            "%03d.png",
+            "-i",
+            "voice.wav",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            CLIP,
+            cwd=directory,
+        )
+        bundle = staging / "clip"
+        bundle.mkdir()
+        clip = (directory / CLIP).replace(bundle / CLIP)
+        handoff = {
+            "schema_version": 1,
+            "fps": FPS,
+            "scene": {
+                "id": SCENE_ID,
+                "start_frame": 0,
+                "end_frame": frames,
+                "contact_frame": contact,
+                "clip": CLIP,
+                "clip_sha256": sha256_file(clip),
+            },
+            "inputs": brief,
+            "build": {
+                "b3_revision": B3_REVISION,
+                "renderer_files": sources,
+                "runtime": {**json.loads(runtime.stdout), "canvas": version},
+                "ffmpeg": ffmpeg_version[0],
+                "python": platform.python_version(),
+            },
+        }
+        metadata = json.dumps(handoff, indent=2, sort_keys=True)
+        (bundle / "scene.json").write_text(metadata + "\n", encoding="utf-8")
+
+
+def verify_preview(bundle: Path) -> None:
+    try:
+        handoff = json.loads((bundle / "scene.json").read_bytes())
+        scene = handoff["scene"]
+        frames = scene["end_frame"]
+        cue = handoff["inputs"]["press_ms"]
+        valid_timing = (
+            handoff["schema_version"] == 1
+            and handoff["fps"] == FPS
+            and scene["id"] == SCENE_ID
+            and scene["clip"] == CLIP
+            and scene["start_frame"] == 0
+            and type(frames) is int
+            and 2 * FPS <= frames <= 10 * FPS
+            and type(cue) is int
+            and 0 < scene["contact_frame"] == contact_frame(cue) < frames
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("Invalid B3 scene metadata.") from error
+    if not valid_timing:
+        raise ValueError("Invalid B3 scene timing.")
+    probe = run(
+        executable("ffprobe"),
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "mov",
+        "-count_frames",
+        "-show_streams",
+        "-of",
+        "json",
+        CLIP,
+        cwd=bundle,
+    )
+    if probe.stderr:
+        detail = probe.stderr[-800:].decode(errors="replace").strip()
+        raise ValueError(f"ffprobe reported a decode error: {detail}")
+    try:
+        video, audio = json.loads(probe.stdout)["streams"]
+        picture_start = float(video["start_time"])
+        sound_start = float(audio["start_time"])
+        valid = (
+            (video["codec_type"], video["codec_name"]) == ("video", "h264")
+            and (video["width"], video["height"], video["avg_frame_rate"]) == (540, 960, f"{FPS}/1")
+            and int(video["nb_read_frames"]) == frames
+            and abs(float(video["duration"]) - frames / FPS) <= 1 / FPS
+            and (audio["codec_type"], audio["codec_name"]) == ("audio", "aac")
+            and int(audio["nb_read_frames"]) > 0
+            and abs(float(audio["duration"]) - frames / FPS) <= 0.06
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("Expected one picture and one sound stream from ffprobe.") from error
+    if not (
+        abs(picture_start) <= 1 / FPS
+        and abs(sound_start) <= 1 / FPS
+        and abs(picture_start - sound_start) <= 1 / FPS
+    ):
+        raise ValueError("Stream presentation start is more than one frame out of sync.")
+    if not valid:
+        raise ValueError("Encoded preview does not match the recording timeline.")
+    if scene.get("clip_sha256") != sha256_file(bundle / CLIP):
+        raise ValueError("Encoded preview does not match the SHA-256 in scene.json.")
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["check"]:
+            verify_preview(Path(os.environ["REEL_ARTIFACT"]))
+        else:
+            preview()
+    except (ValueError, OSError, wave.Error, EOFError) as error:
+        raise SystemExit(f"B3 preview failed: {error}") from error

@@ -1066,6 +1066,7 @@ def _legacy_review_inputs_match(
             inputs.used_files,
             inputs.prompt,
             inputs.dependencies,
+            pack_dir=pipeline.pack_dir,
             recorded_files=state.stages[maker.id].artifacts,
         )
     except (ReelError, OSError):
@@ -1308,7 +1309,9 @@ def stage_inputs(
         name: resolve_used_file(pipeline.pack_dir, f"Stage {stage.id!r}", name) for name in stage.uses
     }
     stage_deps = select_dependencies(f"Stage {stage.id!r}", stage.dependencies, pipeline.dependencies)
-    fingerprint = stage_fingerprint(stage, selected, params, used_files, prompt, stage_deps)
+    fingerprint = stage_fingerprint(
+        stage, selected, params, used_files, prompt, stage_deps, pack_dir=pipeline.pack_dir
+    )
     selected_collections = {}
     for name in stage.needs_collections:
         if name not in collections:

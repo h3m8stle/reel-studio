@@ -1,3 +1,5 @@
+import os
+import subprocess
 from collections.abc import Mapping
 from hashlib import file_digest, sha256
 from json import dumps
@@ -6,8 +8,9 @@ from pathlib import Path
 from pydantic import FiniteFloat
 
 from reel.artifacts import artifact_hashes
-from reel.channel import ReelError
-from reel.pipeline import AgentStage, ResolvedDependency, Stage
+from reel.channel import ReelError, StagePrerequisiteError
+from reel.pipeline import AgentStage, CommandStage, ResolvedDependency, Stage
+from reel.stage_environment import IN_STAGE_ENV
 
 type VideoParam = str | bool | int | FiniteFloat | None
 
@@ -23,6 +26,27 @@ def digest_payload(payload: object) -> str:
     return sha256(dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _runtime_digest(pack_dir: Path, probe: Path) -> str:
+    env = {**os.environ, IN_STAGE_ENV: "1"}
+    env.pop("NODE_OPTIONS", None)
+    try:
+        result = subprocess.run(
+            ["python3", "-I", "-B", "--", str(probe)],
+            cwd=pack_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            check=True,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise StagePrerequisiteError(
+            f"Cannot determine runtime for {pack_dir.name!r}. Check the pack's runtime requirements."
+        ) from error
+    return sha256(result.stdout).hexdigest()
+
+
 def stage_fingerprint(
     stage: Stage,
     inputs: dict[str, Path],
@@ -31,6 +55,7 @@ def stage_fingerprint(
     prompt: str,
     pack_dependencies: Mapping[str, ResolvedDependency],
     *,
+    pack_dir: Path,
     recorded_files: Mapping[str, str] | None = None,
 ) -> str:
     dependencies = {}
@@ -41,6 +66,12 @@ def stage_fingerprint(
             dependencies[name] = file_digest(stream, "sha256").hexdigest()
     if isinstance(stage, AgentStage):
         dependencies[stage.prompt] = sha256(prompt.encode("utf-8")).hexdigest()
+    # Only run an installed probe, never channel code, during status or gate inspection.
+    if isinstance(stage, CommandStage) and "runtime_identity.py" in used_files:
+        probe = Path(__file__).parent / "packs" / pack_dir.name / "runtime_identity.py"
+        if probe.is_file():
+            runtime = _runtime_digest(pack_dir, probe)
+            dependencies[probe.name] = digest_payload([dependencies[probe.name], runtime])
 
     # Distinguish an artifact directory from a file containing its hash inventory.
     artifacts = {}

@@ -1,0 +1,17 @@
+pipelines:
+  preview:
+    stages:
+      - id: preview
+        executor: command
+        command: [python3, -B, preview.py]
+        uses: [preview.py, draw.mjs, b3-graphics.mjs, runtime_identity.py]
+        needs: [brief]
+        gate: style
+        produces:
+          preview: {path: clip, media: true}
+checks:
+  preview-clip:
+    artifact: preview
+    command: [python3, -B, preview.py, check]
+    uses: [preview.py, runtime_identity.py]
+    blocking: true
