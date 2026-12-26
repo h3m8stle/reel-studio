@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import wave
@@ -14,7 +15,7 @@ from tempfile import TemporaryDirectory
 from typing import TypedDict
 from unicodedata import category
 
-from runtime_identity import canvas_installation, executable
+from runtime_identity import canvas_installation, caption_font, executable
 
 FPS = 30
 SCENE_ID = "scene-001"
@@ -47,14 +48,17 @@ class CaptionCue(TypedDict):
     off: int
 
 
-def _caption_cues(value: object, duration_ms: int) -> list[CaptionCue]:
+def _caption_cues(value: object, duration_ms: int, *, canonical: bool = False) -> list[CaptionCue]:
     if not isinstance(value, list):
         raise ValueError("Expected caption_cues to be a list.")
+    fields = {"start_ms", "end_ms", "text"}
+    if canonical:
+        fields.update(("on", "off"))
     cues: list[CaptionCue] = []
     for index, cue in enumerate(value):
         label = f"caption_cues[{index}]"
-        if not isinstance(cue, dict) or cue.keys() != {"start_ms", "end_ms", "text"}:
-            raise ValueError(f"{label}: expected start_ms, end_ms and text.")
+        if not isinstance(cue, dict) or cue.keys() != fields:
+            raise ValueError(f"{label}: expected fields {', '.join(sorted(fields))}.")
         start, end, text = cue["start_ms"], cue["end_ms"], cue["text"]
         if type(start) is not int or type(end) is not int or not 0 <= start < end <= duration_ms:
             raise ValueError(f"{label}: expected integer times with 0 <= start_ms < end_ms inside the scene.")
@@ -65,6 +69,10 @@ def _caption_cues(value: object, duration_ms: int) -> list[CaptionCue]:
         on, off = _frame_at_or_after(start), _frame_at_or_after(end)
         if on == off:
             raise ValueError(f"{label}: cue has no visible frame.")
+        if canonical and (
+            type(cue["on"]) is not int or type(cue["off"]) is not int or (cue["on"], cue["off"]) != (on, off)
+        ):
+            raise ValueError(f"{label}: incorrect ms-to-frame mapping.")
         if (
             not isinstance(text, str)
             or text.count("\n") > 1
@@ -131,6 +139,17 @@ def preview() -> None:
         canvas, version = canvas_installation(pack)
         if version != "0.1.100":
             raise ValueError("Use @napi-rs/canvas 0.1.100. See the pack README.")
+        font_args: list[str] = []
+        font_identity: dict[str, str] = {}
+        if captions:
+            font = caption_font(pack)
+            if font is None:
+                raise ValueError("Set REEL_B3_FONT to a Vietnamese .ttf or .otf; no default font found.")
+            staged_font = directory / f"caption-font{font.suffix.lower()}"
+            shutil.copyfile(font, staged_font)
+            digest_font = sha256_file(staged_font)
+            font_args = [str(staged_font), f"Reel B3 {digest_font}"]
+            font_identity = {"caption_font": font.name, "caption_font_sha256": digest_font}
         runtime = run(
             executable("node"),
             "draw.mjs",
@@ -139,6 +158,7 @@ def preview() -> None:
             str(frames),
             str(contact),
             str(canvas),
+            *font_args,
             cwd=pack,
         )
         run(
@@ -175,12 +195,12 @@ def preview() -> None:
                 "clip": CLIP,
                 "clip_sha256": sha256_file(clip),
             },
-            "inputs": {"recording_sha256": digest, "press_ms": press_ms},
+            "inputs": {"recording_sha256": digest, "press_ms": press_ms, "duration_ms": duration_ms},
             "caption_cues": captions,
             "build": {
                 "b3_revision": B3_REVISION,
                 "renderer_files": sources,
-                "runtime": {**json.loads(runtime.stdout), "canvas": version},
+                "runtime": {**json.loads(runtime.stdout), "canvas": version, **font_identity},
                 "ffmpeg": ffmpeg_version[0],
                 "python": platform.python_version(),
             },
@@ -194,7 +214,8 @@ def verify_preview(bundle: Path) -> None:
         handoff = json.loads((bundle / "scene.json").read_bytes())
         scene = handoff["scene"]
         frames = scene["end_frame"]
-        cue = handoff["inputs"]["press_ms"]
+        inputs = handoff["inputs"]
+        cue = inputs["press_ms"]
         valid_timing = (
             handoff["schema_version"] == 1
             and handoff["fps"] == FPS
@@ -210,6 +231,16 @@ def verify_preview(bundle: Path) -> None:
         raise ValueError("Invalid B3 scene metadata.") from error
     if not valid_timing:
         raise ValueError("Invalid B3 scene timing.")
+    if "caption_cues" in handoff or "duration_ms" in inputs:
+        duration_ms = inputs.get("duration_ms")
+        # The source duration is floored to integer milliseconds; scene frames are rounded up.
+        if (
+            type(duration_ms) is not int
+            or not 2000 <= duration_ms <= 10000
+            or not _frame_at_or_after(duration_ms) <= frames <= _frame_at_or_after(duration_ms + 1)
+        ):
+            raise ValueError("Invalid B3 recording duration.")
+        _caption_cues(handoff.get("caption_cues"), duration_ms, canonical=True)
     probe = run(
         executable("ffprobe"),
         "-v",

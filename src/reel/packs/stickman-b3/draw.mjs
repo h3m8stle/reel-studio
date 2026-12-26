@@ -9,7 +9,8 @@ const node = process.versions.node;
 if (Number(node.split('.')[0]) < 20) {
   throw new Error('Use Node >=20. See the pack README.');
 }
-const [, , , directory, count, cue, canvasPath] = process.argv;
+const [, , , directory, count, cue, canvasPath, fontPath, captionFont] = process.argv;
+if (fontPath) process.env.DISABLE_SYSTEM_FONTS_LOAD = '1';
 const {createCanvas, GlobalFonts} = require(canvasPath);
 const press = Number(cue);
 const canvas = createCanvas(540, 960);
@@ -34,16 +35,13 @@ function line(stroke, lineWidth, ...points) {
   shape(0, 0, {type: 'path', commands, fill: 'none', stroke, lineWidth});
 }
 const cues = JSON.parse(readFileSync(join(directory, 'caption-cues.json'), 'utf8'));
-const captionFont = cues.length
-  ? ['Arial', 'DejaVu Sans', 'Noto Sans'].find(family => GlobalFonts.has(family))
-  : undefined;
-if (cues.length && !captionFont) {
-  throw new Error('Vietnamese captions need Arial, DejaVu Sans or Noto Sans available to Canvas.');
+if (fontPath && !GlobalFonts.registerFromPath(fontPath, captionFont)) {
+  throw new Error('Canvas could not load the selected caption font.');
 }
 const captions = cues.map(({text, on, off}, index) => {
   const lines = text.split('\n');
   for (let size = 36; size >= 26; --size) {
-    const font = `bold ${size}px "${captionFont}"`;
+    const font = `${size}px "${captionFont}"`;
     ctx.font = font;
     if (lines.every(line => ctx.measureText(line).width <= 436)) {
       return {lines, on, off, font};
@@ -96,4 +94,4 @@ for (let t = 0; t < Number(count); ++t) {
   if (caption && caption.on <= t) drawCaption(caption);
   writeFileSync(join(directory, String(t).padStart(3,'0')+'.png'), canvas.toBuffer('image/png'));
 }
-console.log(JSON.stringify({node, platform: process.platform, arch: process.arch, caption_font: captionFont}));
+console.log(JSON.stringify({node, platform: process.platform, arch: process.arch}));

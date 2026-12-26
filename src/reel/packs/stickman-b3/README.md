@@ -56,9 +56,12 @@ visible from the first frame at or after its start until the first frame at
 or after its end (exclusive). List cues in start-time order. Cues can touch
 or leave a gap, but cannot overlap, extend beyond the recording, or have
 no visible frame. Use one or two short lines; `\n` marks a line break.
-Captioned previews use the first available system font from Arial, DejaVu
-Sans and Noto Sans to render Vietnamese accents. `build.runtime.caption_font`
-records the chosen family. No fonts ship with the pack.
+Captioned previews pin a font file with Vietnamese glyphs. The defaults are
+Arial Bold from the macOS supplemental fonts directory, or DejaVu Sans Bold
+and Noto Sans Bold from their standard `/usr/share/fonts/truetype` directories.
+If those files are absent or you want a different font, set `REEL_B3_FONT`
+to an absolute `.ttf` or `.otf` file outside the channel. No fonts ship with
+the pack. Captions use only the selected file, not the system family search.
 
 Use `reel gate show lamp style` to find the `clip` bundle and review revision.
 Play its `preview.mp4` at normal speed with sound. Check the approach, hand
@@ -77,9 +80,11 @@ at or after `inputs.press_ms`. `scene.clip` is relative to the bundle and
 `scene.clip_sha256` binds those coordinates to the exact MP4. The gate
 revision includes this metadata, so a changed cue needs review even when it
 rounds to the same frame and leaves the MP4 unchanged.
-`caption_cues` carries each cue's text and source milliseconds alongside its
-resolved half-open `on`/`off` frame range. Cue count does not change the
-scene ID, and changing the text does not change the motion or narration.
+`inputs.duration_ms` is the recording length rounded down to milliseconds.
+The blocking check validates `caption_cues` against that limit and verifies
+each cue's resolved half-open `on`/`off` frame range. Legacy bundles without
+either field still work. Cue count does not change the scene ID, and
+changing the text does not change the motion or narration.
 
 `build` records the renderer source hashes, upstream B3 revision, Python
 and FFmpeg versions, and the Node and Canvas versions used for the render.
@@ -90,7 +95,12 @@ status and review. Rendering loads that same installation by absolute path.
 Relative `PATH` entries are interpreted from the channel's `packs/stickman-b3`
 directory. Keep Node, FFmpeg and ffprobe outside the channel. Their absolute
 entry points are used even when encoding or checking in a different directory.
-A version change makes the preview stale even if the brief is unchanged.
+The runtime probe reads the selected font as data without loading Canvas or
+channel JavaScript. Its filename and content hash are fingerprinted before
+rendering and recorded for captioned output as `build.runtime.caption_font`
+and `build.runtime.caption_font_sha256`. A version or font change makes the
+preview stale even if the brief is unchanged, including previews without
+captions. Without an override or a default font, captionless previews still work.
 The picture and audio must start within one frame of zero and of each other.
 
 For the real renderer tests,
