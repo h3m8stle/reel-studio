@@ -422,6 +422,44 @@ def test_recovered_reach_stall_does_not_hide_missing_release_hand(
 
 
 @pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+def test_caption_then_missing_hand_across_release(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    preview = channel / "videos/lamp/artifacts/preview"
+    renderer = channel / "packs/stickman-b3/draw.mjs"
+    # Caption at 31, then no arm or hand from 32 through the first release frame at 35.
+    drawing = renderer.read_text().replace(
+        "  line(paper, 15,", "  if (t < 32 || t > 35) {\n  line(paper, 15,"
+    )
+    renderer.write_text(
+        drawing.replace(
+            "  circle(x,y,handRadius,paper);",
+            """  circle(x,y,handRadius,paper);
+  }
+  if (t === 31) {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(90, 412, 260, 64);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 26px sans-serif';
+    ctx.fillText('Turn the lamp on', 109, 452);
+  }""",
+        )
+    )
+
+    report = _tick_report(runner, preview)
+    assert report["status"] == "warning"
+    assert [(f["code"], f["subject"], f["frame"], f["time_ms"]) for f in report["findings"]] == [
+        ("occluded", "hand", 31, 1033),
+        ("insufficient_evidence", "hand", 32, 1066),
+    ]
+    for finding in report["findings"]:
+        assert _decode_picture(_evidence(preview, finding)) == _decode_picture(
+            preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{finding['frame']})"
+        )
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
 def test_renderer_can_extend_contact_without_moving_checkpoints(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
