@@ -1,0 +1,427 @@
+import json
+import os
+import shutil
+import struct
+import subprocess
+import zlib
+from base64 import b64encode
+from hashlib import sha256
+from pathlib import Path
+from typing import TypedDict
+
+import pytest
+from click.testing import CliRunner
+from test_stickman_b3 import setup_preview
+
+from reel.cli import main
+
+pytestmark = pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in ("node", "ffmpeg", "ffprobe")),
+    reason="Needs Node and FFmpeg to encode the local preview fixture",
+)
+
+WIDTH, HEIGHT = 540, 960
+INK, PAPER, GOLD, MINT, OFF, BLACK, WHITE = (
+    (16, 37, 58),
+    (255, 246, 220),
+    (255, 204, 82),
+    (108, 242, 192),
+    (73, 100, 122),
+    (0, 0, 0),
+    (255, 255, 255),
+)
+type RGB = tuple[int, int, int]
+type Box = tuple[int, int, int, int]
+
+
+class Finding(TypedDict):
+    code: str
+    phase: str | None
+    frame: int | None
+    time_ms: int | None
+    subject: str | None
+    reason: str
+    image: str | None
+
+
+class Report(TypedDict):
+    scene_id: str
+    video_sha256: str
+    status: str
+    findings: list[Finding]
+
+
+def _png(rectangles: list[tuple[Box, RGB]]) -> str:
+    stride = WIDTH * 3 + 1  # Each PNG row begins with filter type 0.
+    picture = bytearray((b"\0" + bytes(INK) * WIDTH) * HEIGHT)
+    for (x, y, w, h), rgb in rectangles:
+        row = bytes(rgb) * (min(x + w, WIDTH) - x)
+        for line in range(y, y + h):
+            offset = line * stride + 1 + x * 3
+            picture[offset : offset + len(row)] = row
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return b64encode(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(picture, level=1))
+        + chunk(b"IEND", b"")
+    ).decode("ascii")
+
+
+def _write_renderer(channel: Path, scenario: str) -> None:
+    checkpoints = []
+    pictures = []
+    plan_offset = 1 if scenario == "shifted_clock" else 0
+    resting_hand = (196, 506, 24, 24)
+    contact_hand = (324, 432, 24, 24)
+    for phase, frame in (("start", 16), ("contact", 30), ("end", 44)):
+        hand = contact_hand if phase == "contact" else resting_hand
+        # Only the switch's extent crosses the edge; its center sample stays visible.
+        switch_x = 534 if scenario in ("clipped_switch", "unseen_edge") and phase == "end" else 366
+        switch = (switch_x - 10, 434, 20, 24)
+        lamp = (376, 226, 28, 28)
+        lamp_rgb, switch_rgb = (OFF, GOLD) if phase == "start" else (GOLD, MINT)
+        subjects = {
+            "hand": {"box": (hand[0] + 8, hand[1] + 8, 8, 8), "bounds": hand, "rgb": PAPER},
+            "switch": {"box": (switch_x - 4, 442, 8, 8), "bounds": switch, "rgb": switch_rgb},
+            "lamp": {"box": (386, 236, 8, 8), "bounds": lamp, "rgb": lamp_rgb},
+        }
+        checkpoints.append({"phase": phase, "frame": frame + plan_offset, "subjects": subjects})
+        rectangles = [(lamp, lamp_rgb), ((48, 662, 444, 4), OFF)]
+        if not (scenario == "unseen_edge" and phase == "end"):
+            rectangles.append((switch, switch_rgb))
+        if scenario in ("frozen_hand", "static_both_hands") and phase == "contact":
+            # The text and TV noise change without any motion at either hand location.
+            rectangles += [((40, 790, 460, 100), BLACK), ((85, 835, 150, 12), WHITE)]
+            rectangles += [
+                ((40 + column * 20, 90, 20, 100), color)
+                for column, color in enumerate((WHITE, MINT, OFF, GOLD) * 5)
+            ]
+        if scenario == "static_both_hands" and phase != "end":
+            rectangles += [(resting_hand, PAPER), (contact_hand, PAPER)]
+        elif scenario == "frozen_hand" and phase == "contact":
+            rectangles.append((resting_hand, PAPER))
+        elif not (scenario == "missing_hand" and phase == "start"):
+            rectangles.append((hand, PAPER))
+        if scenario == "covered_hand" and phase == "contact":
+            rectangles += [((90, 412, 264, 64), BLACK)]
+            # Opaque caption covering the hand but not the switch.
+            rectangles += [((x, 433, 4, 24), WHITE) for x in range(107, 349, 12)]
+        # A sync square marks only the precise sample, not its neighbors.
+        pictures.append((_png(rectangles), _png([*rectangles, ((32, 32, 24, 24), WHITE)])))
+
+    plan = {
+        "scene_id": "scene-001",
+        "ground": {"line": [48, 492, 664], "rgb": OFF},
+        "checkpoints": checkpoints,
+    }
+    (channel / "packs/stickman-b3/draw.mjs").write_text(
+        """import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [, , , directory, count, contact] = process.argv;
+if (count !== '60' || contact !== '30') {
+    throw new Error('Expected a two-second clip with contact at frame 30');
+}
+"""
+        f"const plan = {json.dumps(plan)};\n"
+        f"const pictures = {json.dumps(pictures)};\n"
+        """const frames = pictures.map(pair => pair.map(png => Buffer.from(png, 'base64')));
+const sampleFrames = [16, 30, 44];
+for (let t = 0; t < Number(count); ++t) {
+    const phase = t < 30 ? 0 : t < 44 ? 1 : 2;
+    const sample = t === sampleFrames[phase];
+    writeFileSync(join(directory, String(t).padStart(3, '0') + '.png'), frames[phase][Number(sample)]);
+}
+writeFileSync(join(directory, 'action-plan.json'), JSON.stringify(plan));
+console.log(JSON.stringify({node: process.versions.node, platform: process.platform, arch: process.arch}));
+""",
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture
+def action_preview(
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[CliRunner, Path, Path]:
+    # On a 30 fps timeline 990 ms falls between frames 29 and 30.
+    modules = tmp_path / "node_modules"
+    canvas = modules / "@napi-rs/canvas"
+    canvas.mkdir(parents=True)
+    (canvas / "package.json").write_text('{"name":"@napi-rs/canvas","version":"0.1.100"}')
+    monkeypatch.setenv("NODE_PATH", str(modules))
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    return runner, channel, channel / "videos/lamp/artifacts/preview"
+
+
+def _tick_report(runner: CliRunner, preview: Path) -> Report:
+    result = runner.invoke(main, ["tick", "lamp"])
+    assert result.exit_code == 0, result.output
+    status = runner.invoke(main, ["status", "lamp"])
+    assert status.exit_code == 0, status.output
+    assert "style (preview): waiting" in status.output
+    report: Report = json.loads((preview / "action-evidence/report.json").read_text(encoding="utf-8"))
+    assert report["scene_id"] == "scene-001"
+    clip = preview / "clip/preview.mp4"
+    scene = json.loads(clip.with_name("scene.json").read_bytes())["scene"]
+    assert report["scene_id"] == scene["id"]
+    assert report["video_sha256"] == scene["clip_sha256"] == sha256(clip.read_bytes()).hexdigest()
+    return report
+
+
+def _evidence(preview: Path, finding: Finding) -> Path:
+    assert finding["reason"].strip()
+    name = finding["image"]
+    assert name is not None
+    assert Path(name).name == name
+    image = preview / "action-evidence" / name
+    assert image.suffix == ".png"
+    assert image.is_file()
+    return image
+
+
+def _decode_picture(source: Path, *options: str) -> bytes:
+    return subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-threads",
+            "1",
+            "-i",
+            str(source),
+            *options,
+            "-frames:v",
+            "1",
+            "-threads:v",
+            "1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        shell=False,
+    )
+
+
+def test_clear_action_can_hold_the_lamp_on(action_preview: tuple[CliRunner, Path, Path]) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, "clear")
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == "clear"
+    assert report["findings"] == []
+
+
+@pytest.mark.parametrize(
+    ("scenario", "review_status", "code", "subject", "phase", "frame", "time_ms"),
+    [
+        ("frozen_hand", "warning", "frozen", "hand", "contact", 30, 1000),
+        ("clipped_switch", "warning", "out_of_frame", "switch", "end", 44, 1466),
+        ("missing_hand", "insufficient_evidence", "insufficient_evidence", "hand", "start", 16, 533),
+        ("unseen_edge", "insufficient_evidence", "insufficient_evidence", "switch", "end", 44, 1466),
+    ],
+)
+def test_action_review_points_to_the_affected_subject_and_time(
+    action_preview: tuple[CliRunner, Path, Path],
+    scenario: str,
+    review_status: str,
+    code: str,
+    subject: str,
+    phase: str,
+    frame: int,
+    time_ms: int,
+) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, scenario)
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == review_status
+    assert [(f["code"], f["subject"], f["phase"], f["frame"], f["time_ms"]) for f in report["findings"]] == [
+        (code, subject, phase, frame, time_ms)
+    ]
+    image = _evidence(preview, report["findings"][0])
+    assert _decode_picture(image) == _decode_picture(
+        preview / "clip/preview.mp4", "-vf", rf"select=eq(n\,{frame})"
+    )
+
+
+def test_unchanged_hand_probes_do_not_prove_movement(action_preview: tuple[CliRunner, Path, Path]) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, "static_both_hands")
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == "insufficient_evidence"
+    locations = [(f["code"], f["subject"], f["phase"], f["frame"], f["time_ms"]) for f in report["findings"]]
+    assert ("insufficient_evidence", "hand", "contact", 30, 1000) in locations
+
+
+def test_shifted_plan_has_no_verified_checkpoint_image(action_preview: tuple[CliRunner, Path, Path]) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, "shifted_clock")
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == "insufficient_evidence"
+    assert len(report["findings"]) == 1
+    finding = report["findings"][0]
+    assert finding["code"] == "insufficient_evidence"
+    assert finding["reason"].strip()
+    assert (finding["subject"], finding["phase"], finding["frame"], finding["time_ms"]) == (None,) * 4
+    assert finding["image"] is None
+    assert not list((preview / "action-evidence").glob("*.png"))
+
+
+def test_caption_evidence_matches_the_encoded_contact_and_is_replaced_on_rebuild(
+    action_preview: tuple[CliRunner, Path, Path],
+) -> None:
+    runner, channel, preview = action_preview
+    _write_renderer(channel, "covered_hand")
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == "warning"
+    assert [(f["code"], f["subject"], f["phase"], f["frame"], f["time_ms"]) for f in report["findings"]] == [
+        ("occluded", "hand", "contact", 30, 1000)
+    ]
+    image = _evidence(preview, report["findings"][0])
+    contact = _decode_picture(preview / "clip/preview.mp4", "-vf", r"select=eq(n\,30)")
+    assert len(contact) == WIDTH * HEIGHT * 3
+    assert _decode_picture(image) == contact
+
+    _write_renderer(channel, "clear")
+    rebuilt = _tick_report(runner, preview)
+
+    assert rebuilt["video_sha256"] != report["video_sha256"]
+    assert rebuilt["status"] == "clear"
+    assert rebuilt["findings"] == []
+    assert not image.exists()
+
+
+@pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
+@pytest.mark.parametrize(
+    ("scenario", "code", "subject", "frame", "time_ms"),
+    [
+        ("covered", "occluded", "hand", 30, 1000),
+        ("clipped", "out_of_frame", "switch", 44, 1466),
+        ("frozen", "frozen", "hand", 30, 1000),
+        ("pan", "frozen", "hand", 30, 1000),
+        ("covered_contact", "occluded", "hand", 30, 1000),
+        ("clipped_output", "out_of_frame", "switch", 44, 1466),
+    ],
+)
+def test_action_review_on_b3_canvas(
+    channel: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    code: str,
+    subject: str,
+    frame: int,
+    time_ms: int,
+) -> None:
+    runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
+    video = channel / "videos/lamp"
+    preview = video / "artifacts/preview"
+    renderer = channel / "packs/stickman-b3/draw.mjs"
+    original = renderer.read_text()
+    modified = original
+    if scenario == "clipped":
+        modified = (
+            modified.replace(
+                "const button = {x: 346, y: 422, w: 41, h: 46};",
+                """
+const buttonBase = {x: 346, y: 422, w: 41, h: 46};
+const switchAt = frame => frame >= release ? {...buttonBase, x: 519} : buttonBase;
+""",
+            )
+            .replace(
+                "  const lit = frame >= press;",
+                "  const lit = frame >= press;\n  const button = switchAt(frame);",
+            )
+            .replace("  const lit = t >= press;", "  const lit = t >= press;\n  const button = switchAt(t);")
+        )
+    elif scenario in ("frozen", "pan"):
+        # Freeze only the photographed character. The plan, lamp and cue stay unchanged.
+        modified = modified.replace("keyState(hand, t)", "keyState(hand, approach)")
+        if scenario == "pan":
+            modified = modified.replace(
+                "  line(unlit, 4, [ground.left,ground.y], [ground.right,ground.y]);",
+                "  ctx.save();\n  if (t >= press) ctx.translate(-32, 24);\n"
+                "  line(unlit, 4, [ground.left,ground.y], [ground.right,ground.y]);",
+            ).replace("  circle(x,y,handRadius,paper);", "  circle(x,y,handRadius,paper);\n  ctx.restore();")
+    elif scenario == "clipped_output":
+        modified = modified.replace("shape(button.x,button.y", "shape(t >= release ? 519 : button.x,button.y")
+    overlay = {
+        "covered": """
+  if (t >= press && t < press + 4) {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(90, 412, 260, 64);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 26px sans-serif';
+    ctx.fillText('Turn the lamp on', 109, 452);
+  }
+""",
+        "covered_contact": """
+  if (t === press) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(341, 420, 12, 50);
+    ctx.clip();
+    ctx.fillStyle = '#000';
+    ctx.fillRect(341, 420, 12, 50);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('I', 343, 440);
+    ctx.restore();
+  }
+""",
+        "frozen": """
+  ctx.fillStyle = '#000';
+  ctx.fillRect(40, 790, 460, 100);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 26px sans-serif';
+  ctx.fillText(t < press ? 'Reach for the switch' : 'The lamp comes on', 65, 850);
+  for (let y = t % 3; y < 960; y += 3) {
+    ctx.fillStyle = t % 2 ? '#ffffff13' : '#00000013';
+    ctx.fillRect(0, y, 540, 1);
+  }
+""",
+    }.get(scenario)
+    if overlay:
+        modified = modified.replace(
+            "  writeFileSync(join(directory, String(t)", overlay + "  writeFileSync(join(directory, String(t)"
+        )
+    renderer.write_text(modified)
+
+    report = _tick_report(runner, preview)
+
+    assert report["status"] == "warning"
+    assert [(f["code"], f["subject"], f["frame"], f["time_ms"]) for f in report["findings"]] == [
+        (code, subject, frame, time_ms)
+    ]
+    clip = preview / "clip/preview.mp4"
+    image = _evidence(preview, report["findings"][0])
+    assert _decode_picture(image) == _decode_picture(clip, "-vf", rf"select=eq(n\,{frame})")
+    ignored = subprocess.run(
+        ["git", "check-ignore", "--", str(image)], cwd=video, capture_output=True, check=False
+    )
+    assert ignored.returncode == 0, ignored.stderr
+
+    if scenario == "covered":
+        # Keep the failing render in the temporary fixture for independent playback.
+        shutil.copytree(preview, tmp_path / "before-correction")
+        # Also retime the approach without moving the recording's contact cue.
+        renderer.write_text(original.replace("approach = press - 14", "approach = press - 18"))
+        corrected = _tick_report(runner, preview)
+        assert corrected["status"] == "clear"
+        assert corrected["findings"] == []
+        assert corrected["video_sha256"] != report["video_sha256"]
+        assert not image.exists()

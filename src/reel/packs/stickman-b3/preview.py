@@ -12,6 +12,7 @@ from pathlib import Path
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
 
+from action_review import RenderedScene, review_action
 from runtime_identity import canvas_installation, executable
 
 FPS = 30
@@ -79,7 +80,13 @@ def preview() -> None:
         contact = contact_frame(cue)
         sources = {
             name: sha256_file(pack / name)
-            for name in ("preview.py", "runtime_identity.py", "draw.mjs", "b3-graphics.mjs")
+            for name in (
+                "preview.py",
+                "runtime_identity.py",
+                "draw.mjs",
+                "b3-graphics.mjs",
+                "action_review.py",
+            )
         }
         ffmpeg = executable("ffmpeg")
         ffmpeg_version = run(ffmpeg, "-version", cwd=directory).stdout.decode(errors="replace").splitlines()
@@ -94,6 +101,7 @@ def preview() -> None:
             str(frames),
             str(contact),
             str(canvas),
+            SCENE_ID,
             cwd=pack,
         )
         run(
@@ -119,6 +127,7 @@ def preview() -> None:
         bundle = staging / "clip"
         bundle.mkdir()
         clip = (directory / CLIP).replace(bundle / CLIP)
+        clip_sha256 = sha256_file(clip)
         handoff = {
             "schema_version": 1,
             "fps": FPS,
@@ -128,7 +137,7 @@ def preview() -> None:
                 "end_frame": frames,
                 "contact_frame": contact,
                 "clip": CLIP,
-                "clip_sha256": sha256_file(clip),
+                "clip_sha256": clip_sha256,
             },
             "inputs": brief,
             "build": {
@@ -141,6 +150,12 @@ def preview() -> None:
         }
         metadata = json.dumps(handoff, indent=2, sort_keys=True)
         (bundle / "scene.json").write_text(metadata + "\n", encoding="utf-8")
+        review_action(
+            RenderedScene(clip, clip_sha256, SCENE_ID, FPS, frames, contact),
+            directory / "action-plan.json",
+            staging / "action-evidence",
+            ffmpeg,
+        )
 
 
 def verify_preview(bundle: Path) -> None:
