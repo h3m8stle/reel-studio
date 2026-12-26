@@ -389,34 +389,44 @@ def test_renderer_can_extend_contact_without_moving_checkpoints(
 
 
 @pytest.mark.skipif(not os.environ.get("REEL_TEST_B3"), reason="Needs the optional local B3 runtime")
-@pytest.mark.parametrize("stall", [False, True])
+@pytest.mark.parametrize("motion", ["normal", "stall", "single_reveal", "covered_stall"])
 def test_caption_during_reach_does_not_decide_later_motion(
-    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall: bool
+    channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, motion: str
 ) -> None:
     runner = setup_preview(tmp_path, monkeypatch, press_ms=990)
     preview = channel / "videos/lamp/artifacts/preview"
     renderer = channel / "packs/stickman-b3/draw.mjs"
     drawing = renderer.read_text()
-    if stall:
+    if motion in ("stall", "covered_stall"):
         drawing = drawing.replace("keyState(hand, t)", "keyState(hand, t < press ? approach : t)")
+    elif motion == "single_reveal":
+        drawing = drawing.replace("keyState(hand, t)", "keyState(hand, t === 19 ? approach : t)")
+    hides_start = motion in ("single_reveal", "covered_stall")
+    caption_frames = "t >= 16 && t <= 18" if hides_start else "t === 18"
     renderer.write_text(
         drawing.replace(
             "  circle(x,y,handRadius,paper);",
-            """  circle(x,y,handRadius,paper);
-  if (t === 18) {
+            f"""  circle(x,y,handRadius,paper);
+  if ({caption_frames}) {{
     ctx.fillStyle = '#000';
     ctx.fillRect(90, 480, 260, 64);
     ctx.fillStyle = '#fff';
     ctx.font = 'bold 26px sans-serif';
     ctx.fillText('Turn the lamp on', 109, 520);
-  }""",
+  }}""",
         )
     )
 
     report = _tick_report(runner, preview)
-    expected = [("occluded", "hand", "contact", 18, 600)]
-    if stall:
+    expected = (
+        [("occluded", "hand", "start", 16, 533), ("occluded", "hand", "contact", 17, 566)]
+        if hides_start
+        else [("occluded", "hand", "contact", 18, 600)]
+    )
+    if motion in ("stall", "covered_stall"):
         expected.append(("frozen", "hand", "contact", 19, 633))
+    elif motion == "single_reveal":
+        expected.append(("insufficient_evidence", "hand", "contact", 19, 633))
     assert report["status"] == "warning"
     locations = [(f["code"], f["subject"], f["phase"], f["frame"], f["time_ms"]) for f in report["findings"]]
     assert locations == expected
