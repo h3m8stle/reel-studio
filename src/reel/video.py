@@ -763,15 +763,12 @@ def stage_gate_review(
     if review.artifact_hashes and stage.has_diagnostics:
         promoted = state.stages[stage.id].artifacts
         for name, digest in promoted_hashes(stage, review.artifact_hashes).items():
-            # Show changed media for inspection and blocking checks, but never
-            # carry approval across a mix of different promotions.
-            if review.status != "approved" and not stage.produces[name].diagnostic:
-                continue
             if digest == promoted.get(name):
                 continue
             return replace(
                 review,
                 status="blocked",
+                paths={key: path for key, path in review.paths.items() if not stage.produces[key].diagnostic},
                 revision=None,
                 error=f"{review.paths[name]} changed. Media and diagnostics need the same promotion. "
                 "Restore the artifact or remove it and run reel tick to regenerate the stage.",
@@ -1706,7 +1703,7 @@ def run_foreach(
         guard = ArtifactGuard(video, stage.id)
         scoped_checks = replace(checks, scope=f"{stage.id}[{item}]:")
         try:
-            attempt.artifacts = run_stage(
+            promoted = run_stage(
                 root,
                 pipeline.pack_dir,
                 stage,
@@ -1722,6 +1719,7 @@ def run_foreach(
                 warn=warn,
                 defects=defects,
             )
+            attempt.artifacts = promoted_hashes(stage, promoted)
         except CommandCleanupError as error:
             progress.status = "failed"
             _record_command_cleanup_failure(video, state, attempt, error)
@@ -3336,7 +3334,7 @@ def run_pipeline_pass(
             state.save(video)
             gate = state.gates.get(stage.gate) if stage.gate is not None else None
             try:
-                progress.artifacts = run_stage(
+                promoted = run_stage(
                     root,
                     pipeline.pack_dir,
                     stage,
@@ -3379,6 +3377,14 @@ def run_pipeline_pass(
                     state.save(video)
                 limit = " — retries exhausted" if exhausted else ""
                 raise ReelError(f"Stage {stage.id!r} failed{limit}: {error}") from error
+            progress.artifacts = promoted_hashes(stage, promoted)
+            if stage.has_diagnostics and gate is not None and gate.approved_revision is not None:
+                # Bind recovery to this checked promotion, never to files observed during inspection.
+                revision = review_revision(
+                    video, stage, gate.review_round, promoted, g1_generation=gate.g1_generation
+                )
+                if revision == gate.approved_revision:
+                    gate.approved_output = approval_output_digest(stage, inputs.fingerprint, promoted)
             progress.status = "complete"
             if video_repair is not None:
                 video_repair.record.repair_promoted = True
@@ -3775,7 +3781,7 @@ def run_stage(
     defects: tuple[Defect, ...] = (),
     review_task: ReviewerRun | None = None,
     before_promotion: Callable[[], None] | None = None,
-) -> dict[str, str]:
+) -> dict[str, ArtifactHashes]:
     """Run a stage in staging and promote its outputs once they pass checks.
 
     `defects` are the blocking defects a review sends back to this stage, and
@@ -3997,4 +4003,4 @@ def run_stage(
         if before_promotion is not None:
             before_promotion()
         promotion.install(candidate)
-        return promoted_hashes(stage, hashes)
+        return hashes

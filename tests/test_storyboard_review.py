@@ -101,6 +101,35 @@ def assert_storyboard(board, colors):
     return items
 
 
+def test_diagnostics_cannot_bypass_storyboard_approval(channel, tmp_path):
+    invoke("pack", "add", "science-shorts")
+    manifest = channel / "packs/science-shorts/pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    stages = pack["pipelines"]["short-storyboard"]["stages"]
+    board = next(stage for stage in stages if stage.get("gate") == "storyboard")
+    for output in board["produces"].values():
+        output["media"] = True
+    board["produces"]["storyboard-preview"]["diagnostic"] = True
+    # Unlike the bundled foreach renderer, a direct consumer accepts media.
+    stages[stages.index(board) + 1 :] = [
+        {
+            "id": "consume",
+            "executor": "command",
+            "needs": ["render-list"],
+            "command": ["sh", "-c", 'echo ran > "$REEL_STAGING/result"'],
+            "produces": {"result": {"path": "result"}},
+        }
+    ]
+    manifest.write_text(yaml.safe_dump(pack))
+    brief = tmp_path / "brief.md"
+    brief.write_text("Why is the glass wet?")
+    error = invoke(
+        "new", "dew", "--pipeline", "science-shorts.short-storyboard", "--brief", str(brief), success=False
+    )
+    assert "storyboard gate cannot declare diagnostics" in error
+    assert not (channel / "videos/dew").exists()
+
+
 def test_storyboard_repairs_wait_for_approval_before_render(storyboard_video, attempts, muxes):
     video, adapter, g2, style = storyboard_video
     artifacts = video / "artifacts"

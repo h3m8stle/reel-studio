@@ -162,10 +162,17 @@ in `produces`. The report remains required, checked, promoted and listed at the
 gate. Regenerating only its contents does not change the clip's approval or
 prevent recovery of that approval. Editing the report in place is not a rerun:
 restore it or remove the declared output and run `reel tick VIDEO` to regenerate
-the pair. By default every output counts toward approval.
+the pair. If either output changes in place, `reel gate show` blocks approval
+and hides the diagnostic listing until the pair matches again.
+
+By default every output counts toward approval. If you mark a previously
+approved output as diagnostic for the first time, run `reel tick VIDEO` and
+review the gate again. The set of outputs covered by the revision has changed,
+so the same clip may need a new approval.
 
 Use this flag only on a media stage with a direct gate, at least one
-non-diagnostic output and no `foreach` or cross-review. G3 does not allow it.
+non-diagnostic output and no `foreach` or cross-review. Neither `storyboard`
+nor G3 allows it.
 
 Use `builtin` in place of `command` to check a media file with `ffprobe`.
 

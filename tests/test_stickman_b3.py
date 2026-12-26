@@ -196,6 +196,20 @@ def test_b3_probe_rejection_keeps_promoted_preview(
     assert json.loads(state.read_bytes())["stages"]["preview"]["artifacts"] == previous_hashes
 
 
+def assert_invalid_preview(channel: Path, bundle: Path, reason: str) -> None:
+    # Gate inspection now stops a mixed promotion before the pack check runs.
+    check = subprocess.run(
+        [sys.executable, "-B", "preview.py", "check"],
+        cwd=channel / "packs/stickman-b3",
+        env={**os.environ, "REEL_ARTIFACT": str(bundle)},
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+    assert check.returncode != 0
+    assert reason in check.stderr
+
+
 def test_b3_approval_binds_timing_and_rechecks_official_clip(
     channel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_b3_drawing: Path
 ) -> None:
@@ -233,15 +247,17 @@ def test_b3_approval_binds_timing_and_rechecks_official_clip(
     stale = runner.invoke(main, ["approve", "lamp", "style", first_revision])
     assert stale.exit_code == 1, stale.output
 
-    # An external change offers new bytes for review. Even a structurally valid
-    # MP4 that differs only by a padding box cannot replace the bound clip.
+    # Even a structurally valid MP4 differing only by padding invalidates the evidence.
     media.write_bytes(original + b"\x00\x00\x00\x08free")
-    replaced = style_revision(runner)
-    assert replaced != revision
-    failed = runner.invoke(main, ["approve", "lamp", "style", replaced])
+    shown = runner.invoke(main, ["gate", "show", "lamp", "style"])
+    assert shown.exit_code == 0, shown.output
+    assert "same promotion" in shown.output
+    assert "action-evidence" not in shown.output
+    assert "Revision:" not in shown.output
+    failed = runner.invoke(main, ["approve", "lamp", "style", revision])
     assert failed.exit_code == 1, failed.output
-    assert "preview-clip did not pass" in failed.output
-    assert "does not match the SHA-256 in scene.json" in failed.output
+    assert "same promotion" in failed.output
+    assert_invalid_preview(channel, bundle, "does not match the SHA-256 in scene.json")
 
     media.write_bytes(original)
     approved = runner.invoke(main, ["approve", "lamp", "style", revision])
@@ -256,6 +272,7 @@ def test_gate_rejects_delayed_audio_with_matching_clip_hash(
     rendered = runner.invoke(main, ["tick", "lamp"])
     assert rendered.exit_code == 0, rendered.output
     bundle = channel / "videos/lamp/artifacts/preview/clip"
+    revision = style_revision(runner)
     subprocess.run(
         [
             "ffmpeg",
@@ -284,10 +301,10 @@ def test_gate_rejects_delayed_audio_with_matching_clip_hash(
     handoff = json.loads(metadata.read_bytes())
     handoff["scene"]["clip_sha256"] = sha256(clip.read_bytes()).hexdigest()
     metadata.write_text(json.dumps(handoff))
-    failed = runner.invoke(main, ["approve", "lamp", "style", style_revision(runner)])
+    failed = runner.invoke(main, ["approve", "lamp", "style", revision])
     assert failed.exit_code == 1, failed.output
-    assert "preview-clip did not pass" in failed.output
-    assert "presentation start" in failed.output
+    assert "same promotion" in failed.output
+    assert_invalid_preview(channel, bundle, "presentation start")
 
 
 @pytest.mark.usefixtures("stub_b3_drawing")
