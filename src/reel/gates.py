@@ -17,6 +17,7 @@ from reel.artifacts import (
     missing_artifacts,
     official_paths,
     open_artifact_nofollow,
+    promoted_hashes,
     snapshot_artifacts,
 )
 from reel.channel import Name, ReelError, Sha256Hex, StagePrerequisiteError
@@ -166,13 +167,15 @@ def gate_text_artifacts(root: Path, review: GateReview, *, full_content: bool = 
     return previews
 
 
-def _revision_artifacts(hashes: dict[str, ArtifactHashes]) -> list[tuple[str, str]]:
-    return sorted((name, digest.check) for name, digest in hashes.items())
+def _revision_artifacts(stage: Stage, hashes: dict[str, ArtifactHashes]) -> list[tuple[str, str]]:
+    return sorted(
+        (name, digest.check) for name, digest in hashes.items() if not stage.produces[name].diagnostic
+    )
 
 
-def approval_output_digest(fingerprint: str | None, hashes: dict[str, ArtifactHashes]) -> str:
+def approval_output_digest(stage: Stage, fingerprint: str | None, hashes: dict[str, ArtifactHashes]) -> str:
     """Bind the approved output to the successful execution that produced it."""
-    return digest_payload([fingerprint, _revision_artifacts(hashes)])
+    return digest_payload([fingerprint, _revision_artifacts(stage, hashes)])
 
 
 def gate_revision_digest(fields: list[object], g1_generation: int) -> str:
@@ -191,7 +194,14 @@ def review_revision(
     *,
     g1_generation: int = 0,
 ) -> str:
-    fields: list[object] = [1, video.name, stage.gate, stage.id, round_number, _revision_artifacts(hashes)]
+    fields: list[object] = [
+        1,
+        video.name,
+        stage.gate,
+        stage.id,
+        round_number,
+        _revision_artifacts(stage, hashes),
+    ]
     if stage.review is not None:
         # Only gates with a reviewer, so existing approvals keep their revision.
         file = reviewed.file if reviewed is not None else None
@@ -253,12 +263,10 @@ def restored_approval_artifacts(
     if missing_artifacts(video, official_paths(stage).values()):
         return None
     hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
-    if len(hashes) != len(produced) or any(
-        produced.get(name) != digest.official for name, digest in hashes.items()
-    ):
+    if promoted_hashes(stage, hashes) != produced:
         return None
     if approval.output is not None:
-        return hashes if approval_output_digest(fingerprint, hashes) == approval.output else None
+        return hashes if approval_output_digest(stage, fingerprint, hashes) == approval.output else None
     # Older active approvals only recorded the full gate revision.
     restored = review_revision(
         video,
@@ -391,8 +399,8 @@ def check_reviewed_artifacts(
         if revision != candidate_revision:
             raise ReelError("Artifacts changed before approval checks. Run reel gate show again.")
         checks.run(stage, candidate, hashes, lock_fd, warn)
-        current_revision, _, _ = inspect_gate(video, stage, record, reviewed)
-        if revision != current_revision:
+        current_revision, _, current_hashes = inspect_gate(video, stage, record, reviewed)
+        if revision != current_revision or hashes != current_hashes:
             raise ReelError("Artifacts changed during approval checks. Run reel gate show again.")
         checks.verify_current_passes(stage, hashes)
         return hashes

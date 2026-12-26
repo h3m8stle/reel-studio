@@ -51,6 +51,25 @@ at or after `inputs.press_ms`. `scene.clip` is relative to the bundle and
 revision includes this metadata, so a changed cue needs review even when it
 rounds to the same frame and leaves the MP4 unchanged.
 
+The style gate also lists `action-evidence`. Open its `report.json` and match
+`video_sha256` to `scene.clip_sha256` before using a finding. Findings give a
+reason, subject, frame and time in milliseconds when known, plus a relative
+PNG path when the matching decoded picture is available. Use these to locate
+the action at approach, contact or release, then watch it with sound at 1×.
+The report checks the hand throughout the reach and release, including the
+four-frame hold after contact. It checks the switch and lamp at the three
+poses and during the hold. The lamp may stay lit after contact; changing
+text or TV noise is not evidence that the hand moved.
+The ground line lets the review distinguish a modest camera translation from
+hand movement. If the reference cannot be located, it reports insufficient
+evidence rather than treating camera motion as proof of action.
+Warnings and insufficient evidence are advisory: they neither change a scene
+nor make a gate decision. A new render replaces the report and its images.
+
+For a video created before this diagnostic was added, add
+`/artifacts/preview/action-evidence` to that video's `.gitignore` before ticking
+with the updated pack. New videos get the rule automatically.
+
 `build` records the renderer source hashes, upstream B3 revision, Python
 and FFmpeg versions, and the Node and Canvas versions used for the render.
 Before reuse, Reel checks Python, FFmpeg and Node versions and reads the

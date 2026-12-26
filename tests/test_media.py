@@ -8,7 +8,7 @@ from shlex import quote
 import pytest
 import yaml
 from click.testing import CliRunner
-from pipeline_helpers import start_video
+from pipeline_helpers import approve_positioning, replacement_positioning, set_max_retries, start_video
 
 from reel.cli import main
 
@@ -73,6 +73,16 @@ def git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
 
 
+def clone_channel(channel, tmp_path, monkeypatch):
+    git(
+        channel, "-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit", "-m", "Save channel"
+    )
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "--", str(channel), str(clone))
+    monkeypatch.chdir(clone)
+    return clone
+
+
 @pytest.mark.parametrize("changed", [False, True])
 @pytest.mark.parametrize("restore_final", [False, True])
 def test_clone_recovers_approved_media(channel, tmp_path, monkeypatch, changed, restore_final):
@@ -94,14 +104,8 @@ def test_clone_recovers_approved_media(channel, tmp_path, monkeypatch, changed, 
     literal_neighbor = channel / "videos/rain/artifacts/voice/voice1.wav"
     literal_neighbor.touch()
     assert "voice1.wav" in git(channel, "status", "--short", "--untracked-files=all")
-    git(
-        channel, "-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit", "-m", "Save channel"
-    )
-
-    clone = tmp_path / "clone"
-    git(tmp_path, "clone", "--", str(channel), str(clone))
+    clone = clone_channel(channel, tmp_path, monkeypatch)
     assert not (clone / voice).exists()
-    monkeypatch.chdir(clone)
     status = invoke(runner, "status", "rain")
     assert "voice-review (voice): missing" in status
     assert "Missing artifacts: artifacts/finish/final.mp4." in status
@@ -124,6 +128,207 @@ def test_clone_recovers_approved_media(channel, tmp_path, monkeypatch, changed, 
     assert "final-review (finish): approved" in invoke(runner, "status", "rain")
     assert (clone / script).read_bytes() == (channel / script).read_bytes()
     assert finish_log.exists() == (changed or not restore_final)
+
+
+def configure_preview(channel, *, diagnostic=True):
+    manifest = configure_media(channel)
+    pack = yaml.safe_load(manifest.read_text())
+    stage = pack["pipelines"]["text"]["stages"][-1]
+    evidence = {"path": "evidence", "media": True}
+    if diagnostic:
+        evidence["diagnostic"] = True
+    stage["produces"]["report"] = evidence
+    stage["command"][-1] = (
+        'printf "%s" "${TEST_CLIP:-original}" > "$REEL_STAGING/final.mp4"\n'
+        'if [ "$TEST_REPORT" != missing ]; then\n'
+        '  mkdir "$REEL_STAGING/evidence"\n'
+        '  printf "%s" "$TEST_REPORT" > "$REEL_STAGING/evidence/report.json"\n'
+        "fi"
+    )
+    manifest.write_text(yaml.safe_dump(pack))
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "clip", "retained"),
+    [(True, "original", True), (True, "changed", False), (False, "original", False)],
+)
+def test_tick_reviews_regenerated_clip_not_diagnostics(
+    channel, tmp_path, monkeypatch, diagnostic, clip, retained
+):
+    configure_preview(channel, diagnostic=diagnostic)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    invoke(runner, "tick", "rain")
+    approve(runner, "voice-review")
+    monkeypatch.setenv("TEST_REPORT", "insufficient")
+    invoke(runner, "tick", "rain")
+    assert "artifacts/finish/evidence" in invoke(runner, "gate", "show", "rain")
+    approve(runner, "final-review")
+    report = channel / "videos/rain/artifacts/finish/evidence/report.json"
+    shutil.rmtree(report.parent)
+    assert "final-review (finish): missing" in invoke(runner, "status", "rain")
+    monkeypatch.setenv("TEST_REPORT", "clear")
+    monkeypatch.setenv("TEST_CLIP", clip)
+    output = invoke(runner, "tick", "rain")
+    assert report.read_text() == "clear"
+    assert ("is complete" if retained else "Waiting for gate 'final-review'") in output
+    if clip == "changed":
+        # Restoring just the old clip must not bless the new clip's evidence.
+        (report.parent.parent / "final.mp4").write_text("original")
+        assert "Waiting for gate 'final-review'" in invoke(runner, "tick", "rain")
+        assert "same promotion" in invoke(runner, "gate", "show", "rain")
+
+
+def test_first_diagnostic_opt_in_reopens_legacy_approval(channel, tmp_path):
+    configure_preview(channel, diagnostic=False)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    for gate in ("voice-review", "final-review"):
+        invoke(runner, "tick", "rain")
+        approve(runner, gate)
+    assert "is complete" in invoke(runner, "tick", "rain")
+    manifest = channel / "packs/demo/pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    pack["pipelines"]["text"]["stages"][-1]["produces"]["report"]["diagnostic"] = True
+    manifest.write_text(yaml.safe_dump(pack))
+    assert "Waiting for gate 'final-review'" in invoke(runner, "tick", "rain")
+    approve(runner, "final-review")
+    assert "is complete" in invoke(runner, "tick", "rain")
+
+
+@pytest.mark.parametrize(
+    ("clip", "new_producer", "tamper"),
+    [
+        ("original", False, False),
+        ("original", True, False),
+        ("changed", False, False),
+        ("changed", True, False),
+        ("original", True, True),
+    ],
+)
+def test_checkout_recovers_only_the_approved_clip_with_new_evidence(
+    channel, tmp_path, monkeypatch, clip, new_producer, tamper
+):
+    configure_preview(channel)
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    monkeypatch.setenv("TEST_REPORT", "insufficient")
+    for gate in ("voice-review", "final-review"):
+        invoke(runner, "tick", "rain")
+        approve(runner, gate)
+    git(channel, "add", "--all")
+    clone = clone_channel(channel, tmp_path, monkeypatch)
+    output = clone / "videos/rain/artifacts/finish"
+    assert not output.exists()
+    if new_producer:
+        manifest = clone / "packs/demo/pack.yaml"
+        pack = yaml.safe_load(manifest.read_text())
+        pack["pipelines"]["text"]["stages"][-1]["command"][-1] += "\n# report generator v2"
+        manifest.write_text(yaml.safe_dump(pack))
+    monkeypatch.setenv("TEST_REPORT", "clear")
+    monkeypatch.setenv("TEST_CLIP", clip)
+    resumed = invoke(runner, "tick", "rain")
+    assert ("is complete" if clip == "original" else "Waiting for gate 'final-review'") in resumed
+    assert (output / "evidence/report.json").read_text() == "clear"
+
+    # Archive the approval after a failed repair. Only the exact approved product
+    # can recover the producer; the reopened gate still requires a new decision.
+    media = output / "final.mp4"
+    media.unlink()
+    monkeypatch.setenv("TEST_REPORT", "missing")
+    failed = runner.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "retries exhausted" in failed.output
+    revision = approve_positioning(clone, runner, replacement_positioning(clone))
+    invoke(runner, "g1", "switch", "rain", revision, "--return-to", "final-review")
+    media.write_text(clip)
+    if tamper:
+        (output / "evidence/report.json").write_text("unverified")
+    restored = runner.invoke(main, ["tick", "rain"])
+    if clip == "original" and not tamper:
+        assert restored.exit_code == 0, restored.output
+        assert "Waiting for gate 'final-review'" in restored.output
+    else:
+        assert restored.exit_code == 1, restored.output
+        assert "retries exhausted" in restored.output
+
+
+@pytest.mark.parametrize("artifact", ["final.mp4", "evidence/report.json"])
+@pytest.mark.parametrize("approved", [False, True])
+def test_mixed_promotion_requires_rejection_before_regeneration(
+    channel, tmp_path, monkeypatch, artifact, approved
+):
+    configure_preview(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    invoke(runner, "tick", "rain")
+    approve(runner, "voice-review")
+    invoke(runner, "tick", "rain")
+    if approved:
+        approve(runner, "final-review")
+    output = channel / "videos/rain/artifacts/finish"
+    (output / artifact).write_text("edited")
+    listing = invoke(runner, "gate", "show", "rain")
+    for inspection in (listing, invoke(runner, "status", "rain")):
+        assert "final-review (finish): waiting" in inspection
+        assert "same promotion" in inspection
+        assert "report: " not in inspection
+    revision = listing.split("Revision: ", 1)[1].splitlines()[0]
+    result = runner.invoke(main, ["approve", "rain", "final-review", revision])
+    assert result.exit_code == 1, result.output
+    assert "nothing to approve" in result.output
+    invoke(runner, "reject", "rain", "final-review", revision, "--note", "Regenerate the pair.")
+    monkeypatch.setenv("TEST_REPORT", "regenerated")
+    assert "Waiting for gate 'final-review'" in invoke(runner, "tick", "rain")
+    assert (output / "final.mp4").read_text() == "original"
+    assert (output / "evidence/report.json").read_text() == "regenerated"
+    assert "artifacts/finish/evidence" in invoke(runner, "gate", "show", "rain")
+    approve(runner, "final-review")
+    assert "is complete" in invoke(runner, "tick", "rain")
+
+
+@pytest.mark.parametrize("tamper", ["content", "mode", "missing"])
+def test_diagnostic_integrity_is_required_even_after_approval(channel, tmp_path, monkeypatch, tamper):
+    configure_preview(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    invoke(runner, "tick", "rain")
+    approve(runner, "voice-review")
+    monkeypatch.setenv("TEST_REPORT", "clear")
+    invoke(runner, "tick", "rain")
+    approve(runner, "final-review")
+    output = channel / "videos/rain/artifacts/finish"
+    report = output / "evidence/report.json"
+    if tamper == "missing":
+        shutil.rmtree(report.parent)
+        monkeypatch.setenv("TEST_REPORT", "missing")
+        monkeypatch.setenv("TEST_CLIP", "replacement")
+    elif tamper == "mode":
+        report.chmod(0o755)
+    else:
+        report.write_text("edited")
+    result = runner.invoke(main, ["tick", "rain"])
+    if tamper == "missing":
+        assert result.exit_code == 1, result.output
+        assert "evidence" in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert "Waiting for gate 'final-review'" in result.output
+        assert "same promotion" in invoke(runner, "gate", "show", "rain")
+    assert (output / "final.mp4").read_text() == "original"
+    assert "final-review (finish): approved" not in invoke(runner, "status", "rain")
+
+
+def test_check_rejects_diagnostics_without_a_reviewed_product(channel):
+    configure_preview(channel)
+    manifest = channel / "packs/demo/pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    pack["pipelines"]["text"]["stages"][-1]["produces"]["final"]["diagnostic"] = True
+    manifest.write_text(yaml.safe_dump(pack))
+    result = CliRunner().invoke(main, ["check"])
+    assert result.exit_code == 1
+    assert "non-diagnostic media output" in result.output
 
 
 def test_check_rejects_mixed_media_and_text_outputs(channel):

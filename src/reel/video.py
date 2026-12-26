@@ -38,6 +38,7 @@ from reel.artifacts import (
     inspect_artifacts,
     missing_artifacts,
     official_paths,
+    promoted_hashes,
     require_no_symlink,
     snapshot_artifacts,
 )
@@ -92,6 +93,7 @@ from reel.gates import (
     approval_output_digest,
     check_reviewed_artifacts,
     collection_revision,
+    empty_revision,
     foreach_gate,
     inspect_gate,
     item_review_digest,
@@ -679,13 +681,21 @@ def hold_pack_video_locks(root: Path, pack: str) -> Iterator[None]:
                 close(fd)
 
 
-def _storyboard_outputs_match(video: Path, stage: Stage, progress: StageState) -> bool:
+def _product_paths(stage: Stage, review: GateReview) -> dict[str, Path]:
+    return {name: path for name, path in review.paths.items() if not stage.produces[name].diagnostic}
+
+
+def _storyboard_is_current(video: Path, stage: Stage, progress: StageState) -> bool:
     if progress.status != "complete":
         return False
+    # A mixed diagnostic pair needs a rejection decision, not automatic recollection.
+    # Let stage_gate_review inspect the pair while the producer fingerprint is current.
+    if stage.has_diagnostics:
+        return True
     if missing_artifacts(video, official_paths(stage).values()):
         return False
     hashes = inspect_artifacts(Promotion(video, stage.id).destination, stage.produces)
-    return progress.artifacts == {name: artifact.official for name, artifact in hashes.items()}
+    return progress.artifacts == promoted_hashes(stage, hashes)
 
 
 def stage_gate_review(
@@ -713,7 +723,7 @@ def stage_gate_review(
         if later.id not in stage.review_chain
     )
     if storyboard:
-        current = current and _storyboard_outputs_match(video, stage, state.stages[stage.id])
+        current = current and _storyboard_is_current(video, stage, state.stages[stage.id])
     reviewed = recorded_review(state, stage)
     record = gate_record(state, stage)
     media_current = False
@@ -748,10 +758,11 @@ def stage_gate_review(
         approval_block = (
             f"The cap of agent runs was reached before stage {stage.id!r} made anything to review"
         )
+    gate = state.gates.get(stage.gate, GateState())
     review = review_gate(
         video,
         stage,
-        state.gates.get(stage.gate, GateState()),
+        gate,
         complete=retained or (state.stages[stage.id].status == "complete" and review_clear),
         reachable=reachable,
         downstream_started=downstream_started,
@@ -759,13 +770,31 @@ def stage_gate_review(
         reviewed=reviewed,
         approval_block=approval_block,
     )
+    if review.status == "upcoming" and stage.has_diagnostics:
+        # No verified promotion is available for this producer yet.
+        return replace(review, paths=_product_paths(stage, review))
+    if review.artifact_hashes and stage.has_diagnostics:
+        promoted = state.stages[stage.id].artifacts
+        for name, digest in promoted_hashes(stage, review.artifact_hashes).items():
+            if digest == promoted.get(name):
+                continue
+            # A mixed pair has no approvable artifact revision. Rejecting it starts a fresh run.
+            return replace(
+                review,
+                status="waiting" if reachable else "upcoming",
+                paths=_product_paths(stage, review),
+                revision=empty_revision(video, stage, gate.review_round, reviewed, gate.g1_generation)
+                if reachable
+                else None,
+                error=f"{review.paths[name]} changed. Media and diagnostics need the same promotion. "
+                "Restore it or reject the gate with a note and run reel tick to regenerate the pair.",
+                nothing_to_approve=True,
+                artifact_hashes={},
+            )
     if (
         storyboard
         and review.revision is not None
-        and (
-            {name: hashes.official for name, hashes in review.artifact_hashes.items()}
-            != state.stages[stage.id].artifacts
-        )
+        and promoted_hashes(stage, review.artifact_hashes) != state.stages[stage.id].artifacts
     ):
         return replace(review, status="upcoming", revision=None, artifact_hashes={})
     if (
@@ -1688,7 +1717,7 @@ def run_foreach(
         guard = ArtifactGuard(video, stage.id)
         scoped_checks = replace(checks, scope=f"{stage.id}[{item}]:")
         try:
-            attempt.artifacts = run_stage(
+            promoted = run_stage(
                 root,
                 pipeline.pack_dir,
                 stage,
@@ -1704,6 +1733,7 @@ def run_foreach(
                 warn=warn,
                 defects=defects,
             )
+            attempt.artifacts = promoted_hashes(stage, promoted)
         except CommandCleanupError as error:
             progress.status = "failed"
             _record_command_cleanup_failure(video, state, attempt, error)
@@ -2512,7 +2542,10 @@ def decide_gate(
 
         stage = next(stage for stage in pipeline.stages if stage.id == review.stage)
         drawing = storyboard_draw_stage(stage, pipeline.stages)
-        if item is not None or (drawing is not None and note is not None):
+        if drawing is not None and review.nothing_to_approve:
+            if item is not None:
+                raise ReelError("Reject the mismatched storyboard without --item to regenerate the pair.")
+        elif item is not None or (drawing is not None and note is not None):
             if item is None or drawing is None or note is None:
                 raise ReelError("Reject a storyboard with --item 'draw[scene-id]' and a note.")
             _reject_storyboard_item(video, state, stage, drawing, gate, revision, item, note)
@@ -2565,6 +2598,9 @@ def decide_gate(
                     warn,
                     reviewed=recorded_review(state, stage),
                 )
+                produced = promoted_hashes(stage, hashes)
+                if stage.has_diagnostics and produced != progress.artifacts:
+                    raise ReelError("The media and diagnostics must come from the same promotion.")
                 current_settings = VideoSettings.read(video / "video.yaml")
                 current = video_pipeline(root, current_settings, state, validate_checks=False)
                 if (
@@ -2585,11 +2621,11 @@ def decide_gate(
                 record.error_revision = artifact_revision
                 state.save(video)
                 raise
-            progress.artifacts = {name: digest.official for name, digest in hashes.items()}
+            progress.artifacts = produced
             if drawing is not None and record.approved_revision != revision:
                 record.archive_approval()
             record.approved_revision = revision
-            record.approved_output = approval_output_digest(progress.fingerprint, hashes)
+            record.approved_output = approval_output_digest(stage, progress.fingerprint, hashes)
             record.error = None
             record.error_revision = None
             reset_review_attempts(state, stage, rerun=False)
@@ -3133,7 +3169,7 @@ def run_pipeline_pass(
         inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
         current = progress.fingerprint == inputs.fingerprint
         if current and drawing is not None:
-            current = _storyboard_outputs_match(video, stage, progress)
+            current = _storyboard_is_current(video, stage, progress)
         # The maker and review stage of a cross-review share the maker's gate cycle.
         maker = reviewed_stage(pipeline, index)
         cycle_stage = maker if maker is not None else (stage if stage.review is not None else None)
@@ -3165,7 +3201,7 @@ def run_pipeline_pass(
                     progress.failures = 0
                     progress.error = None
                     progress.attempt_fingerprint = None
-                    progress.artifacts = {name: artifact.official for name, artifact in hashes.items()}
+                    progress.artifacts = promoted_hashes(stage, hashes)
                     state.save(video)
                     if review.status != "approved" and review_clear:
                         review = stage_gate_review(video, pipeline, state, index, current=current)
@@ -3315,7 +3351,7 @@ def run_pipeline_pass(
             state.save(video)
             gate = state.gates.get(stage.gate) if stage.gate is not None else None
             try:
-                progress.artifacts = run_stage(
+                promoted = run_stage(
                     root,
                     pipeline.pack_dir,
                     stage,
@@ -3358,6 +3394,14 @@ def run_pipeline_pass(
                     state.save(video)
                 limit = " — retries exhausted" if exhausted else ""
                 raise ReelError(f"Stage {stage.id!r} failed{limit}: {error}") from error
+            progress.artifacts = promoted_hashes(stage, promoted)
+            if stage.has_diagnostics and gate is not None and gate.approved_revision is not None:
+                # Bind recovery to this checked promotion, never to files observed during inspection.
+                revision = review_revision(
+                    video, stage, gate.review_round, promoted, g1_generation=gate.g1_generation
+                )
+                if revision == gate.approved_revision:
+                    gate.approved_output = approval_output_digest(stage, inputs.fingerprint, promoted)
             progress.status = "complete"
             if video_repair is not None:
                 video_repair.record.repair_promoted = True
@@ -3754,7 +3798,7 @@ def run_stage(
     defects: tuple[Defect, ...] = (),
     review_task: ReviewerRun | None = None,
     before_promotion: Callable[[], None] | None = None,
-) -> dict[str, str]:
+) -> dict[str, ArtifactHashes]:
     """Run a stage in staging and promote its outputs once they pass checks.
 
     `defects` are the blocking defects a review sends back to this stage, and
@@ -3976,4 +4020,4 @@ def run_stage(
         if before_promotion is not None:
             before_promotion()
         promotion.install(candidate)
-        return {name: artifact.official for name, artifact in hashes.items()}
+        return hashes

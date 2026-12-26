@@ -82,9 +82,13 @@ def stage_fingerprint(
             continue
         hashes = artifact_hashes(path)
         artifacts[name] = [hashes.kind, hashes.official]
-    # A legacy artifact had no media field. Keep the fingerprints of text stages.
-    text_fields = {name: {"media"} for name, artifact in stage.produces.items() if not artifact.media}
-    declaration = stage.model_dump(mode="json", exclude={"produces": text_fields})
+    # Keep legacy fingerprints when optional artifact flags are off.
+    declaration = stage.model_dump(mode="json")
+    for output in declaration["produces"].values():
+        if not output["media"]:
+            del output["media"]
+        if not output["diagnostic"]:
+            del output["diagnostic"]
     # Naming a reviewer does not change what a stage makes (ADR-0017), and stages
     # without a rubric keep the fingerprints they had before review stages existed.
     declaration.pop("review", None)
