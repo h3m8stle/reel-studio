@@ -4,14 +4,15 @@ pipelines:
       - id: preview
         executor: command
         command: [python3, -B, preview.py]
-        uses: [preview.py, draw.mjs, b3-graphics.mjs, runtime_identity.py]
+        uses: [preview.py, draw.mjs, b3-graphics.mjs, runtime_identity.py, action_review.py]
         needs: [brief]
         gate: style
         produces:
           preview: {path: clip, media: true}
+          action-evidence: {path: action-evidence, media: true, diagnostic: true}
 checks:
   preview-clip:
     artifact: preview
     command: [python3, -B, preview.py, check]
-    uses: [preview.py, runtime_identity.py]
+    uses: [preview.py, runtime_identity.py, action_review.py]
     blocking: true

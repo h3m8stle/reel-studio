@@ -203,6 +203,7 @@ class ChannelSettings(Config):
 class Artifact(StrictModel):
     path: str
     media: bool = False
+    diagnostic: bool = False
 
 
 class Foreach(StrictModel):
@@ -236,6 +237,10 @@ class StageDefinition(StrictModel):
     @property
     def produces_media(self) -> bool:
         return all(artifact.media for artifact in self.produces.values())
+
+    @property
+    def has_diagnostics(self) -> bool:
+        return any(artifact.diagnostic for artifact in self.produces.values())
 
 
 class CommandStage(StageDefinition):
@@ -521,6 +526,20 @@ class Pipeline(StrictModel):
                     raise ReelError(f"Agent stage {stage.id!r} cannot produce media artifacts.")
                 if not stage.produces_media:
                     raise ReelError(f"Stage {stage.id!r} must produce only media or only text artifacts.")
+
+            if stage.has_diagnostics:
+                if (
+                    not stage.produces_media
+                    or stage.gate is None
+                    or stage.foreach is not None
+                    or stage.review is not None
+                    or stage.gate == "g3"
+                    or all(artifact.diagnostic for artifact in stage.produces.values())
+                ):
+                    raise ReelError(
+                        f"Stage {stage.id!r} needs a non-diagnostic media output and a direct, "
+                        "non-G3 stage gate to declare diagnostics."
+                    )
 
             output_paths: list[Path] = []
             for name, artifact in stage.produces.items():

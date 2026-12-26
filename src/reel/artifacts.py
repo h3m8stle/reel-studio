@@ -113,6 +113,14 @@ def inspect_artifacts(directory: Path, artifacts: dict[str, Artifact]) -> dict[s
     return hashes
 
 
+def promoted_hashes(stage: Stage, hashes: dict[str, ArtifactHashes]) -> dict[str, str]:
+    # Diagnostics lack a gate revision to protect their type, path and permissions.
+    return {
+        name: value.check if stage.produces[name].diagnostic else value.official
+        for name, value in hashes.items()
+    }
+
+
 def verify_staged_artifacts(
     directory: Path, artifacts: dict[str, Artifact], expected: dict[str, ArtifactHashes]
 ) -> None:
