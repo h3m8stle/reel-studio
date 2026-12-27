@@ -9,6 +9,7 @@ recover from an interruption, because the agent can reach it too.
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from errno import ELOOP, ENOTDIR
 from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, fdopen, fstat, listdir
 from os import open as open_fd
 from pathlib import Path
@@ -167,7 +168,15 @@ def changed_official_artifacts(
 def read_copy(path: Path, *, root: Path | None = None) -> ArtifactCopy:
     """Pin each directory while reading its children; never follow a replacement link."""
     root = root if root is not None else path.parent
-    return _read_descriptor(open_artifact_nofollow(root, path.relative_to(root)), path.name)
+    try:
+        return _read_descriptor(open_artifact_nofollow(root, path.relative_to(root)), path.name)
+    except OSError as error:
+        # O_DIRECTORY | O_NOFOLLOW can report ENOTDIR for a linked parent.
+        if error.errno not in (ELOOP, ENOTDIR):
+            raise
+        raise ReelError(
+            f"Cannot copy {path.name!r}: invalid directory or symbolic link at {error.filename!r}."
+        ) from error
 
 
 def _read_descriptor(fd: int, name: str) -> ArtifactCopy:

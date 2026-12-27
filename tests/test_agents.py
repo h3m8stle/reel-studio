@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sys
 from hashlib import sha256
@@ -14,6 +15,7 @@ from pipeline_helpers import (
     start_video,
 )
 
+from reel import artifacts
 from reel.agents import AGENT_ADAPTERS
 from reel.channel import ReelError
 from reel.cli import main
@@ -448,6 +450,23 @@ def test_check_rejects_invalid_agent_stages(agent_pack, tmp_path, change, messag
         created = runner.invoke(main, ["new", "rain", "--pipeline", "demo.text", "--brief", str(brief)])
         assert created.exit_code == 1, created.output
         assert message in created.output
+
+
+def test_check_requires_a_regular_prompt_at_open_time(agent_pack, monkeypatch):
+    prompt = agent_pack / "write.md"
+
+    def replace_before_open(path, flags, **kwargs):
+        if path == prompt.name:
+            prompt.unlink()
+            prompt.mkdir()
+        return os.open(path, flags, **kwargs)
+
+    monkeypatch.setattr(artifacts, "open_fd", replace_before_open)
+    checked = CliRunner().invoke(main, ["check"])
+    assert checked.exit_code == 1, checked.output
+    assert isinstance(checked.exception, SystemExit), checked.exception
+    assert "Error: Pipeline demo.text:" in checked.output
+    assert "prompt 'write.md' must be a regular file" in checked.output
 
 
 @pytest.mark.parametrize("problem", ["unpinned", "wrong-hash"])

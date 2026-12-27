@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from errno import ENOENT
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
@@ -457,12 +458,25 @@ def test_omp_rejects_invalid_subscription_model(channel, review_pack, model, mes
     assert message in checked.output
 
 
-@pytest.mark.parametrize("change", ["source-parent", "source-edit", "staged-root", "staged-child", "binary"])
+@pytest.mark.parametrize(
+    ("change", "diagnostic"),
+    [
+        ("source-parent", "Cannot copy 'notes.md': invalid directory or symbolic link"),
+        ("source-child", "Cannot copy 'script.md': invalid directory or symbolic link at 'nested.md'"),
+        ("source-missing", os.strerror(ENOENT)),
+        ("source-edit", "Review evidence changed while staging"),
+        ("staged-root", "Staged artifact contains a symbolic link: script.md"),
+        ("staged-child", "Staged artifact contains a symbolic link: nested.md"),
+        ("binary", "OMP requires UTF-8 text evidence: notes.md"),
+    ],
+)
 def test_omp_never_dispatches_changed_or_non_text_evidence(
-    tmp_path, channel, omp_review, review_pack, monkeypatch, change
+    tmp_path, channel, omp_review, review_pack, monkeypatch, change, diagnostic
 ):
     marker = tmp_path / "dispatched"
-    install_omp(tmp_path, f"open({str(marker)!r}, 'w').close()")
+    cli = tmp_path / "omp"
+    cli.write_text(f"#!{sys.executable}\nopen({str(marker)!r}, 'w').close()\n")
+    cli.chmod(0o755)
     reference = review_pack / "reference"
     reference.mkdir()
     (reference / "notes.md").write_bytes(b"\xff" if change == "binary" else b"Notes")
@@ -477,11 +491,19 @@ def test_omp_never_dispatches_changed_or_non_text_evidence(
 
     def change_during_copy(path, mode, **kwargs):
         original_chmod(path, mode, **kwargs)
+        if change == "source-child" and path.parts[-3:] == ("inputs", "brief", "brief.md"):
+            # After fingerprinting but before the reviewer snapshots the next source.
+            source = channel / "videos/rain/artifacts/write/script.md"
+            source.unlink()
+            source.mkdir()
+            (source / "nested.md").symlink_to(other / "notes.md")
         if path.parts[-3:] != ("inputs", "script", "script.md"):
             return
         if change == "source-parent":
             reference.rename(review_pack / "saved")
             reference.symlink_to(other, target_is_directory=True)
+        elif change == "source-missing":
+            (reference / "notes.md").unlink()
         elif change == "source-edit":
             (reference / "notes.md").write_text("Changed during review")
         elif change == "staged-root":
@@ -495,12 +517,11 @@ def test_omp_never_dispatches_changed_or_non_text_evidence(
     monkeypatch.setattr(Path, "chmod", change_during_copy)
     failed = omp_review.invoke(main, ["tick", "rain"])
     assert failed.exit_code == 1, failed.output
+    assert isinstance(failed.exception, SystemExit), failed.exception
+    assert "Error: Stage 'check-script' failed" in failed.output
+    assert diagnostic in failed.output
     assert not marker.exists()
     assert not (channel / "videos/rain/artifacts/check-script").exists()
-    if change == "binary":
-        assert "OMP requires UTF-8 text evidence" in failed.output
-    if change == "source-edit":
-        assert "Review evidence changed" in failed.output
 
 
 def test_omp_carries_inline_defects_after_a_repair(tmp_path, omp_review, adapter):

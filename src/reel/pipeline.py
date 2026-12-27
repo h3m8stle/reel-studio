@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from hashlib import file_digest, sha256
 from json import dumps
-from os import fdopen, fstat
+from os import close, fdopen, fstat
 from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Annotated, Literal, Self
@@ -810,11 +810,16 @@ def read_agent_prompt(pack_dir: Path, stage: AgentStage) -> str:
 
     root = pack_dir.resolve()
     path = resolve_used_file(pack_dir, f"Stage {stage.id!r} prompt", stage.prompt)
+    fd = open_artifact_nofollow(root, path.relative_to(root))
     try:
-        with fdopen(open_artifact_nofollow(root, path.relative_to(root)), "rb") as stream:
+        if not S_ISREG(fstat(fd).st_mode):
+            raise ReelError(f"Stage {stage.id!r} prompt {stage.prompt!r} must be a regular file.")
+        with fdopen(fd, "rb", closefd=False) as stream:
             return stream.read().decode("utf-8")
     except UnicodeDecodeError as error:
         raise ReelError(f"Stage {stage.id!r} prompt {stage.prompt!r} must be UTF-8.") from error
+    finally:
+        close(fd)
 
 
 def load_pack(pack_dir: Path) -> Pack:
