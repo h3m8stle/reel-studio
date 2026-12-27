@@ -147,6 +147,32 @@ cp take.wav "$REEL_RECORDINGS/$digest.wav"
 echo "$digest"
 ```
 
+**Optional: generate a take with ElevenLabs.** Run this from the channel root
+after the owner approves the exact G2 revision. The installed `science-shorts`
+pack must contain `elevenlabs_take.py`. Use a voice and content you are
+authorized to use and check [ElevenLabs' terms for generated content](https://help.elevenlabs.io/hc/en-us/articles/13313564601361-Can-I-publish-the-content-I-generate-on-the-platform)
+and your plan's charges before opting in. Supply `ELEVENLABS_API_KEY` through
+your environment, not on the command line or in a channel file.
+
+```sh
+python3 packs/science-shorts/elevenlabs_take.py cold-glass \
+  --revision '<approved G2 revision>' --voice-id '<voice ID>' --model-id '<TTS model ID>'
+```
+
+The command sends only spoken narration (no claim markers or sources) to the
+[official speech endpoint](https://elevenlabs.io/docs/api-reference/text-to-speech/convert).
+It uses FFmpeg to make PCM WAV: nonempty and at most 90 seconds for a Short,
+150–209 seconds for a Long. Listen against the approved script before using
+the printed `recording_sha256` below. The command does not edit the video,
+approve a gate, or run a stage; `reel tick` never calls ElevenLabs.
+
+Keep `$REEL_RECORDINGS/.elevenlabs` with your takes. The same approved script,
+revision, voice, and model reuse the verified WAV without the API key or a new
+charge. Restore changed or missing cached files from backup rather than
+deleting the receipt. A failed or interrupted request is not automatically
+retried and may already have been charged; check your usage before rerunning
+it. Self-recorded takes still use the same intake.
+
 In `videos/cold-glass/video.yaml`, keep the pipeline and set these parameters
 under a single `params` key. Use the printed lowercase digest. Never overwrite a
 take in place: copy a new recording under its own digest and update the parameter.
