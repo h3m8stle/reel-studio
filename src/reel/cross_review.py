@@ -723,6 +723,7 @@ def defects_json(defects: Iterable[Defect]) -> str:
 class ReviewerInputs:
     artifacts: dict[str, Path]
     used_files: dict[str, Path]
+    inline_files: dict[Path, ArtifactCopy] | None
 
 
 def reject_logs_and_blockers(name: str, copy: ArtifactCopy, entry: str) -> None:
@@ -735,12 +736,20 @@ def reject_logs_and_blockers(name: str, copy: ArtifactCopy, entry: str) -> None:
 
 
 def copy_reviewer_inputs(
-    scratch: Path, artifacts: dict[str, Path], used_files: dict[str, Path], *, read_only: tuple[str, ...] = ()
+    scratch: Path,
+    artifacts: dict[str, Path],
+    used_files: dict[str, Path],
+    *,
+    video: Path,
+    pack_dir: Path,
+    inline: bool,
+    read_only: tuple[str, ...] = (),
 ) -> ReviewerInputs:
     """Copy inputs under `scratch/inputs/<artifact>/` and pack files under `scratch/pack/`."""
+    contents: dict[Path, ArtifactCopy] | None = {} if inline else None
     copied_artifacts = {}
     for name, source in artifacts.items():
-        copy = read_copy(source)
+        copy = read_copy(source, root=video)
         reject_logs_and_blockers(name, copy, source.name)
         target = scratch / "inputs" / name / source.name
         target.parent.mkdir(parents=True)
@@ -749,13 +758,18 @@ def copy_reviewer_inputs(
             for path in (target, *target.rglob("*")):
                 path.chmod(path.stat().st_mode & ~0o222)
         copied_artifacts[name] = target
+        if contents is not None:
+            contents[target] = copy
     copied_files = {}
     for name, source in used_files.items():
         target = scratch / "pack" / relative_path(name)
         target.parent.mkdir(parents=True, exist_ok=True)
-        write_copy(read_copy(source), target)
+        copy = read_copy(source, root=pack_dir)
+        write_copy(copy, target)
+        if contents is not None:
+            contents[target] = copy
         copied_files[name] = target
-    return ReviewerInputs(copied_artifacts, copied_files)
+    return ReviewerInputs(copied_artifacts, copied_files, contents)
 
 
 type ReviewVerdict = Literal["clear", "blocking", "escalated", "not_reviewed", "frozen"]

@@ -9,13 +9,21 @@ recover from an interruption, because the agent can reach it too.
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, fdopen, fstat, listdir
+from os import open as open_fd
 from pathlib import Path
-from stat import S_IMODE
+from stat import S_IMODE, S_ISDIR, S_ISREG
 from tempfile import mkdtemp
 
 from pydantic import ValidationError
 
-from reel.artifacts import artifact_hashes, discard_artifacts, official_paths, require_no_symlink
+from reel.artifacts import (
+    artifact_hashes,
+    discard_artifacts,
+    official_paths,
+    open_artifact_nofollow,
+    require_no_symlink,
+)
 from reel.channel import NAME_ADAPTER, ReelError
 from reel.pipeline import ResolvedPipeline, Stage, StrictModel, relative_path
 from reel.storage import write_atomically
@@ -156,13 +164,28 @@ def changed_official_artifacts(
     return tuple(sorted(unreadable.union(changed_artifacts(before, after))))
 
 
-def read_copy(path: Path) -> ArtifactCopy:
-    if path.is_symlink():
-        raise ReelError(f"Artifact contains a symbolic link: {path.name}")
-    mode = S_IMODE(path.stat().st_mode)
-    if path.is_dir():
-        return DirectoryCopy({child.name: read_copy(child) for child in sorted(path.iterdir())}, mode)
-    return FileCopy(path.read_bytes(), mode)
+def read_copy(path: Path, *, root: Path | None = None) -> ArtifactCopy:
+    """Pin each directory while reading its children; never follow a replacement link."""
+    root = root if root is not None else path.parent
+    return _read_descriptor(open_artifact_nofollow(root, path.relative_to(root)), path.name)
+
+
+def _read_descriptor(fd: int, name: str) -> ArtifactCopy:
+    try:
+        info = fstat(fd)
+        mode = S_IMODE(info.st_mode)
+        if S_ISDIR(info.st_mode):
+            entries = {}
+            for child in sorted(listdir(fd)):
+                child_fd = open_fd(child, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=fd)
+                entries[child] = _read_descriptor(child_fd, child)
+            return DirectoryCopy(entries, mode)
+        if not S_ISREG(info.st_mode):
+            raise ReelError(f"Artifact must be a regular file or directory: {name}")
+        with fdopen(fd, "rb", closefd=False) as stream:
+            return FileCopy(stream.read(), mode)
+    finally:
+        close(fd)
 
 
 def write_copy(copy: ArtifactCopy, target: Path) -> None:

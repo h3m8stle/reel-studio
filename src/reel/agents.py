@@ -11,6 +11,7 @@ from typing import Protocol, TextIO
 
 from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
 from reel.fingerprint import VideoParam
+from reel.integrity import ArtifactCopy, FileCopy
 from reel.pipeline import BLOCKED_FILENAME, REVIEW_FILENAME, AgentStage
 from reel.stage_environment import IN_STAGE_ENV
 
@@ -348,26 +349,23 @@ class ReviewTask:
     """What a review stage needs beyond an ordinary agent stage."""
 
     target: str
-    previous_defects: Path | None
+    previous_defects: Path | list[dict[str, str]] | None
     # The owner's rejection note of this gate cycle, which outranks the rubric.
     owner_note: str | None = None
     video_targets: dict[str, tuple[str, ...] | None] | None = None
     visual_meaning: bool = False
     reviewed_artifacts: tuple[str, ...] = ()
+    inline_files: dict[Path, ArtifactCopy] | None = None
 
 
-def _review_text(path: Path) -> str | dict[str, str]:
-    """Inline only the reviewer's staged copies, preserving directory member names."""
-    try:
-        if path.is_dir():
-            return {
-                item.relative_to(path).as_posix(): item.read_bytes().decode("utf-8")
-                for item in sorted(path.rglob("*"))
-                if item.is_file()
-            }
-        return path.read_bytes().decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ReelError(f"OMP requires UTF-8 text evidence: {path.name}") from error
+def _review_text(copy: ArtifactCopy, name: str) -> object:
+    """Serialize the same bytes that went into staging, never reopen a mutable path."""
+    if isinstance(copy, FileCopy):
+        try:
+            return copy.data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ReelError(f"OMP requires UTF-8 text evidence: {name}") from error
+    return {child: _review_text(entry, child) for child, entry in copy.entries.items()}
 
 
 def agent_prompt(
@@ -385,11 +383,16 @@ def agent_prompt(
     collections: dict[str, str] | None = None,
     dependencies: Mapping[str, Path] | None = None,
 ) -> str:
-    inline = stage.agent == "omp"
+    inline_files = review_task.inline_files if review_task is not None else None
+    inline = inline_files is not None
+
+    def evidence(path: Path) -> object:
+        return _review_text(inline_files[path], path.name) if inline_files is not None else str(path)
+
     context: dict[str, object] = {
         "stage": stage.id,
-        "inputs": {name: _review_text(path) if inline else str(path) for name, path in inputs.items()},
-        "uses": {name: _review_text(path) if inline else str(path) for name, path in used_files.items()},
+        "inputs": {name: evidence(path) for name, path in inputs.items()},
+        "uses": {name: evidence(path) for name, path in used_files.items()},
         "params": params,
         "outputs": {name: artifact.path for name, artifact in stage.produces.items()},
     }
@@ -459,9 +462,8 @@ def agent_prompt(
                 f"Owner's rejection note:\n{review_task.owner_note}\n\n"
             )
         if review_task.previous_defects is not None:
-            context["previous_defects"] = (
-                _review_text(review_task.previous_defects) if inline else str(review_task.previous_defects)
-            )
+            prior = review_task.previous_defects
+            context["previous_defects"] = str(prior) if isinstance(prior, Path) else prior
             review += (
                 "This is not the first review. Repeat each of your previous defects with the same "
                 "code, excerpt and target and mark it `open` or `resolved`. Add a new defect only "
@@ -476,6 +478,7 @@ def agent_prompt(
                 )
     delivery = (
         "Inputs and uses contain file contents, not paths. Rubric names refer to uses. "
+        "When present, previous_defects is the inline list of prior defects. "
         "Return just the contents of review.json on stdout, without Markdown or commentary. "
         "Reel writes the file for you. Report missing evidence in cannot_judge.\n\n"
         if inline

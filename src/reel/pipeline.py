@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from hashlib import file_digest, sha256
 from json import dumps
-from os import fstat
+from os import fdopen, fstat
 from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Annotated, Literal, Self
@@ -806,9 +806,13 @@ def resolve_used_file(pack_dir: Path, owner: str, name: str, *, prerequisite: bo
 
 
 def read_agent_prompt(pack_dir: Path, stage: AgentStage) -> str:
+    from reel.artifacts import open_artifact_nofollow
+
+    root = pack_dir.resolve()
     path = resolve_used_file(pack_dir, f"Stage {stage.id!r} prompt", stage.prompt)
     try:
-        return path.read_bytes().decode("utf-8")
+        with fdopen(open_artifact_nofollow(root, path.relative_to(root)), "rb") as stream:
+            return stream.read().decode("utf-8")
     except UnicodeDecodeError as error:
         raise ReelError(f"Stage {stage.id!r} prompt {stage.prompt!r} must be UTF-8.") from error
 
