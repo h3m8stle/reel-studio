@@ -9,7 +9,7 @@ recover from an interruption, because the agent can reach it too.
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from errno import ELOOP, ENOTDIR
+from errno import ELOOP, EMFILE, ENFILE, ENOTDIR
 from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, fdopen, fstat, listdir
 from os import open as open_fd
 from pathlib import Path
@@ -171,6 +171,8 @@ def read_copy(path: Path, *, root: Path | None = None) -> ArtifactCopy:
     try:
         return _read_descriptor(open_artifact_nofollow(root, path.relative_to(root)), path.name)
     except OSError as error:
+        if error.errno in (EMFILE, ENFILE):
+            raise ReelError(f"Cannot copy {path.name!r}: file descriptor limit reached.") from error
         # O_DIRECTORY | O_NOFOLLOW can report ENOTDIR for a linked parent.
         if error.errno not in (ELOOP, ENOTDIR):
             raise

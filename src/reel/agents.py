@@ -46,6 +46,10 @@ def run_agent_process(
     process it started; a leftover child would otherwise keep the video lock.
     An interrupt is passed on to the whole group, as the terminal would.
     """
+    try:
+        prompt_bytes = prompt.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ReelError("Agent prompt must be UTF-8.") from error
     log.flush()
     process = Popen(
         command,
@@ -59,7 +63,7 @@ def run_agent_process(
         shell=False,
     )
     try:
-        process.communicate(prompt.encode("utf-8"), timeout=AGENT_TIMEOUT_SECONDS)
+        process.communicate(prompt_bytes, timeout=AGENT_TIMEOUT_SECONDS)
     except TimeoutExpired as error:
         killpg(process.pid, SIGKILL)
         process.wait()
@@ -389,10 +393,14 @@ def agent_prompt(
     def evidence(path: Path) -> object:
         return _review_text(inline_files[path], path.name) if inline_files is not None else str(path)
 
+    uses = {name: evidence(path) for name, path in used_files.items()}
+    # stage_fingerprint hashes the loaded instructions, not a second copy of the prompt in uses.
+    if inline and stage.prompt in uses and uses[stage.prompt] != instructions:
+        raise ReelError("Review prompt changed after pipeline loading. Run tick again.")
     context: dict[str, object] = {
         "stage": stage.id,
         "inputs": {name: evidence(path) for name, path in inputs.items()},
-        "uses": {name: evidence(path) for name, path in used_files.items()},
+        "uses": uses,
         "params": params,
         "outputs": {name: artifact.path for name, artifact in stage.produces.items()},
     }

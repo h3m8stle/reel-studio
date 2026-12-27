@@ -2,7 +2,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
-from errno import ENOENT
+from errno import EMFILE, ENFILE, ENOENT
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
@@ -18,7 +18,7 @@ from pipeline_helpers import (
     start_video,
 )
 
-from reel import agents
+from reel import agents, integrity
 from reel import cross_review as cross_review_module
 from reel import video as video_module
 from reel.agents import AGENT_ADAPTERS
@@ -458,6 +458,85 @@ def test_omp_rejects_invalid_subscription_model(channel, review_pack, model, mes
     assert message in checked.output
 
 
+@pytest.fixture
+def omp_dispatch_marker(tmp_path):
+    marker = tmp_path / "dispatched"
+    cli = tmp_path / "omp"
+    cli.write_text(f"#!{sys.executable}\nopen({str(marker)!r}, 'w').close()\n")
+    cli.chmod(0o755)
+    return marker
+
+
+def test_omp_rejects_changed_prompt_also_declared_in_uses(
+    channel, tmp_path, omp_review, omp_dispatch_marker, review_pack, adapter, monkeypatch
+):
+    reviewer = dict(reviewer_stage(), agent="omp", model="openai-codex/gpt-6.2-sol")
+    reviewer["uses"].append("review.md")
+    write_pack(channel, [maker_stage(), reviewer, finish_stage()])
+    make = adapter.run
+
+    def edit_prompt_during_maker(*args, **kwargs):
+        (review_pack / "review.md").write_text("Review the script. Check every claim.")
+        return make(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "run", edit_prompt_during_maker)
+    failed = omp_review.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "Review prompt changed" in failed.output
+    assert not omp_dispatch_marker.exists()
+    assert not (adapter.video / "artifacts/check-script").exists()
+
+    # Reloading the pipeline captures the new prompt for both locations.
+    install_omp(
+        tmp_path,
+        """import json
+context = json.loads(prompt.split('Stage context (JSON):')[1].split('Channel identity')[0])
+assert context['uses']['review.md'] == 'Review the script. Check every claim.'
+assert prompt.split('Pack prompt:')[1].strip() == context['uses']['review.md']
+print('{"defects":[]}')""",
+    )
+    retried = omp_review.invoke(main, ["tick", "rain"])
+    assert retried.exit_code == 0, retried.output
+    assert "Cross-review: clear" in gate_output(omp_review)
+
+
+@pytest.mark.parametrize("failure", ["filename", EMFILE, ENFILE])
+def test_omp_reports_directory_read_failure_before_dispatch(
+    channel, omp_review, omp_dispatch_marker, adapter, monkeypatch, failure
+):
+    # Simulate a surrogate-escaped POSIX name even on filesystems that require UTF-8.
+    invalid_name = os.fsdecode(b"part-\xff.md")
+
+    def supply_directory(model, prompt, work, log, lock_fd):
+        source = work / "script.md"
+        source.mkdir()
+        (source / "part.md").write_text("Synthetic scene.")
+        return 0
+
+    def directory_names(fd):
+        names = os.listdir(fd)
+        return [invalid_name] if failure == "filename" and names == ["part.md"] else names
+
+    def open_child(name, flags, *, dir_fd):
+        if name == invalid_name:
+            name = "part.md"
+        elif name == "part.md":
+            raise OSError(failure, os.strerror(failure), name)
+        return os.open(name, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(adapter, "run", supply_directory)
+    monkeypatch.setattr(integrity, "listdir", directory_names)
+    monkeypatch.setattr(integrity, "open_fd", open_child)
+    failed = omp_review.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert isinstance(failed.exception, SystemExit), failed.exception
+    assert "Error: Stage 'check-script' failed" in failed.output
+    expected = "UTF-8 evidence filenames" if failure == "filename" else "file descriptor limit"
+    assert expected in failed.output
+    assert not omp_dispatch_marker.exists()
+    assert not (channel / "videos/rain/artifacts/check-script").exists()
+
+
 @pytest.mark.parametrize(
     ("change", "diagnostic"),
     [
@@ -471,12 +550,8 @@ def test_omp_rejects_invalid_subscription_model(channel, review_pack, model, mes
     ],
 )
 def test_omp_never_dispatches_changed_or_non_text_evidence(
-    tmp_path, channel, omp_review, review_pack, monkeypatch, change, diagnostic
+    tmp_path, channel, omp_review, omp_dispatch_marker, review_pack, monkeypatch, change, diagnostic
 ):
-    marker = tmp_path / "dispatched"
-    cli = tmp_path / "omp"
-    cli.write_text(f"#!{sys.executable}\nopen({str(marker)!r}, 'w').close()\n")
-    cli.chmod(0o755)
     reference = review_pack / "reference"
     reference.mkdir()
     (reference / "notes.md").write_bytes(b"\xff" if change == "binary" else b"Notes")
@@ -520,7 +595,7 @@ def test_omp_never_dispatches_changed_or_non_text_evidence(
     assert isinstance(failed.exception, SystemExit), failed.exception
     assert "Error: Stage 'check-script' failed" in failed.output
     assert diagnostic in failed.output
-    assert not marker.exists()
+    assert not omp_dispatch_marker.exists()
     assert not (channel / "videos/rain/artifacts/check-script").exists()
 
 

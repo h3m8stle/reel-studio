@@ -726,13 +726,18 @@ class ReviewerInputs:
     inline_files: dict[Path, ArtifactCopy] | None
 
 
-def reject_logs_and_blockers(name: str, copy: ArtifactCopy, entry: str) -> None:
+def _validate_review_entry(name: str, copy: ArtifactCopy, entry: str, *, inline: bool) -> None:
+    if inline:
+        try:
+            entry.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ReelError(f"OMP requires UTF-8 evidence filenames in {name!r}: {entry!r}.") from error
     lowered = entry.casefold()
     if lowered == BLOCKED_FILENAME.casefold() or lowered.endswith(".log"):
         raise ReelError(f"Review input {name!r} contains a log or {BLOCKED_FILENAME}: {entry}.")
     if isinstance(copy, DirectoryCopy):
         for child_name, child in copy.entries.items():
-            reject_logs_and_blockers(name, child, child_name)
+            _validate_review_entry(name, child, child_name, inline=inline)
 
 
 def copy_reviewer_inputs(
@@ -750,7 +755,7 @@ def copy_reviewer_inputs(
     copied_artifacts = {}
     for name, source in artifacts.items():
         copy = read_copy(source, root=video)
-        reject_logs_and_blockers(name, copy, source.name)
+        _validate_review_entry(name, copy, source.name, inline=inline)
         target = scratch / "inputs" / name / source.name
         target.parent.mkdir(parents=True)
         write_copy(copy, target)
