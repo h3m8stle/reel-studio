@@ -147,6 +147,7 @@ def defect(*, target="final", location="tile:1:1", excerpt="00:00.000", status="
     [
         ("normal-agent", "cannot use media artifact"),
         ("unsupported", "cannot read images"),
+        ("omp", "cannot read images"),
         ("target", "invalid repair target"),
         ("final-input", "must need only extracted evidence"),
     ],
@@ -159,6 +160,8 @@ def test_check_rejects_invalid_video_review(channel, video_review, problem, expe
         reviewer.pop("rubric")
     elif problem == "unsupported":
         adapter.reads_images = False
+    elif problem == "omp":
+        reviewer["agent"] = "omp"
     elif problem == "target":
         reviewer["rubric"]["targets"] = ["extract"]
     else:

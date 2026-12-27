@@ -268,7 +268,7 @@ class RubricSeverities(Config):
 
 class AgentStage(StageDefinition):
     executor: Literal["agent"]
-    agent: Literal["codex", "claude", "agy"]
+    agent: Literal["codex", "claude", "agy", "omp"]
     model: str
     prompt: str
     # Set only on a review stage, which another stage names with `review:`.
@@ -423,6 +423,12 @@ def validate_reviews(
         participants.update(chain)
 
     for stage in stages.values():
+        if isinstance(stage, AgentStage) and stage.agent == "omp":
+            if stage.rubric is None:
+                raise ReelError("OMP is available only for text review.")
+            provider, _, model = stage.model.partition("/")
+            if provider != "openai-codex" or not model.strip():
+                raise ReelError("OMP review requires an openai-codex/<model> subscription model.")
         if is_review_stage(stage) and stage.id not in participants:
             raise ReelError(f"Review stage {stage.id!r} is not named by any stage's review.")
     return reviews

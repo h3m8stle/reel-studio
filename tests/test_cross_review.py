@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from dataclasses import dataclass
 from hashlib import sha256
 from time import monotonic, sleep
@@ -403,6 +404,90 @@ def test_check_rejects_invalid_reviews(channel, review_pack, change, message):
     result = CliRunner().invoke(main, ["check"])
     assert result.exit_code == 1, result.output
     assert message in result.output
+
+
+@pytest.fixture
+def omp_review(channel, review_pack, tmp_path, monkeypatch, adapter):
+    reviewer = dict(reviewer_stage(), agent="omp", model="openai-codex/gpt-6.2-sol")
+    write_pack(channel, [maker_stage(), reviewer, finish_stage()])
+    runner = CliRunner()
+    checked = runner.invoke(main, ["check"])
+    assert checked.exit_code == 0, checked.output
+    start_video(tmp_path, runner)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "not-for-review")
+    return runner
+
+
+def install_omp(tmp_path, response):
+    cli = tmp_path / "omp"
+    cli.write_text(
+        f"""#!{sys.executable}
+import os, sys
+args = set(sys.argv[1:])
+assert '--model=openai-codex/gpt-6.2-sol' in args
+assert {{'--print', '--no-session', '--no-tools', '--no-extensions', '--no-skills',
+        '--no-context-files', '--no-rules'}} <= args
+assert not any(arg.startswith(('--tools', '--auto-approve')) for arg in args)
+assert os.environ['REEL_IN_STAGE'] == '1' and 'OPENAI_API_KEY' not in os.environ
+prompt = sys.stdin.read()
+assert {MAKER_REASONING!r} not in prompt and {str(tmp_path)!r} not in prompt
+assert all(text in prompt for text in ('Review the script.', 'Flag factual errors.',
+    'factual-error: blocker', 'Make a scene about rain.', 'Channel identity'))
+{response}
+"""
+    )
+    cli.chmod(0o755)
+
+
+def test_omp_reviews_changed_evidence_and_routes_blockers(tmp_path, omp_review, adapter):
+    install_omp(
+        tmp_path,
+        f"""if 'A script about rain.' in prompt:
+    print('{{"defects":[]}}')
+else:
+    assert 'Edited about rain.' in prompt
+    print({json.dumps({"defects": [defect()]})!r})""",
+    )
+    result = omp_review.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Cross-review: clear" in gate_output(omp_review)
+    (adapter.video / "artifacts/write/script.md").write_text("Edited about rain.")
+    adapter.drafts = ["Edited about rain."]
+    result = omp_review.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Fix factual-error." in adapter.maker_prompts[-1]
+    assert "no_progress" in gate_output(omp_review)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        "print('{\"defects\":[]}'); sys.exit(1)",
+        "print('quota exhausted', file=sys.stderr); sys.exit(3)",
+        "print('login required', file=sys.stderr); sys.exit(2)",
+        "print('not JSON')",
+        'print(\'{"verdict":"clear"}\')',
+        "sys.exit(0)",
+    ],
+)
+def test_omp_failure_never_promotes_a_review(tmp_path, omp_review, adapter, response):
+    if response is not None:
+        install_omp(tmp_path, response)
+    result = omp_review.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1, result.output
+    if response is None:
+        assert "OMP CLI is unavailable" in result.output
+    assert not (adapter.video / "artifacts/check-script").exists()
+    assert status_lines(omp_review)["script-review (write)"] == "upcoming"
+
+
+def test_omp_cannot_run_a_maker(channel, review_pack):
+    write_pack(channel, [dict(maker_stage(), agent="omp"), reviewer_stage()])
+    result = CliRunner().invoke(main, ["check"])
+    assert result.exit_code != 0
+    assert "only for text review" in result.output
 
 
 def test_check_accepts_a_review_and_a_different_agent_model_pair(channel, review_pack):
