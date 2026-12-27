@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from hashlib import file_digest, sha256
 from json import dumps
-from os import fstat
+from os import close, fdopen, fstat
 from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Annotated, Literal, Self
@@ -268,7 +268,7 @@ class RubricSeverities(Config):
 
 class AgentStage(StageDefinition):
     executor: Literal["agent"]
-    agent: Literal["codex", "claude", "agy"]
+    agent: Literal["codex", "claude", "agy", "omp"]
     model: str
     prompt: str
     # Set only on a review stage, which another stage names with `review:`.
@@ -423,6 +423,12 @@ def validate_reviews(
         participants.update(chain)
 
     for stage in stages.values():
+        if isinstance(stage, AgentStage) and stage.agent == "omp":
+            if stage.rubric is None:
+                raise ReelError("OMP is available only for text review.")
+            provider, _, model = stage.model.partition("/")
+            if provider != "openai-codex" or not model.strip():
+                raise ReelError("OMP review requires an openai-codex/<model> subscription model.")
         if is_review_stage(stage) and stage.id not in participants:
             raise ReelError(f"Review stage {stage.id!r} is not named by any stage's review.")
     return reviews
@@ -800,11 +806,20 @@ def resolve_used_file(pack_dir: Path, owner: str, name: str, *, prerequisite: bo
 
 
 def read_agent_prompt(pack_dir: Path, stage: AgentStage) -> str:
+    from reel.artifacts import open_artifact_nofollow
+
+    root = pack_dir.resolve()
     path = resolve_used_file(pack_dir, f"Stage {stage.id!r} prompt", stage.prompt)
+    fd = open_artifact_nofollow(root, path.relative_to(root))
     try:
-        return path.read_bytes().decode("utf-8")
+        if not S_ISREG(fstat(fd).st_mode):
+            raise ReelError(f"Stage {stage.id!r} prompt {stage.prompt!r} must be a regular file.")
+        with fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read().decode("utf-8")
     except UnicodeDecodeError as error:
         raise ReelError(f"Stage {stage.id!r} prompt {stage.prompt!r} must be UTF-8.") from error
+    finally:
+        close(fd)
 
 
 def load_pack(pack_dir: Path) -> Pack:

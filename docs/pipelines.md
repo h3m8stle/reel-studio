@@ -86,6 +86,14 @@ Install the CLI for the stage's `agent` and sign in with its subscription accoun
   `modelProvider: gemini` override; it selects Gemini API-key mode. If your Antigravity
   policy blocks reads outside its workspace, allow reads only for the declared stage
   inputs and pack files the stage needs. Reel does not override your permission rules.
+- `omp` (text cross-review only): sign in with `omp login` and set `agent: omp`
+  and `model: openai-codex/gpt-6.2-sol` (or another available `openai-codex` model)
+  on the reviewer in the channel's pack copy. Run `reel check` before `reel tick`.
+  Reel sends the prompt and staged UTF-8 evidence inline to a fresh, tool-free
+  `omp --print --no-session` process. It stages stdout as `review.json` for the
+  usual checks. This is not a filesystem sandbox. If OMP exits unsuccessfully,
+  check the installed CLI version, subscription login and quota in OMP; Reel
+  discards provider diagnostics to keep account details out of stage logs.
 
 Declare the adapter, a model available to that account, and a UTF-8 prompt file
 relative to the pack directory. Claude Code and Antigravity run text stages;

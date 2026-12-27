@@ -723,25 +723,39 @@ def defects_json(defects: Iterable[Defect]) -> str:
 class ReviewerInputs:
     artifacts: dict[str, Path]
     used_files: dict[str, Path]
+    inline_files: dict[Path, ArtifactCopy] | None
 
 
-def reject_logs_and_blockers(name: str, copy: ArtifactCopy, entry: str) -> None:
+def _validate_review_entry(name: str, copy: ArtifactCopy, entry: str, *, inline: bool) -> None:
+    if inline:
+        try:
+            entry.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ReelError(f"OMP requires UTF-8 evidence filenames in {name!r}: {entry!r}.") from error
     lowered = entry.casefold()
     if lowered == BLOCKED_FILENAME.casefold() or lowered.endswith(".log"):
         raise ReelError(f"Review input {name!r} contains a log or {BLOCKED_FILENAME}: {entry}.")
     if isinstance(copy, DirectoryCopy):
         for child_name, child in copy.entries.items():
-            reject_logs_and_blockers(name, child, child_name)
+            _validate_review_entry(name, child, child_name, inline=inline)
 
 
 def copy_reviewer_inputs(
-    scratch: Path, artifacts: dict[str, Path], used_files: dict[str, Path], *, read_only: tuple[str, ...] = ()
+    scratch: Path,
+    artifacts: dict[str, Path],
+    used_files: dict[str, Path],
+    *,
+    video: Path,
+    pack_dir: Path,
+    inline: bool,
+    read_only: tuple[str, ...] = (),
 ) -> ReviewerInputs:
     """Copy inputs under `scratch/inputs/<artifact>/` and pack files under `scratch/pack/`."""
+    contents: dict[Path, ArtifactCopy] | None = {} if inline else None
     copied_artifacts = {}
     for name, source in artifacts.items():
-        copy = read_copy(source)
-        reject_logs_and_blockers(name, copy, source.name)
+        copy = read_copy(source, root=video)
+        _validate_review_entry(name, copy, source.name, inline=inline)
         target = scratch / "inputs" / name / source.name
         target.parent.mkdir(parents=True)
         write_copy(copy, target)
@@ -749,13 +763,18 @@ def copy_reviewer_inputs(
             for path in (target, *target.rglob("*")):
                 path.chmod(path.stat().st_mode & ~0o222)
         copied_artifacts[name] = target
+        if contents is not None:
+            contents[target] = copy
     copied_files = {}
     for name, source in used_files.items():
         target = scratch / "pack" / relative_path(name)
         target.parent.mkdir(parents=True, exist_ok=True)
-        write_copy(read_copy(source), target)
+        copy = read_copy(source, root=pack_dir)
+        write_copy(copy, target)
+        if contents is not None:
+            contents[target] = copy
         copied_files[name] = target
-    return ReviewerInputs(copied_artifacts, copied_files)
+    return ReviewerInputs(copied_artifacts, copied_files, contents)
 
 
 type ReviewVerdict = Literal["clear", "blocking", "escalated", "not_reviewed", "frozen"]

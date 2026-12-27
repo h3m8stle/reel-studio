@@ -3876,13 +3876,34 @@ def run_stage(
                 if review_task is not None:
                     # A reviewer reads copies in its own scratch directory, never the maker's log.
                     copies = copy_reviewer_inputs(
-                        scratch, artifact_paths, used_files, read_only=tuple(stage.needs) if evidence else ()
+                        scratch,
+                        artifact_paths,
+                        used_files,
+                        video=video,
+                        pack_dir=pack_dir.resolve(),
+                        inline=stage.agent == "omp",
+                        read_only=tuple(stage.needs) if evidence else (),
                     )
                     artifact_paths, used_files = copies.artifacts, copies.used_files
-                    previous_defects = None
+                    if copies.inline_files is not None:
+                        copied_fingerprint, _ = stage_fingerprint(
+                            stage,
+                            artifact_paths,
+                            inputs.params,
+                            used_files,
+                            inputs.prompt,
+                            inputs.dependencies,
+                            pack_dir=pack_dir,
+                        )
+                        if copied_fingerprint != inputs.fingerprint:
+                            raise ReelError("Review evidence changed while staging. Run tick again.")
+                    previous_defects: Path | list[dict[str, str]] | None = None
                     if review_task.previous is not None:
-                        previous_defects = scratch / "previous-defects.json"
-                        previous_defects.write_text(defects_json(review_task.previous), encoding="utf-8")
+                        if copies.inline_files is not None:
+                            previous_defects = [defect.as_json() for defect in review_task.previous]
+                        else:
+                            previous_defects = scratch / "previous-defects.json"
+                            previous_defects.write_text(defects_json(review_task.previous), encoding="utf-8")
                     task = ReviewTask(
                         review_task.target,
                         previous_defects,
@@ -3890,6 +3911,7 @@ def run_stage(
                         review_task.video_targets,
                         visual_meaning=bool(evidence and evidence.visual_checks),
                         reviewed_artifacts=review_task.reviewed_artifacts,
+                        inline_files=copies.inline_files,
                     )
                 prompt = agent_prompt(
                     stage,

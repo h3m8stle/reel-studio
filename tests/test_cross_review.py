@@ -1,7 +1,10 @@
 import json
 import os
+import sys
 from dataclasses import dataclass
+from errno import EMFILE, ENFILE, ENOENT
 from hashlib import sha256
+from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
@@ -15,7 +18,7 @@ from pipeline_helpers import (
     start_video,
 )
 
-from reel import agents
+from reel import agents, integrity
 from reel import cross_review as cross_review_module
 from reel import video as video_module
 from reel.agents import AGENT_ADAPTERS
@@ -403,6 +406,281 @@ def test_check_rejects_invalid_reviews(channel, review_pack, change, message):
     result = CliRunner().invoke(main, ["check"])
     assert result.exit_code == 1, result.output
     assert message in result.output
+
+
+@pytest.fixture
+def omp_review(channel, review_pack, tmp_path, monkeypatch, adapter):
+    reviewer = dict(reviewer_stage(), agent="omp", model="openai-codex/gpt-6.2-sol")
+    write_pack(channel, [maker_stage(), reviewer, finish_stage()])
+    runner = CliRunner()
+    checked = runner.invoke(main, ["check"])
+    assert checked.exit_code == 0, checked.output
+    start_video(tmp_path, runner)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "not-for-review")
+    return runner
+
+
+def install_omp(tmp_path, response):
+    cli = tmp_path / "omp"
+    cli.write_text(
+        f"""#!{sys.executable}
+import os, sys
+args = set(sys.argv[1:])
+assert '--model=openai-codex/gpt-6.2-sol' in args
+assert {{'--print', '--no-session', '--no-tools', '--no-extensions', '--no-skills',
+        '--no-context-files', '--no-rules'}} <= args
+assert not any(arg.startswith(('--tools', '--auto-approve')) for arg in args)
+assert os.environ['REEL_IN_STAGE'] == '1' and 'OPENAI_API_KEY' not in os.environ
+prompt = sys.stdin.read()
+assert {MAKER_REASONING!r} not in prompt and {str(tmp_path)!r} not in prompt
+assert all(text in prompt for text in ('Review the script.', 'Flag factual errors.',
+    'factual-error: blocker', 'Make a scene about rain.', 'Channel identity'))
+{response}
+"""
+    )
+    cli.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("model", "message"),
+    [
+        ("openai/gpt-6.2-sol", "openai-codex/<model>"),
+        ("openai-codex/", "openai-codex/<model>"),
+        ("openai-codex/gpt bad", "invalid model"),
+        ("openai-codex/gpt\x01bad", "invalid model"),
+    ],
+)
+def test_omp_rejects_invalid_subscription_model(channel, review_pack, model, message):
+    write_pack(channel, [maker_stage(), dict(reviewer_stage(), agent="omp", model=model)])
+    checked = CliRunner().invoke(main, ["check"])
+    assert checked.exit_code != 0
+    assert message in checked.output
+
+
+@pytest.fixture
+def omp_dispatch_marker(tmp_path):
+    marker = tmp_path / "dispatched"
+    cli = tmp_path / "omp"
+    cli.write_text(f"#!{sys.executable}\nopen({str(marker)!r}, 'w').close()\n")
+    cli.chmod(0o755)
+    return marker
+
+
+def test_omp_rejects_changed_prompt_also_declared_in_uses(
+    channel, tmp_path, omp_review, omp_dispatch_marker, review_pack, adapter, monkeypatch
+):
+    reviewer = dict(reviewer_stage(), agent="omp", model="openai-codex/gpt-6.2-sol")
+    reviewer["uses"].append("review.md")
+    write_pack(channel, [maker_stage(), reviewer, finish_stage()])
+    make = adapter.run
+
+    def edit_prompt_during_maker(*args, **kwargs):
+        (review_pack / "review.md").write_text("Review the script. Check every claim.")
+        return make(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "run", edit_prompt_during_maker)
+    failed = omp_review.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert "Review prompt changed" in failed.output
+    assert not omp_dispatch_marker.exists()
+    assert not (adapter.video / "artifacts/check-script").exists()
+
+    # Reloading the pipeline captures the new prompt for both locations.
+    install_omp(
+        tmp_path,
+        """import json
+context = json.loads(prompt.split('Stage context (JSON):')[1].split('Channel identity')[0])
+assert context['uses']['review.md'] == 'Review the script. Check every claim.'
+assert prompt.split('Pack prompt:')[1].strip() == context['uses']['review.md']
+print('{"defects":[]}')""",
+    )
+    retried = omp_review.invoke(main, ["tick", "rain"])
+    assert retried.exit_code == 0, retried.output
+    assert "Cross-review: clear" in gate_output(omp_review)
+
+
+@pytest.mark.parametrize("failure", ["filename", EMFILE, ENFILE])
+def test_omp_reports_directory_read_failure_before_dispatch(
+    channel, omp_review, omp_dispatch_marker, adapter, monkeypatch, failure
+):
+    # Simulate a surrogate-escaped POSIX name even on filesystems that require UTF-8.
+    invalid_name = os.fsdecode(b"part-\xff.md")
+
+    def supply_directory(model, prompt, work, log, lock_fd):
+        source = work / "script.md"
+        source.mkdir()
+        (source / "part.md").write_text("Synthetic scene.")
+        return 0
+
+    def directory_names(fd):
+        names = os.listdir(fd)
+        return [invalid_name] if failure == "filename" and names == ["part.md"] else names
+
+    def open_child(name, flags, *, dir_fd):
+        if name == invalid_name:
+            name = "part.md"
+        elif name == "part.md":
+            raise OSError(failure, os.strerror(failure), name)
+        return os.open(name, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(adapter, "run", supply_directory)
+    monkeypatch.setattr(integrity, "listdir", directory_names)
+    monkeypatch.setattr(integrity, "open_fd", open_child)
+    failed = omp_review.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert isinstance(failed.exception, SystemExit), failed.exception
+    assert "Error: Stage 'check-script' failed" in failed.output
+    expected = "UTF-8 evidence filenames" if failure == "filename" else "file descriptor limit"
+    assert expected in failed.output
+    assert not omp_dispatch_marker.exists()
+    assert not (channel / "videos/rain/artifacts/check-script").exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "diagnostic"),
+    [
+        ("source-parent", "Cannot copy 'notes.md': invalid directory or symbolic link"),
+        ("source-child", "Cannot copy 'script.md': invalid directory or symbolic link at 'nested.md'"),
+        ("source-missing", os.strerror(ENOENT)),
+        ("source-edit", "Review evidence changed while staging"),
+        ("staged-root", "Staged artifact contains a symbolic link: script.md"),
+        ("staged-child", "Staged artifact contains a symbolic link: nested.md"),
+        ("binary", "OMP requires UTF-8 text evidence: notes.md"),
+    ],
+)
+def test_omp_never_dispatches_changed_or_non_text_evidence(
+    tmp_path, channel, omp_review, omp_dispatch_marker, review_pack, monkeypatch, change, diagnostic
+):
+    reference = review_pack / "reference"
+    reference.mkdir()
+    (reference / "notes.md").write_bytes(b"\xff" if change == "binary" else b"Notes")
+    reviewer = dict(reviewer_stage(), agent="omp", model="openai-codex/gpt-6.2-sol")
+    reviewer["uses"].append("reference/notes.md")
+    write_pack(channel, [maker_stage(), reviewer, finish_stage()])
+    other = tmp_path / "other"
+    other.mkdir()
+    # Identical bytes must not make following a replaced parent acceptable.
+    (other / "notes.md").write_text("Notes")
+    original_chmod = Path.chmod
+
+    def change_during_copy(path, mode, **kwargs):
+        original_chmod(path, mode, **kwargs)
+        if change == "source-child" and path.parts[-3:] == ("inputs", "brief", "brief.md"):
+            # After fingerprinting but before the reviewer snapshots the next source.
+            source = channel / "videos/rain/artifacts/write/script.md"
+            source.unlink()
+            source.mkdir()
+            (source / "nested.md").symlink_to(other / "notes.md")
+        if path.parts[-3:] != ("inputs", "script", "script.md"):
+            return
+        if change == "source-parent":
+            reference.rename(review_pack / "saved")
+            reference.symlink_to(other, target_is_directory=True)
+        elif change == "source-missing":
+            (reference / "notes.md").unlink()
+        elif change == "source-edit":
+            (reference / "notes.md").write_text("Changed during review")
+        elif change == "staged-root":
+            path.unlink()
+            path.symlink_to(other / "notes.md")
+        elif change == "staged-child":
+            path.unlink()
+            path.mkdir()
+            (path / "nested.md").symlink_to(other / "notes.md")
+
+    monkeypatch.setattr(Path, "chmod", change_during_copy)
+    failed = omp_review.invoke(main, ["tick", "rain"])
+    assert failed.exit_code == 1, failed.output
+    assert isinstance(failed.exception, SystemExit), failed.exception
+    assert "Error: Stage 'check-script' failed" in failed.output
+    assert diagnostic in failed.output
+    assert not omp_dispatch_marker.exists()
+    assert not (channel / "videos/rain/artifacts/check-script").exists()
+
+
+def test_omp_carries_inline_defects_after_a_repair(tmp_path, omp_review, adapter):
+    adapter.drafts = ["A script about rain.", "A corrected script."]
+    install_omp(
+        tmp_path,
+        f"""import json
+context = json.loads(prompt.split('Stage context (JSON):')[1].split('Channel identity')[0])
+if 'A corrected script.' in prompt:
+    [prior] = context['previous_defects']
+    assert prior['excerpt'] == 'about rain' and prior['target'] == 'write'
+    print({json.dumps({"defects": [defect(status="resolved")]})!r})
+else:
+    print({json.dumps({"defects": [defect()]})!r})""",
+    )
+    result = omp_review.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Fix factual-error." in adapter.maker_prompts[-1]
+    assert "Cross-review: clear" in gate_output(omp_review)
+
+
+def test_omp_reviews_changed_evidence_and_routes_blockers(tmp_path, omp_review, adapter, review_pack):
+    install_omp(
+        tmp_path,
+        """assert 'A script about rain.' in prompt
+print('{"defects":[]}')""",
+    )
+    result = omp_review.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Cross-review: clear" in gate_output(omp_review)
+    (review_pack / "rubric.md").write_text("Flag factual errors. Check the hook too.")
+    install_omp(
+        tmp_path,
+        f"""assert 'Check the hook too.' in prompt
+print({json.dumps({"defects": [defect("typo")]})!r})""",
+    )
+    rerun = omp_review.invoke(main, ["tick", "rain"])
+    assert rerun.exit_code == 0, rerun.output
+    assert "Fix typo." in gate_output(omp_review)
+    assert len(adapter.maker_prompts) == 1
+    install_omp(
+        tmp_path,
+        f"""assert 'Edited about rain.' in prompt
+print({json.dumps({"defects": [defect()]})!r})""",
+    )
+    (adapter.video / "artifacts/write/script.md").write_text("Edited about rain.")
+    adapter.drafts = ["Edited about rain."]
+    result = omp_review.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert "Fix factual-error." in adapter.maker_prompts[-1]
+    assert "no_progress" in gate_output(omp_review)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        "print('{\"defects\":[]}'); sys.exit(1)",
+        "print('quota exhausted', file=sys.stderr); sys.exit(3)",
+        "print('login required', file=sys.stderr); sys.exit(2)",
+        "print('not JSON')",
+        'print(\'{"verdict":"clear"}\')',
+        "sys.exit(0)",
+    ],
+)
+def test_omp_failure_never_promotes_a_review(tmp_path, omp_review, adapter, response):
+    if response is not None:
+        install_omp(tmp_path, response)
+    result = omp_review.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1, result.output
+    if response is None:
+        assert "OMP CLI is unavailable" in result.output
+    for diagnostic in ("quota exhausted", "login required"):
+        assert diagnostic not in result.output
+        assert diagnostic not in (adapter.video / "state.json").read_text()
+    assert not (adapter.video / "artifacts/check-script").exists()
+    assert status_lines(omp_review)["script-review (write)"] == "upcoming"
+
+
+def test_omp_cannot_run_a_maker(channel, review_pack):
+    write_pack(channel, [dict(maker_stage(), agent="omp"), reviewer_stage()])
+    result = CliRunner().invoke(main, ["check"])
+    assert result.exit_code != 0
+    assert "only for text review" in result.output
 
 
 def test_check_accepts_a_review_and_a_different_agent_model_pair(channel, review_pack):
