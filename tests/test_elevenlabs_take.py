@@ -2,8 +2,10 @@ import http.client
 import json
 import os
 import runpy
+import subprocess
 import sys
 import wave
+from errno import EIO
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -244,6 +246,159 @@ def test_provider_failure_is_redacted_not_retried_or_cached(scenario, monkeypatc
     recovered = take(pack, revision)
     assert recovered.exit_code == 0, recovered.output
     assert len(transport.calls) == 2
+
+
+@pytest.fixture
+def interrupted_take(scenario, monkeypatch):
+    runner, _, pack, recordings, revision = scenario
+    approve(runner, revision)
+    transport = SpeechTransport(mp3(2))
+    monkeypatch.setattr(http.client, "HTTPSConnection", transport.connect)
+    link = os.link
+    attempts = []
+
+    def fail_final_link(source, target, *args, **kwargs):
+        if Path(target).parent == recordings:
+            attempts.append((Path(source), Path(target), Path(source).read_bytes()))
+            raise OSError(EIO, "transient recording-store error")
+        return link(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "link", fail_final_link)
+        result = take(pack, revision)
+    assert result.exit_code != 0
+    assert len(transport.calls) == 1
+    assert len(attempts) == 1
+    source, target, original = attempts[0]
+    assert not target.exists()
+    monkeypatch.delenv("ELEVENLABS_API_KEY")
+
+    def no_second_decode(command, *args, **kwargs):
+        assert Path(command[0]).name != "ffmpeg", "recovery must not decode a second time"
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", no_second_decode)
+    return pack, revision, source, target, original, transport
+
+
+def test_interrupted_publication_reuses_the_verified_wav(interrupted_take):
+    pack, revision, _, target, original, transport = interrupted_take
+    result = take(pack, revision)
+
+    assert result.exit_code == 0, result.output
+    assert result.output == f"recording_sha256: {sha256(original).hexdigest()}\n"
+    assert target.read_bytes() == original
+    with wave.open(str(target), "rb") as audio:
+        assert audio.getnframes() == 2 * audio.getframerate()
+    assert len(transport.calls) == 1
+
+
+def test_interruption_before_receipt_can_still_recover(scenario, monkeypatch):
+    runner, _, pack, recordings, revision = scenario
+    approve(runner, revision)
+    transport = SpeechTransport(mp3(2))
+    monkeypatch.setattr(http.client, "HTTPSConnection", transport.connect)
+    replace = os.replace
+
+    def fail_receipt_replace(source, target, *args, **kwargs):
+        if Path(target).parent == recordings / ".elevenlabs":
+            raise OSError(EIO, "transient receipt error")
+        return replace(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", fail_receipt_replace)
+        interrupted = take(pack, revision)
+    assert interrupted.exit_code != 0
+    assert not list(recordings.glob("*.wav"))
+    assert len(transport.calls) == 1
+
+    monkeypatch.delenv("ELEVENLABS_API_KEY")
+    recovered = take(pack, revision)
+    assert recovered.exit_code == 0, recovered.output
+    wav = next(recordings.glob("*.wav"))
+    assert recovered.output == f"recording_sha256: {sha256(wav.read_bytes()).hexdigest()}\n"
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed", "collision", "symlink"])
+def test_interrupted_publication_fails_closed_on_bad_recovery_material(interrupted_take, damage):
+    pack, revision, source, target, original, transport = interrupted_take
+    other = target.with_name("manual.wav")
+    other.write_bytes(b"manual take")
+    if damage == "missing":
+        source.unlink()
+    elif damage == "changed":
+        source.write_bytes(original[:-2] + b"\x01\x00")
+    elif damage == "collision":
+        target.write_bytes(b"occupied recording name")
+    else:
+        target.symlink_to(other)
+    before_source = source.read_bytes() if source.exists() else None
+    before_target = target.read_bytes() if target.exists() else None
+
+    result = take(pack, revision)
+
+    assert result.exit_code != 0
+    assert "Restore it; no request was sent." in result.output
+    assert (source.read_bytes() if source.exists() else None) == before_source
+    assert (target.read_bytes() if target.exists() else None) == before_target
+    assert target.is_symlink() == (damage == "symlink")
+    assert other.read_bytes() == b"manual take"
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize("symlink", [False, True], ids=["file", "symlink"])
+def test_final_name_claimed_at_link_time_is_not_overwritten(scenario, monkeypatch, symlink):
+    runner, _, pack, recordings, revision = scenario
+    approve(runner, revision)
+    transport = SpeechTransport(mp3(2))
+    monkeypatch.setattr(http.client, "HTTPSConnection", transport.connect)
+    manual = recordings / "manual.wav"
+    manual.write_bytes(b"manual take")
+    link = os.link
+
+    def occupy_final_name(source, target):
+        if symlink:
+            Path(target).symlink_to(manual)
+        else:
+            Path(target).write_bytes(b"occupied recording name")
+        return link(source, target)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "link", occupy_final_name)
+        failed = take(pack, revision)
+    assert failed.exit_code != 0
+    assert "not overwritten" in failed.output
+    target = next(path for path in recordings.glob("*.wav") if path != manual)
+    assert target.is_symlink() == symlink
+    assert target.read_bytes() == (b"manual take" if symlink else b"occupied recording name")
+    assert manual.read_bytes() == b"manual take"
+
+    target.unlink()
+    monkeypatch.delenv("ELEVENLABS_API_KEY")
+    recovered = take(pack, revision)
+    assert recovered.exit_code == 0, recovered.output
+    assert recovered.output == f"recording_sha256: {sha256(target.read_bytes()).hexdigest()}\n"
+    assert len(transport.calls) == 1
+
+
+def test_interrupted_publication_still_requires_exact_g2(interrupted_take):
+    pack, revision, source, target, original, transport = interrupted_take
+    script = pack.parents[1] / "videos/cold-glass/artifacts/script/script.md"
+    approved = script.read_bytes()
+    script.write_text("The script no longer matches the approval.")
+
+    blocked = take(pack, revision)
+    assert blocked.exit_code != 0
+    assert "G2 is not currently approved" in blocked.output
+    assert not target.exists()
+    assert source.read_bytes() == original
+
+    script.write_bytes(approved)
+    recovered = take(pack, revision)
+    assert recovered.exit_code == 0, recovered.output
+    assert target.read_bytes() == original
+    assert len(transport.calls) == 1
 
 
 @pytest.mark.parametrize("damage", ["missing", "valid-wrong-wav", "corrupt"])

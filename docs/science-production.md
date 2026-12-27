@@ -168,10 +168,12 @@ approve a gate, or run a stage; `reel tick` never calls ElevenLabs.
 
 Keep `$REEL_RECORDINGS/.elevenlabs` with your takes. The same approved script,
 revision, voice, and model reuse the verified WAV without the API key or a new
-charge. Restore changed or missing cached files from backup rather than
-deleting the receipt. A failed or interrupted request is not automatically
-retried and may already have been charged; check your usage before rerunning
-it. Self-recorded takes still use the same intake.
+charge. If saving a verified WAV was interrupted, fix the recording-store
+problem and rerun the same command to finish saving the retained take without
+resynthesizing it. Restore changed or missing cached files from backup rather
+than deleting the receipt. A failed or interrupted provider request is not
+automatically retried and may already have been charged; check your usage
+before rerunning it. Self-recorded takes still use the same intake.
 
 In `videos/cold-glass/video.yaml`, keep the pipeline and set these parameters
 under a single `params` key. Use the printed lowercase digest. Never overwrite a
