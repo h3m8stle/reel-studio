@@ -3,6 +3,7 @@ import os
 import sys
 from dataclasses import dataclass
 from errno import EMFILE, ENFILE, ENOENT
+from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
@@ -2768,7 +2769,7 @@ def test_signed_out_agent_does_not_spend_cross_review_runs(
 
 
 def test_dispatched_agent_interrupt_spends_a_cross_review_run(
-    tmp_path, monkeypatch, review_pack, budget_codex
+    channel, tmp_path, monkeypatch, review_pack, budget_codex
 ):
     runner = CliRunner()
     start_video(tmp_path, runner)
@@ -2779,6 +2780,18 @@ def test_dispatched_agent_interrupt_spends_a_cross_review_run(
     assert interrupted.exit_code == 1, interrupted.output
     assert "Aborted!" in interrupted.output
     assert budget_codex.read_text().splitlines() == ["maker"]
+
+    # Click can report the interrupt before Codex closes its inherited video lock.
+    deadline = monotonic() + 5
+    with (channel / "videos/rain/.staging/tick.lock").open() as lock:
+        while True:
+            try:
+                flock(lock, LOCK_EX | LOCK_NB)
+                break
+            except BlockingIOError:
+                if monotonic() >= deadline:
+                    pytest.fail("Interrupted Codex did not release the video lock within 5 seconds.")
+                sleep(0.05)
 
     resumed = runner.invoke(main, ["tick", "rain"])
     assert resumed.exit_code == 0, resumed.output
