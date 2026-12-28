@@ -3940,10 +3940,17 @@ def run_stage(
                         # Persist before dispatch so an interrupted adapter run still counts.
                         run_budget.runs += 1
                         state.save(video)
-                    if images is not None:
-                        exit_code = adapter.run(stage.model, prompt, work, log, lock_fd, images=images)
-                    else:
-                        exit_code = adapter.run(stage.model, prompt, work, log, lock_fd)
+                    try:
+                        if images is not None:
+                            exit_code = adapter.run(stage.model, prompt, work, log, lock_fd, images=images)
+                        else:
+                            exit_code = adapter.run(stage.model, prompt, work, log, lock_fd)
+                    except StagePrerequisiteError:
+                        # The adapter confirmed that it did not launch the agent.
+                        if run_budget is not None:
+                            run_budget.runs -= 1
+                            state.save(video)
+                        raise
                 except (ReelError, OSError) as error:
                     verify_official_artifacts(guard, snapshot, stage)
                     if isinstance(error, AgentTimeoutError):

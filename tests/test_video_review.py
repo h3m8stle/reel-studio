@@ -246,6 +246,70 @@ def scene_repairs(tmp_path, channel, video_review):
     return adapter, count, stages
 
 
+def test_signed_out_scene_repair_preserves_video_review_budget(tmp_path, channel, scene_repairs, monkeypatch):
+    adapter, calls, stages = scene_repairs
+    reviewer, _, _, scene, _ = stages
+    reviewer["agent"] = "claude"
+    monkeypatch.setitem(AGENT_ADAPTERS, "claude", adapter)
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", CodexAdapter())
+    del scene["command"]
+    scene.update(executor="agent", agent="codex", model="scene-maker", prompt="review.md")
+    write_pack(channel, stages)
+    write_scene_spans(channel, (0, 2000, "scene[one]"), (2000, 3000, "scene[two]"))
+    adapter.defects = lambda number: [
+        defect(
+            target="scene[two]",
+            location="time:00:02.000",
+            excerpt="00:02.000",
+            status="open" if number == 1 else "resolved",
+        )
+    ]
+    calls.touch()
+    executable = tmp_path / "codex"
+    executable.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+calls = Path({str(calls)!r})
+repair = len(calls.read_text().splitlines()) >= 2
+if sys.argv[-2:] == ["login", "status"]:
+    if repair and os.environ.get("TEST_CODEX_SIGNED_OUT"):
+        sys.exit(1)
+    print("Logged in using ChatGPT")
+    sys.exit(0)
+
+sys.stdin.read()
+color = "blue" if repair else "red"
+with calls.open("a") as log:
+    print(color, file=log)
+Path("color").write_text(color)
+"""
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    with monkeypatch.context() as signed_out:
+        signed_out.setenv("TEST_CODEX_SIGNED_OUT", "1")
+        denied = [runner.invoke(main, ["tick", "rain"]) for _ in range(13)]
+
+    dispatched_while_signed_out = calls.read_text().splitlines()
+    resumed = runner.invoke(main, ["tick", "rain"])
+    shown = invoke(runner, "gate", "show", "rain", "g3")
+    assert "Cross-review: clear" in shown, shown
+    assert "Review rounds: 1/4, reviews: 2/5, agent runs: 3/12" in shown
+    for attempt in denied:
+        assert attempt.exit_code == 1, attempt.output
+        assert "scene[two]: failed (0/1): Codex requires a ChatGPT login" in attempt.output
+    assert resumed.exit_code == 0, resumed.output
+    assert "Waiting for gate 'g3'" in resumed.output
+    assert dispatched_while_signed_out == ["red", "red"]
+    assert calls.read_text().splitlines() == ["red", "red", "blue"]
+
+
 @pytest.mark.parametrize("proof", ["missing", "wrong-scene", "waiver", "unreadable", "removed"])
 def test_retry_item_rechecks_saved_authorization(tmp_path, channel, scene_repairs, monkeypatch, proof):
     adapter, count, _ = scene_repairs
