@@ -3949,7 +3949,12 @@ def run_stage(
                         # The adapter confirmed that it did not launch the agent.
                         if run_budget is not None:
                             run_budget.runs -= 1
-                            state.save(video)
+                            try:
+                                state.save(video)
+                            except OSError:
+                                # Keep the prerequisite error so the caller skips charging a retry.
+                                # Its failure-state save also persists the refund or reports the write error.
+                                pass
                         raise
                 except (ReelError, OSError) as error:
                     verify_official_artifacts(guard, snapshot, stage)

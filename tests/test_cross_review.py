@@ -2705,6 +2705,8 @@ count = len(calls.read_text().splitlines())
 assert os.environ["REEL_IN_STAGE"] == "1"
 if sys.argv[-2:] == ["login", "status"]:
     if os.environ.get("TEST_CODEX_SIGNED_OUT_AT") == str(count):
+        if marker := os.environ.get("TEST_CODEX_LOGIN_DENIED"):
+            Path(marker).touch()
         sys.exit(1)
     print("Logged in using ChatGPT")
     sys.exit(0)
@@ -2766,6 +2768,43 @@ def test_signed_out_agent_does_not_spend_cross_review_runs(
     expected = ["maker", "reviewer"] * (2 if repair else 1)
     assert dispatched_while_signed_out == expected[:signed_out_at]
     assert budget_codex.read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+def test_state_write_failure_after_agent_login_denial(
+    channel, tmp_path, monkeypatch, review_pack, budget_codex, persistent
+):
+    set_max_retries(channel, 0)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    login_denied = tmp_path / "login-denied"
+    state_path = channel / "videos/rain/state.json"
+    write_atomically = video_module.write_atomically
+
+    def fail_after_login_denial(path, contents, *, staging=None):
+        if path == state_path and login_denied.exists():
+            if not persistent:
+                login_denied.unlink()
+            raise OSError("Cannot write video state")
+        write_atomically(path, contents, staging=staging)
+
+    with monkeypatch.context() as fault:
+        fault.setenv("TEST_CODEX_SIGNED_OUT_AT", "0")
+        fault.setenv("TEST_CODEX_LOGIN_DENIED", str(login_denied))
+        fault.setattr(video_module, "write_atomically", fail_after_login_denial)
+        denied = runner.invoke(main, ["tick", "rain"])
+
+    assert denied.exit_code == 1, denied.output
+    assert budget_codex.read_text() == ""
+    if persistent:
+        assert "Error: Cannot write video state" in denied.output
+        return
+
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, (denied.output, resumed.output)
+    assert "Stage 'write' failed: Codex requires a ChatGPT login" in denied.output
+    assert "Waiting for gate 'script-review'" in resumed.output
+    assert "Review rounds: 0/4, reviews: 1/5, agent runs: 2/12" in gate_output(runner)
 
 
 def test_dispatched_agent_interrupt_spends_a_cross_review_run(
