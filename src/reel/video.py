@@ -10,6 +10,7 @@ from json import dumps
 from os import O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, close, environ, fdopen, fstat, pread
 from os import open as open_fd
 from pathlib import Path
+from re import fullmatch
 from shutil import copyfile
 from stat import S_ISREG
 from subprocess import TimeoutExpired
@@ -143,6 +144,7 @@ from reel.positioning import (
     read_approved_positioning,
 )
 from reel.stage_environment import (
+    AGENT_SCRATCH_SUFFIX,
     IN_STAGE_ENV,
     PENDING_COMMAND_FILE,
     CommandCleanupError,
@@ -2175,16 +2177,35 @@ class _VideoBusyError(ReelError):
     """Another operation holds the video lock."""
 
 
-def _recover_pending_command(video: Path, staging: Path) -> None:
+@dataclass(frozen=True)
+class _PendingCommand:
+    pid: int
+    namespace: bytes
+    scratch: Path
+    signalled: bool
+    generation: CommandGeneration | None
+
+    def busy_message(self, video: Path) -> str:
+        message = f"Video {video.name!r} is already running"
+        if self.scratch.suffix == AGENT_SCRATCH_SUFFIX:
+            return (
+                f"{message}: agent process group {self.pid} may still be active. "
+                "Wait for tick to finish. If it was interrupted, verify the group belongs to "
+                "the previous agent, stop it if still running, then retry."
+            )
+        return f"{message}: a previous command is still stopping."
+
+
+def _pending_command(staging: Path) -> _PendingCommand | None:
     journal = staging / PENDING_COMMAND_FILE
     try:
         descriptor = open_fd(journal, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     except FileNotFoundError:
-        return
+        return None
     with fdopen(descriptor, "rb") as stream:
         if not S_ISREG(fstat(stream.fileno()).st_mode):
             raise ReelError("Pending command recovery record must be a regular file.")
-        record = stream.read(257)
+        record = stream.read(513)
     identity, newline, signal_record = record.partition(b"\n")
     pid, _, rest = identity.partition(b" ")
     namespace, _, rest = rest.partition(b" ")
@@ -2194,37 +2215,43 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
     except ValueError as error:
         raise ReelError("Cannot confirm the pending command stopped: invalid generation.") from error
     if (
-        len(record) > 256
+        len(record) > (512 if name.endswith(AGENT_SCRATCH_SUFFIX.encode()) else 256)
         or not newline
         or signal_record not in (b"", b"killed\n")
         or not pid.isdigit()
         or len(pid) > 10
         or not 1 < int(pid) <= 2**31 - 1
-        or not name.startswith(b"command-")
-        or not name.removeprefix(b"command-").replace(b"_", b"").isalnum()
+        or not fullmatch(rb"command-[A-Za-z0-9_]+|[a-z0-9][a-z0-9_-]*-[a-z0-9_]+\.agent", name)
     ):
         raise ReelError("Cannot confirm the pending command stopped: incomplete staging recovery record.")
-    scratch = staging / name.decode("ascii")
+    return _PendingCommand(
+        int(pid), namespace, staging / name.decode("ascii"), signal_record == b"killed\n", generation
+    )
+
+
+def _recover_pending_command(video: Path, staging: Path) -> None:
+    pending = _pending_command(staging)
+    if pending is None:
+        return
+    scratch = pending.scratch
     if scratch.is_symlink():
         raise ReelError("Pending command staging must not use a symbolic link.")
     try:
-        if namespace != command_pid_namespace().encode("ascii"):
+        if pending.namespace != command_pid_namespace().encode("ascii"):
             raise ReelError("The pending command belongs to a different PID namespace.")
         drained = command_group_is_drained(
-            int(pid), signalled=signal_record == b"killed\n", generation=generation
+            pending.pid, signalled=pending.signalled, generation=pending.generation
         )
     except (ReelError, OSError) as error:
         raise _VideoBusyError(
             f"Video {video.name!r} is already running or cannot be confirmed stopped: {error}"
         ) from error
     if not drained:
-        raise _VideoBusyError(
-            f"Video {video.name!r} is already running: a previous command is still stopping."
-        )
+        raise _VideoBusyError(pending.busy_message(video))
     # Leave the record in place across an interruption during deletion.
     if scratch.exists():
         discard_artifacts(scratch)
-    journal.unlink()
+    (staging / PENDING_COMMAND_FILE).unlink()
 
 
 @contextmanager
@@ -2241,6 +2268,11 @@ def lock_video(video: Path, *, wait_for_probes: bool = True) -> Iterator[int]:
             else:
                 flock(lock, LOCK_EX | LOCK_NB)
         except BlockingIOError as error:
+            # An orphan may still hold the inherited lock. Read only; never
+            # signal a recorded group or recover scratch without ownership.
+            pending = _pending_command(staging)
+            if pending is not None and pending.scratch.suffix == AGENT_SCRATCH_SUFFIX:
+                raise _VideoBusyError(pending.busy_message(video)) from error
             raise _VideoBusyError(f"Video {video.name!r} is already running.") from error
         keep_inherited_lock = False
         try:
@@ -3738,8 +3770,10 @@ def _record_command_cleanup_failure(
 
 
 @contextmanager
-def _command_scratch(staging: Path) -> Iterator[Path]:
-    scratch = Path(mkdtemp(prefix="command-", dir=staging))
+def _stage_scratch(staging: Path, stage: Stage) -> Iterator[Path]:
+    agent = isinstance(stage, AgentStage)
+    prefix = f"{stage.id}-" if agent else "command-"
+    scratch = Path(mkdtemp(prefix=prefix, suffix=AGENT_SCRATCH_SUFFIX if agent else "", dir=staging))
     retain = False
     try:
         yield scratch
@@ -3749,6 +3783,8 @@ def _command_scratch(staging: Path) -> Iterator[Path]:
     finally:
         if not retain:
             discard_artifacts(scratch)
+            if agent:
+                (staging / PENDING_COMMAND_FILE).unlink(missing_ok=True)
 
 
 def _command_log_tail(log: TextIO) -> str:
@@ -3815,13 +3851,7 @@ def run_stage(
         if evidence.final_sha256 != review_task.final_digest:
             raise ReelError("Video review evidence does not match the final media.")
     staging = video / ".staging"
-    scratch_directory = (
-        TemporaryDirectory(prefix=f"{stage.id}-", dir=staging)
-        if isinstance(stage, AgentStage)
-        else _command_scratch(staging)
-    )
-    with scratch_directory as directory:
-        scratch = Path(directory)
+    with _stage_scratch(staging, stage) as scratch:
         work = scratch / "work"
         work.mkdir()
         item_path = None
@@ -3956,6 +3986,9 @@ def run_stage(
                                 # Its failure-state save also persists the refund or reports the write error.
                                 pass
                         raise
+                except CommandCleanupError:
+                    # The group may still be writing; leave the guard for recovery.
+                    raise
                 except (ReelError, OSError) as error:
                     verify_official_artifacts(guard, snapshot, stage)
                     if isinstance(error, AgentTimeoutError):

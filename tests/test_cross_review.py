@@ -1,5 +1,7 @@
 import json
 import os
+import signal
+import subprocess
 import sys
 from dataclasses import dataclass
 from errno import EMFILE, ENFILE, ENOENT
@@ -2898,6 +2900,98 @@ def process_is_gone(pid):
             return True
         sleep(0.05)
     return False
+
+
+@pytest.fixture
+def dispatched_agent(channel, tmp_path, monkeypatch, review_pack):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    marker = tmp_path / "dispatched"
+    codex = tmp_path / "codex"
+    codex.write_text("""#!/bin/sh
+case "$*" in
+  *"login status"*) echo "Logged in using ChatGPT"; exit 0 ;;
+esac
+test ! -e "$MARKER" || exit 1
+trap '' INT TERM HUP
+cat > /dev/null
+echo partial > script.md
+sleep 30 &
+echo "$$ $! $PWD" > "$MARKER.tmp"
+mv "$MARKER.tmp" "$MARKER"
+wait
+""")
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("MARKER", str(marker))
+    tick = subprocess.Popen(["reel", "tick", "rain"], cwd=channel, start_new_session=True, shell=False)
+    try:
+        deadline = monotonic() + 10
+        while not marker.exists():
+            assert tick.poll() is None, "tick exited before dispatch"
+            assert monotonic() < deadline, "agent did not dispatch"
+            sleep(0.01)
+        leader, child, work = marker.read_text().strip().split(" ", 2)
+        yield tick, int(leader), int(child), Path(work), runner
+    finally:
+        if tick.poll() is None:
+            tick.kill()
+        tick.wait(timeout=5)
+        if marker.exists():
+            group, member = map(int, marker.read_text().split()[:2])
+            for pid in (member, group):
+                try:
+                    if os.getpgid(pid) == group:
+                        os.killpg(group, signal.SIGKILL)
+                        break
+                except ProcessLookupError:
+                    continue
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_interrupted_agent_stops_before_tick_exits(channel, monkeypatch, dispatched_agent, signum):
+    tick, leader, child, work, runner = dispatched_agent
+    tick.send_signal(signum)
+    assert tick.wait(timeout=8) != 0
+    for pid in (leader, child):
+        assert process_is_gone(pid), f"agent process {pid} survived {signum.name}"
+    assert not (channel / "videos/rain/artifacts/write/script.md").exists()
+    shrink_run_cap(monkeypatch, 1)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert "Waiting for gate 'script-review'" in result.output, result.output
+    assert cross_review(channel).escalation == "run_cap"
+    assert not work.parent.exists()
+
+
+def test_killed_tick_recovers_only_after_agent_stops(channel, dispatched_agent, adapter):
+    tick, leader, child, work, runner = dispatched_agent
+    script = channel / "videos/rain/artifacts/write/script.md"
+    active = runner.invoke(main, ["tick", "rain"])
+    assert active.exit_code == 1
+    assert "already running" in active.output
+    assert (work / "script.md").read_text() == "partial\n"
+
+    tick.kill()
+    assert tick.wait(timeout=5) == -signal.SIGKILL
+    busy = runner.invoke(main, ["tick", "rain"])
+    assert busy.exit_code == 1
+    assert "agent" in busy.output, busy.output
+    assert "stop" in busy.output
+    assert "retry" in busy.output
+    assert str(leader) in busy.output
+    assert (work / "script.md").read_text() == "partial\n"
+    assert not script.exists()
+    assert not adapter.calls
+
+    assert os.getpgid(leader) == leader
+    os.killpg(leader, signal.SIGKILL)
+    assert process_is_gone(leader)
+    assert process_is_gone(child)
+    recovered = runner.invoke(main, ["tick", "rain"])
+    assert recovered.exit_code == 0, recovered.output
+    assert not work.parent.exists()
+    assert script.read_text() == "A script about rain.\n"
+    assert cross_review(channel).runs == 3
 
 
 def shrink_run_cap(monkeypatch, runs):

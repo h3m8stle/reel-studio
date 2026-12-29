@@ -15,7 +15,7 @@ from json import load as load_reply
 from marshal import dumps
 from os import environ, killpg, strerror
 from pathlib import Path
-from signal import SIG_DFL, SIGINT, SIGKILL, SIGTERM, default_int_handler, getsignal, signal
+from signal import SIG_DFL, SIGHUP, SIGINT, SIGKILL, SIGTERM, default_int_handler, getsignal, signal
 from socket import MSG_NOSIGNAL, SHUT_WR, socket, socketpair
 from struct import Struct
 from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
@@ -28,6 +28,7 @@ from typing import TextIO, cast
 IN_STAGE_ENV = "REEL_IN_STAGE"
 COMMAND_CLEANUP_SECONDS = 5.0
 PENDING_COMMAND_FILE = "pending-command"
+AGENT_SCRATCH_SUFFIX = ".agent"
 _DARWIN_PROBE_LIVE = 3
 _DARWIN_EXIT_READY = b"R"
 _DARWIN_EXIT_ACCEPTED = b"A"
@@ -109,7 +110,7 @@ class CommandCleanupError(OSError):
 
 
 @contextmanager
-def _defer_sigint() -> Iterator[Callable[[], bool]]:
+def _defer_interrupts(*, agent: bool = False) -> Iterator[Callable[[], bool]]:
     interrupted = False
 
     def record_interrupt(_signum: int, _frame: FrameType | None) -> None:
@@ -117,14 +118,17 @@ def _defer_sigint() -> Iterator[Callable[[], bool]]:
         interrupted = True
 
     # Don't mask SIGINT across Popen: an executed command would inherit the mask.
-    handle_int = current_thread() is main_thread() and getsignal(SIGINT) is default_int_handler
-    if handle_int:
-        signal(SIGINT, record_interrupt)
-    try:
+    with ExitStack() as handlers:
+        if current_thread() is main_thread():
+            if getsignal(SIGINT) is default_int_handler:
+                signal(SIGINT, record_interrupt)
+                handlers.callback(signal, SIGINT, default_int_handler)
+            if agent:
+                for signum in (SIGTERM, SIGHUP):
+                    if getsignal(signum) == SIG_DFL:
+                        signal(signum, record_interrupt)
+                        handlers.callback(signal, signum, SIG_DFL)
         yield lambda: interrupted
-    finally:
-        if handle_int:
-            signal(SIGINT, default_int_handler)
     # Check the flag after restoration: the outgoing handler may have
     # recorded a SIGINT while it was still installed during the handoff.
     if interrupted:
@@ -140,6 +144,8 @@ def run_command_process(
     lock_fd: int,
     timeout: float,
     scratch: Path,
+    stdin: int = DEVNULL,
+    stderr: int = STDOUT,
 ) -> int:
     # Convert to native bytes before either isolated interpreter can apply its locale.
     native = (
@@ -149,7 +155,9 @@ def run_command_process(
     )
     deadline = monotonic() + timeout
     if sys.platform == "darwin":
-        return _run_darwin_command(native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline)
+        return _run_darwin_command(
+            native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, stdin, stderr
+        )
     try:
         if sys.platform == "linux":
             _require_visible_procfs()
@@ -159,7 +167,17 @@ def run_command_process(
 
         raise StagePrerequisiteError(f"Cannot start command: {error}") from error
     return _run_command(
-        native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, namespace=namespace
+        native,
+        command[0],
+        str(cwd),
+        scratch,
+        log,
+        lock_fd,
+        timeout,
+        deadline,
+        namespace=namespace,
+        stdin=stdin,
+        stderr=stderr,
     )
 
 
@@ -197,7 +215,9 @@ def _track_command(
         retain = True
         raise
     finally:
-        if not retain:
+        # Agent scratch stays journalled until its owner finishes deleting it,
+        # even if the CLI dies after the worker observes the agent's exit.
+        if not retain and scratch.suffix != AGENT_SCRATCH_SUFFIX:
             journal.unlink(missing_ok=True)
 
 
@@ -218,6 +238,8 @@ def _run_command(
     deadline: float,
     *,
     namespace: str = "-",
+    stdin: int = DEVNULL,
+    stderr: int = STDOUT,
     confirm_exit: Callable[[Callable[[], bool]], None] | None = None,
 ) -> int:
     completed = False
@@ -230,7 +252,8 @@ def _run_command(
             _track_command(scratch, deadline) as (record_pid, record_signal),
             ExitStack() as interrupts,
         ):
-            interrupted = interrupts.enter_context(_defer_sigint())
+            agent = scratch.suffix == AGENT_SCRATCH_SUFFIX
+            interrupted = interrupts.enter_context(_defer_interrupts(agent=agent))
             error_fd = start_error.fileno()
             request_fd = bootstrap.fileno()
             request = dumps(native)
@@ -251,9 +274,9 @@ def _run_command(
                     str(request_fd),
                 ],
                 env=_bootstrap_environment(),
-                stdin=DEVNULL,
+                stdin=stdin,
                 stdout=log,
-                stderr=STDOUT,
+                stderr=stderr,
                 # Preserve the inherited video lock across target exec and CLI termination.
                 pass_fds=(lock_fd, error_fd, request_fd),
                 start_new_session=True,
@@ -276,7 +299,7 @@ def _run_command(
             except (KeyboardInterrupt, TimeoutExpired, OSError) as error:
                 try:
                     # Keep deferring interrupts until the failure is unwinding.
-                    interrupts.enter_context(_defer_sigint())
+                    interrupts.enter_context(_defer_interrupts(agent=agent))
                     if isinstance(error, ChildProcessError):
                         # Without our child we no longer pin the PGID.
                         raise error
@@ -395,6 +418,8 @@ def _darwin_supervise(request: _SupervisorRequest, lock_fd: int, controller: soc
             lock_fd,
             timeout,
             deadline,
+            stdin=0,
+            stderr=2,
             confirm_exit=lambda interrupted: _darwin_confirm_exit(controller, interrupted),
         )
     except CommandCleanupError as error:
@@ -439,6 +464,8 @@ def _run_darwin_command(
     lock_fd: int,
     timeout: float,
     deadline: float,
+    stdin: int,
+    stderr: int,
 ) -> int:
     # XNU can wait uninterruptibly in a group operation while a member execs.
     # The isolated supervisor owns the unreaped group leader and inherits the
@@ -450,7 +477,7 @@ def _run_darwin_command(
             controller,
             worker,
             TemporaryFile(mode="w+", encoding="ascii") as outcome,
-            _defer_sigint() as interrupted,
+            _defer_interrupts(agent=scratch.suffix == AGENT_SCRATCH_SUFFIX) as interrupted,
         ):
             request_fd, outcome_fd = worker.fileno(), outcome.fileno()
             request = dumps(
@@ -460,9 +487,9 @@ def _run_darwin_command(
             process = subprocess.Popen(
                 _darwin_worker_args("command", str(request_fd), str(outcome_fd), str(lock_fd)),
                 env=_bootstrap_environment(),
-                stdin=DEVNULL,
+                stdin=stdin,
                 stdout=log,
-                stderr=STDOUT,
+                stderr=stderr,
                 pass_fds=(request_fd, outcome_fd, lock_fd),
                 start_new_session=True,
                 shell=False,
