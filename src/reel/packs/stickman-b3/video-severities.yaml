@@ -1,0 +1,3 @@
+severities:
+  cosmetic: minor
+required: [visual-review]

@@ -4,15 +4,102 @@ pipelines:
       - id: preview
         executor: command
         command: [python3, -B, preview.py]
-        uses: [preview.py, draw.mjs, b3-graphics.mjs, runtime_identity.py, action_review.py]
+        uses: [preview.py, draw.mjs, b3-graphics.mjs, runtime_identity.py, media_tools.py, action_review.py]
         needs: [brief]
         gate: style
         produces:
           preview: {path: clip, media: true}
           action-evidence: {path: action-evidence, media: true, diagnostic: true}
+  short:
+    stages:
+      - id: script
+        executor: command
+        command: [python3, -B, short.py, script]
+        uses: [short.py, preview.py]
+        needs: [brief]
+        gate: g2
+        review: review-script
+        produces:
+          script: {path: script.json}
+      - id: review-script
+        executor: agent
+        agent: codex
+        model: gpt-6.2-astra
+        prompt: review-script.md
+        uses: [script-rubric.md, script-severities.yaml]
+        rubric: {criteria: script-rubric.md, severities: script-severities.yaml}
+        needs: [script]
+        produces:
+          script-review: {path: review.json}
+      - id: style
+        executor: command
+        command: [python3, -B, short.py, style]
+        uses: &renderer [short.py, preview.py, runtime_identity.py, media_tools.py, draw.mjs, b3-graphics.mjs]
+        needs: [script]
+        gate: style
+        produces:
+          hook: {path: hook.mp4, media: true}
+          difficult: {path: difficult.mp4, media: true}
+          voice: {path: voice.wav, media: true}
+          assembly-tools: {path: assembly-tools.json, media: true}
+          storyboard: {path: scenes.json, media: true}
+      - id: prepare
+        executor: command
+        command: [python3, -B, short.py, prepare]
+        uses: [short.py, preview.py]
+        needs: [script, storyboard, voice, hook, difficult]
+        produces:
+          scenes: {path: scenes.json}
+      - id: render
+        executor: command
+        command: [python3, -B, short.py, render]
+        uses: *renderer
+        needs: []
+        foreach: {artifact: scenes, format: json}
+        produces:
+          clip: {path: clip.mp4, media: true}
+      - id: final
+        executor: command
+        command: [python3, -B, short.py, final]
+        uses: [short.py, preview.py, media_tools.py, reel-g3-playback.txt]
+        needs: [script, voice, scenes, hook, difficult, assembly-tools]
+        needs_collections: [clip]
+        gate: g3
+        review: [extract, judge]
+        produces:
+          final: {path: final.mp4, media: true}
+      - id: extract
+        executor: command
+        command: [python3, -B, short.py, extract]
+        uses: [short.py, preview.py]
+        needs: [final, script]
+        produces:
+          evidence: {path: evidence, media: true}
+      - id: judge
+        executor: agent
+        agent: codex
+        model: gpt-6.2-astra
+        prompt: review-video.md
+        uses: [video-rubric.md, video-severities.yaml]
+        rubric: {criteria: video-rubric.md, severities: video-severities.yaml, targets: [final]}
+        needs: [evidence]
+        produces:
+          video-review: {path: review.json}
 checks:
   preview-clip:
     artifact: preview
     command: [python3, -B, preview.py, check]
-    uses: [preview.py, runtime_identity.py, action_review.py]
+    uses: [preview.py, runtime_identity.py, media_tools.py, action_review.py]
     blocking: true
+  final-format:
+    artifact: final
+    builtin: {kind: format, format: mp4}
+  final-frame:
+    artifact: final
+    builtin: {kind: aspect_ratio, width: 9, height: 16}
+  final-audio:
+    artifact: final
+    builtin: {kind: audio_present}
+  final-duration:
+    artifact: final
+    builtin: {kind: duration, min_seconds: 12, max_seconds: 60}
