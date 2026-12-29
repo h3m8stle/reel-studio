@@ -305,7 +305,14 @@ def _run_command(
                 bootstrap.close()
                 record_pid(process.pid, namespace)
                 _wait_for_process_exit(
-                    process.pid, executable, timeout, deadline, interrupted, supervisor, request
+                    process.pid,
+                    executable,
+                    timeout,
+                    deadline,
+                    interrupted,
+                    supervisor,
+                    request,
+                    login_namespace=namespace if login else None,
                 )
                 # Darwin's controller must settle its own interrupts before
                 # this worker can release the unreaped group leader.
@@ -338,19 +345,9 @@ def _run_command(
                         f"Command {reason}; could not confirm its process group stopped: {detail}."
                     ) from cleanup_error
                 raise
+            result = process.wait()
             if login:
-                # Do not hand off scratch until every login helper is gone.
-                # After reaping, only a passive check is safe.
-                try:
-                    result = process.wait()
-                    drained = _command_group_is_drained(process.pid, signalled=False)
-                except (KeyboardInterrupt, OSError) as error:
-                    raise CommandCleanupError(f"Cannot verify login group shutdown: {error}") from error
-                if not drained:
-                    raise CommandCleanupError("Login helper group is still running. Stop it and retry.")
                 prepare_agent_scratch(scratch)
-            else:
-                result = process.wait()
             start_error.seek(0)
             if message := start_error.read(32):
                 phase, number = message.split()
@@ -371,6 +368,8 @@ def _wait_for_process_exit(
     interrupted: Callable[[], bool],
     supervisor: socket,
     request: bytes,
+    *,
+    login_namespace: str | None,
 ) -> None:
     """Observe exit without reaping, so the leader still pins the group."""
     if sys.platform == "darwin":
@@ -387,7 +386,19 @@ def _wait_for_process_exit(
         if interrupted():
             raise KeyboardInterrupt
         if exited:
-            return
+            if login_namespace is None:
+                return
+            # A login helper may still own scratch. Keep the leader pinned and
+            # cancellation armed until the whole group is quiescent, before
+            # Darwin acknowledges completion or either platform calls wait().
+            if sys.platform == "linux":
+                drained = _linux_evidence(pid, login_namespace, "zombies", deadline) == b"drained"
+            else:
+                drained = _command_group_is_drained(pid, signalled=False)
+            if interrupted():
+                raise KeyboardInterrupt
+            if drained and monotonic() < deadline:
+                return
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise TimeoutExpired(executable, timeout)
@@ -973,7 +984,7 @@ def command_group_is_drained(
     *,
     signalled: bool = True,
     generation: CommandGeneration | None = None,
-    agent: bool = False,
+    agent_namespace: str | None = None,
     darwin_id: int | None = None,
 ) -> bool:
     """Passively confirm that a command group has no live members."""
@@ -982,9 +993,9 @@ def command_group_is_drained(
             return True
         return (
             sys.platform == "linux"
-            and agent
+            and agent_namespace is not None
             and not signalled
-            and _linux_evidence(pgid, command_pid_namespace(), "zombies") == b"drained"
+            and _linux_evidence(pgid, agent_namespace, "zombies") == b"drained"
         )
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.

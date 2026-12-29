@@ -2262,13 +2262,14 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
         raise ReelError("Pending command staging must not use a symbolic link.")
     if pending.pid is not None:
         try:
-            if pending.namespace != command_pid_namespace().encode("ascii"):
+            namespace = command_pid_namespace()
+            if pending.namespace != namespace.encode("ascii"):
                 raise ReelError("The pending command belongs to a different PID namespace.")
             drained = command_group_is_drained(
                 pending.pid,
                 signalled=pending.signalled,
                 generation=pending.generation,
-                agent=scratch.suffix == AGENT_SCRATCH_SUFFIX,
+                agent_namespace=namespace if scratch.suffix == AGENT_SCRATCH_SUFFIX else None,
                 darwin_id=pending.darwin_id,
             )
         except (ReelError, OSError) as error:

@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from ctypes import CDLL, byref, c_int
 from dataclasses import dataclass
 from errno import EMFILE, ENFILE, ENOENT
@@ -2943,8 +2944,9 @@ def test_killed_tick_during_agent_login_recovers_scratch(dispatched_agent, tmp_p
     tick, leader, child, work, runner, _ = dispatched_agent
     tick.kill()
     assert tick.wait(timeout=5) == -signal.SIGKILL
-    (tmp_path / "stop-leader").touch()
-    wait_for_exit(leader)
+    # The Darwin supervisor survives tick and pins the exited leader until
+    # its helper stops. Reparenting, not PID disappearance, proves exit.
+    stop_login_leader(tmp_path)
     busy = runner.invoke(main, ["tick", "rain"])
     assert busy.exit_code == 1, busy.output
     assert "agent process group" in busy.output
@@ -2952,6 +2954,7 @@ def test_killed_tick_during_agent_login_recovers_scratch(dispatched_agent, tmp_p
     assert not adapter.calls
     (tmp_path / "stop-child").touch()
     wait_for_exit(child)
+    wait_for_exit(leader)
     recovered = runner.invoke(main, ["tick", "rain"])
     assert recovered.exit_code == 0, recovered.output
     assert not work.parent.exists()
@@ -2966,6 +2969,47 @@ def test_login_timeout_stops_helper_before_removing_scratch(dispatched_agent):
     with pytest.raises(ProcessLookupError):
         os.kill(leader, 0)
     assert not work.parent.exists()
+
+
+def stop_login_leader(tmp_path):
+    (tmp_path / "stop-leader").touch()
+    deadline = monotonic() + 4
+    while not (tmp_path / "orphaned").exists():
+        assert monotonic() < deadline, "login helper was not reparented"
+        sleep(0.01)
+
+
+@pytest.mark.parametrize("dispatched_agent", ["login-timeout"], indirect=True)
+@pytest.mark.parametrize("finish", ["drain", "timeout", signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_login_leader_exits_before_helper(channel, tmp_path, dispatched_agent, finish):
+    tick, leader, child, work, _, alive = dispatched_agent
+    stop_login_leader(tmp_path)
+    # Wait for the supervisor to observe exit. It must not abandon the helper
+    # or release the leader's process-group identity while login is pending.
+    with pytest.raises(subprocess.TimeoutExpired):
+        tick.wait(timeout=0.25)
+    os.kill(leader, 0)
+    assert work.is_dir()
+    assert not (tmp_path / "agent-started").exists()
+    if finish == "drain":
+        (tmp_path / "stop-child").touch()
+        assert tick.wait(timeout=10) == 0
+        assert (channel / "videos/rain/artifacts/write/script.md").read_text() == "finished"
+    else:
+        if finish != "timeout":
+            tick.send_signal(finish)
+        assert tick.wait(timeout=12) != 0
+        diagnostic = (tmp_path / "tick.stderr").read_text()
+        if finish == "timeout":
+            assert "Timed out checking Codex login" in diagnostic
+        else:
+            assert "Aborted!" in diagnostic
+        assert not (tmp_path / "agent-started").exists()
+    flock(alive, LOCK_EX | LOCK_NB)
+    with pytest.raises(ProcessLookupError):
+        os.kill(leader, 0)
+    assert not work.parent.exists()
+    wait_for_exit(child)
 
 
 def wait_for_exit(pid):
@@ -2995,8 +3039,42 @@ def reap_orphans():
         assert libc.prctl(set_subreaper, previous.value, 0, 0, 0) == 0
 
 
-@pytest.fixture
-def dispatched_agent(channel, tmp_path, monkeypatch, review_pack, reap_orphans, request):
+def stop_fixture_processes(tick, tmp_path):
+    # A helper can outlive tick without ever publishing the dispatch marker.
+    # Request cooperative exit, never send a signal using recorded numbers.
+    deadline = monotonic() + 8
+    (tmp_path / "stop-leader").touch()
+    (tmp_path / "stop-child").touch()
+    if tick.poll() is None:
+        tick.terminate()
+        try:
+            tick.wait(timeout=max(0, deadline - monotonic() - 2))
+        except subprocess.TimeoutExpired:
+            tick.kill()
+            tick.wait(timeout=max(0, deadline - monotonic()))
+    while True:
+        pending = []
+        for path in tmp_path.glob("owned-*"):
+            pid = int(path.name.removeprefix("owned-"))
+            if sys.platform == "linux":
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                        continue
+                except ChildProcessError:
+                    pass
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            pending.append(pid)
+        if not pending:
+            return
+        assert monotonic() < deadline, f"fixture processes still present: {pending}"
+        sleep(0.01)
+
+
+@contextmanager
+def running_agent(channel, tmp_path, monkeypatch, mode):
     runner = CliRunner()
     start_video(tmp_path, runner)
     marker = tmp_path / "dispatched"
@@ -3011,19 +3089,35 @@ from pathlib import Path
 from time import sleep
 
 marker = Path(os.environ["MARKER"])
-if sys.argv[-2:] == ["login", "status"] and "STALL_LOGIN" not in os.environ:
+(marker.parent / f"owned-{{os.getpid()}}").touch()
+login = sys.argv[-2:] == ["login", "status"]
+if login and ("STALL_LOGIN" not in os.environ or marker.exists()):
     print("Logged in using ChatGPT")
     sys.exit(0)
 if marker.exists():
-    sys.exit(1)
+    (marker.parent / "agent-started").touch()
+    if "--model=maker" in sys.argv:
+        Path("script.md").write_text("finished")
+    else:
+        Path("review.json").write_text('{{"defects":[]}}')
+    sys.exit(0)
 if sys.argv[1] == "child":
     # No inherited video lock: recovery must also check the group.
     with (Path.cwd() / "alive").open("w") as alive:
         flock(alive, LOCK_EX)
+        if "PAUSE_BEFORE_READY" in os.environ:
+            (marker.parent / "before-ready").touch()
+            while not (marker.parent / "stop-child").exists():
+                sleep(0.01)
+            sys.exit(0)
         draft = marker.with_suffix(".tmp")
-        draft.write_text(f"{{os.getppid()}} {{os.getpid()}} {{Path.cwd()}}")
+        leader = os.getppid()
+        draft.write_text(f"{{leader}} {{os.getpid()}} {{Path.cwd()}}")
         draft.replace(marker)
         for _ in range(3000):
+            if leader and os.getppid() != leader:
+                (marker.parent / "orphaned").touch()
+                leader = None
             if (marker.parent / "stop-child").exists():
                 break
             sleep(0.01)
@@ -3033,16 +3127,20 @@ for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
 sys.stdin.read()
 Path("script.md").write_text("partial\\n")
 child = subprocess.Popen([sys.executable, __file__, "child"], shell=False)
+(marker.parent / f"owned-{{child.pid}}").touch()
 for _ in range(3000):
     if (marker.parent / "stop-leader").exists() or child.poll() is not None:
         break
     sleep(0.01)
+if login:
+    print("Logged in using ChatGPT")
 """)
     codex.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setenv("MARKER", str(marker))
     launch = tick_command()
-    mode = getattr(request, "param", False)
+    if mode == "before-ready":
+        monkeypatch.setenv("PAUSE_BEFORE_READY", "1")
     if mode in ("login", "login-timeout"):
         monkeypatch.setenv("STALL_LOGIN", "1")
         if mode == "login-timeout":
@@ -3051,11 +3149,34 @@ for _ in range(3000):
             )
     if mode is True:
         launch = ["/bin/sh", "-c", "trap '' INT; exec \"$@\"", "--", *launch]
-    tick = subprocess.Popen(launch, cwd=channel, start_new_session=True, shell=False)
+    with (tmp_path / "tick.stderr").open("w") as errors:
+        tick = subprocess.Popen(launch, cwd=channel, stderr=errors, start_new_session=True, shell=False)
     try:
+        yield tick, runner, marker
+    finally:
+        stop_fixture_processes(tick, tmp_path)
+
+
+def test_agent_fixture_stops_before_readiness(channel, tmp_path, monkeypatch, review_pack, reap_orphans):
+    with running_agent(channel, tmp_path, monkeypatch, "before-ready") as (tick, _, marker):
+        deadline = monotonic() + 10
+        while not (tmp_path / "before-ready").exists():
+            assert tick.poll() is None
+            assert monotonic() < deadline
+            sleep(0.01)
+        assert not marker.exists()
+    for path in tmp_path.glob("owned-*"):
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(path.name.removeprefix("owned-")), 0)
+
+
+@pytest.fixture
+def dispatched_agent(channel, tmp_path, monkeypatch, review_pack, reap_orphans, request):
+    mode = getattr(request, "param", False)
+    with running_agent(channel, tmp_path, monkeypatch, mode) as (tick, runner, marker):
         deadline = monotonic() + 10
         while not marker.exists():
-            assert tick.poll() is None, "tick exited before dispatch"
+            assert tick.poll() is None, (tmp_path / "tick.stderr").read_text()
             assert monotonic() < deadline, "agent did not dispatch"
             sleep(0.01)
         leader, child, work = marker.read_text().strip().split(" ", 2)
@@ -3063,25 +3184,6 @@ for _ in range(3000):
             with pytest.raises(BlockingIOError):
                 flock(alive, LOCK_EX | LOCK_NB)
             yield tick, int(leader), int(child), Path(work), runner, alive
-    finally:
-        # Private stop files remain safe after the recorded PIDs are recycled.
-        (tmp_path / "stop-leader").touch()
-        (tmp_path / "stop-child").touch()
-        if tick.poll() is None:
-            tick.terminate()
-            try:
-                tick.wait(timeout=6)
-            except subprocess.TimeoutExpired:
-                tick.kill()
-                tick.wait(timeout=5)
-        if marker.exists():
-            group, member = map(int, marker.read_text().split()[:2])
-            if sys.platform == "linux":
-                for pid in (group, member):
-                    try:
-                        os.waitpid(pid, 0)
-                    except ChildProcessError:
-                        pass
 
 
 @pytest.mark.parametrize("dispatched_agent", [False, True], indirect=True, ids=["default", "ignored"])
