@@ -2961,6 +2961,21 @@ def test_killed_tick_during_agent_login_recovers_scratch(dispatched_agent, tmp_p
     assert adapter.calls == ["maker", "reviewer"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux post-kill procfs observer")
+@pytest.mark.parametrize("dispatched_agent", ["blocked-cleanup"], indirect=True)
+def test_blocked_post_kill_observation_retains_agent_scratch(dispatched_agent, tmp_path, adapter):
+    tick, _, _, work, runner, _ = dispatched_agent
+    tick.send_signal(signal.SIGTERM)
+    assert tick.wait(timeout=4) == 1
+    assert (tmp_path / "probe-started").exists()
+    assert "cleanup deadline" in (tmp_path / "tick.stderr").read_text()
+    assert (work / "script.md").read_text() == "partial\n"
+    assert (work.parents[1] / "pending-command").is_file()
+    recovered = runner.invoke(main, ["tick", "rain"])
+    assert recovered.exit_code == 0, recovered.output
+    assert not work.parent.exists()
+
+
 @pytest.mark.parametrize("dispatched_agent", ["login-timeout"], indirect=True)
 def test_login_timeout_stops_helper_before_removing_scratch(dispatched_agent):
     tick, leader, _, work, _, alive = dispatched_agent
@@ -3015,7 +3030,16 @@ def test_login_leader_exits_before_helper(channel, tmp_path, dispatched_agent, f
 def wait_for_exit(pid):
     if sys.platform == "linux":
         deadline = monotonic() + 5
-        while not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+        while True:
+            try:
+                if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                    return
+            except ChildProcessError:
+                # A private login reaper can still own (or have reaped) this helper.
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
             assert monotonic() < deadline
             sleep(0.01)
     else:
@@ -3052,10 +3076,22 @@ def stop_fixture_processes(tick, tmp_path):
         except subprocess.TimeoutExpired:
             tick.kill()
             tick.wait(timeout=max(0, deadline - monotonic()))
-    while True:
-        pending = []
-        for path in tmp_path.glob("owned-*"):
-            pid = int(path.name.removeprefix("owned-"))
+    # A child inherits its parent's shared registration lock across exec.
+    # Seal the roster only after every outstanding registrar has closed it.
+    (tmp_path / "closing").touch()
+    with (tmp_path / "registration").open("a") as registry:
+        while True:
+            try:
+                flock(registry, LOCK_EX | LOCK_NB)
+                break
+            except BlockingIOError:
+                assert monotonic() < deadline, "fixture registration did not close"
+                sleep(0.01)
+        (tmp_path / "closed").touch()
+        pending = [int(path.name.removeprefix("owned-")) for path in tmp_path.glob("owned-*")]
+    while pending:
+        remaining = []
+        for pid in pending:
             if sys.platform == "linux":
                 try:
                     if os.waitpid(pid, os.WNOHANG)[0] == pid:
@@ -3066,11 +3102,11 @@ def stop_fixture_processes(tick, tmp_path):
                 os.kill(pid, 0)
             except ProcessLookupError:
                 continue
-            pending.append(pid)
-        if not pending:
-            return
-        assert monotonic() < deadline, f"fixture processes still present: {pending}"
-        sleep(0.01)
+            remaining.append(pid)
+        pending = remaining
+        if pending:
+            assert monotonic() < deadline, f"fixture processes still present: {pending}"
+            sleep(0.01)
 
 
 @contextmanager
@@ -3084,12 +3120,26 @@ import os
 import signal
 import subprocess
 import sys
-from fcntl import LOCK_EX, flock
+from fcntl import LOCK_EX, LOCK_SH, flock
 from pathlib import Path
 from time import sleep
 
 marker = Path(os.environ["MARKER"])
+if sys.argv[1] == "child":
+    registry = os.fdopen(int(sys.argv[2]), "a")
+    if "LATE_REGISTRATION" in os.environ:
+        (marker.parent / "before-ready").touch()
+        for _ in range(1000):
+            if (marker.parent / "closing").exists():
+                break
+            sleep(0.01)
+else:
+    registry = (marker.parent / "registration").open("a")
+    flock(registry, LOCK_SH)
+if (marker.parent / "closed").exists():
+    sys.exit(1)
 (marker.parent / f"owned-{{os.getpid()}}").touch()
+(marker.parent / f"owned-{{os.getpgrp()}}").touch()
 login = sys.argv[-2:] == ["login", "status"]
 if login and ("STALL_LOGIN" not in os.environ or marker.exists()):
     print("Logged in using ChatGPT")
@@ -3102,6 +3152,10 @@ if marker.exists():
         Path("review.json").write_text('{{"defects":[]}}')
     sys.exit(0)
 if sys.argv[1] == "child":
+    registry.close()
+    if "LATE_REGISTRATION" in os.environ:
+        (marker.parent / "registered-late").write_text(str(os.getpid()))
+        sys.exit(0)
     # No inherited video lock: recovery must also check the group.
     with (Path.cwd() / "alive").open("w") as alive:
         flock(alive, LOCK_EX)
@@ -3112,7 +3166,7 @@ if sys.argv[1] == "child":
             sys.exit(0)
         draft = marker.with_suffix(".tmp")
         leader = os.getppid()
-        draft.write_text(f"{{leader}} {{os.getpid()}} {{Path.cwd()}}")
+        draft.write_text(f"{{os.getpgrp()}} {{os.getpid()}} {{Path.cwd()}}")
         draft.replace(marker)
         for _ in range(3000):
             if leader and os.getppid() != leader:
@@ -3126,8 +3180,13 @@ for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, signal.SIG_IGN)
 sys.stdin.read()
 Path("script.md").write_text("partial\\n")
-child = subprocess.Popen([sys.executable, __file__, "child"], shell=False)
-(marker.parent / f"owned-{{child.pid}}").touch()
+child = subprocess.Popen(
+    [sys.executable, __file__, "child", str(registry.fileno())],
+    pass_fds=(registry.fileno(),), shell=False,
+)
+if "LATE_REGISTRATION" not in os.environ:
+    (marker.parent / f"owned-{{child.pid}}").touch()
+registry.close()
 for _ in range(3000):
     if (marker.parent / "stop-leader").exists() or child.poll() is not None:
         break
@@ -3141,6 +3200,27 @@ if login:
     launch = tick_command()
     if mode == "before-ready":
         monkeypatch.setenv("PAUSE_BEFORE_READY", "1")
+    if mode == "late-registration":
+        monkeypatch.setenv("LATE_REGISTRATION", "1")
+    if mode == "blocked-cleanup":
+        fault = f"""
+import time
+from pathlib import Path
+def stall(*args):
+    Path({str(tmp_path / "probe-started")!r}).touch()
+    time.sleep(10)
+"""
+        setup = f"""
+from reel import stage_environment as stages
+{fault}
+stages.COMMAND_CLEANUP_SECONDS = 0.8
+anchor = "from reel import stage_environment\\n"
+stages._GENERATION_WORKER = stages._GENERATION_WORKER.replace(
+    anchor, anchor + {fault!r} + "if sys.argv[5] == 'killed': stall()\\n"
+)
+main()
+"""
+        launch[3] = launch[3].replace("main()", setup)
     if mode in ("login", "login-timeout"):
         monkeypatch.setenv("STALL_LOGIN", "1")
         if mode == "login-timeout":
@@ -3157,14 +3237,23 @@ if login:
         stop_fixture_processes(tick, tmp_path)
 
 
-def test_agent_fixture_stops_before_readiness(channel, tmp_path, monkeypatch, review_pack, reap_orphans):
-    with running_agent(channel, tmp_path, monkeypatch, "before-ready") as (tick, _, marker):
+@pytest.mark.parametrize("mode", ["before-ready", "late-registration"])
+def test_agent_fixture_stops_before_readiness(
+    channel, tmp_path, monkeypatch, review_pack, reap_orphans, mode
+):
+    with running_agent(channel, tmp_path, monkeypatch, mode) as (tick, _, marker):
         deadline = monotonic() + 10
         while not (tmp_path / "before-ready").exists():
             assert tick.poll() is None
             assert monotonic() < deadline
             sleep(0.01)
         assert not marker.exists()
+        if mode == "late-registration":
+            tick.kill()
+            tick.wait(timeout=5)
+    if mode == "late-registration":
+        late_pid = (tmp_path / "registered-late").read_text()
+        assert (tmp_path / f"owned-{late_pid}").exists()
     for path in tmp_path.glob("owned-*"):
         with pytest.raises(ProcessLookupError):
             os.kill(int(path.name.removeprefix("owned-")), 0)

@@ -670,7 +670,15 @@ def install_generation_view(stage_environment, directory, case, recovering, tick
         # procfs mount. A check of only the final file will miss the switch.
         if (path == str(os.getpid()) and fault == "reader-mount") or (path == "ns" and fault == "ns-mount"):
             return open_fd(covered, flags, *args, **kwargs)
-        if isinstance(path, str) and path.isdecimal() and path != str(os.getpid()) and "dir_fd" in kwargs:
+        # Only the generation query needs a synthetic leader. Post-kill
+        # verification inspects the actual processes in the isolated observer.
+        if (
+            isinstance(path, str)
+            and path.isdecimal()
+            and path != str(os.getpid())
+            and "dir_fd" in kwargs
+            and sys.argv[5] == "generation"
+        ):
             fd = open_fd("self", flags & ~os.O_NOFOLLOW, *args, **kwargs)
             leaders[fd] = path
             return fd
@@ -899,11 +907,6 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     if case == "visible-mount":
         with mounts.open("a") as stream:
             stream.write("23 22 0:8 / /proc/sys/kernel ro - proc proc ro\n")
-    elif case == "killed":
-        # The group is present but has no live members. Only a recorded
-        # SIGKILL permits this scan; the leader's start ticks have not changed.
-        scandir = os.scandir
-        monkeypatch.setattr(os, "scandir", lambda path: scandir(covered if path == "/proc" else path))
     probes = []
 
     def probe(group, sig):

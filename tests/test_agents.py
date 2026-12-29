@@ -513,7 +513,10 @@ def test_g1_snapshot_reader_rejects_revision_with_path_components(channel):
         "chatgpt",
         "api-key",
         "permission-error",
-        pytest.param("hidepid", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs")),
+        *[
+            pytest.param(case, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs"))
+            for case in ("hidepid", "missing-stat", "no-close-range")
+        ],
     ],
 )
 def test_codex_adapter_requires_chatgpt_and_guards_subprocess(
@@ -561,18 +564,33 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
     monkeypatch.setenv("CODEX_API_KEY", "test-only")
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
     monkeypatch.setenv("REEL_TEST_CHATGPT_LOGIN", "no" if login == "api-key" else "yes")
-    if login == "hidepid":
-        import builtins
-        from io import StringIO
+    restricted = login in {"hidepid", "missing-stat", "no-close-range"}
+    if restricted:
+        from reel import agents, stage_environment
 
-        open_file = builtins.open
-
-        def read_mounts(file, *args, **kwargs):
-            if file == "/proc/self/mountinfo":
-                return StringIO("22 20 0:7 / /proc rw - proc proc rw,hidepid=invisible\n")
-            return open_file(file, *args, **kwargs)
-
-        monkeypatch.setattr(builtins, "open", read_mounts)
+        monkeypatch.setattr(agents, "LOGIN_TIMEOUT_SECONDS", 2)
+        if login == "no-close-range":
+            monkeypatch.setattr(stage_environment, "CDLL", lambda name: object())
+        else:
+            # Restrict the isolated observer itself, not just the CLI's view.
+            fault = f"""
+import os
+from pathlib import Path
+Path({str(tmp_path / "observer-ran")!r}).touch()
+original_open = os.open
+def restricted_open(path, flags, *args, **kwargs):
+    if {login!r} == "hidepid" and path == "mountinfo":
+        raise PermissionError("restricted procfs")
+    if {login!r} == "missing-stat" and path == "stat" and os.readlink(
+        f"/proc/self/fd/{{kwargs['dir_fd']}}"
+    ) == "/proc":
+        raise FileNotFoundError("no global counters")
+    return original_open(path, flags, *args, **kwargs)
+os.open = restricted_open
+"""
+            anchor = "from reel import stage_environment\n"
+            worker = stage_environment._GENERATION_WORKER.replace(anchor, anchor + fault)
+            monkeypatch.setattr(stage_environment, "_GENERATION_WORKER", worker)
 
     def deny_launch(*args, **kwargs):
         raise PermissionError("test permission failure")
@@ -582,8 +600,10 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
             patch.setattr("reel.agents.run_command_process", deny_launch)
         result = runner.invoke(main, ["tick", "rain"])
     official = storage / "rain/artifacts/write/script.md"
-    if login in {"chatgpt", "hidepid"}:
+    if login == "chatgpt" or restricted:
         assert result.exit_code == 0, result.output
+        if login in {"hidepid", "missing-stat"}:
+            assert (tmp_path / "observer-ran").exists()
         assert official.read_text() == "Codex adapter wrote this.\n"
     else:
         assert result.exit_code == 1, result.output

@@ -2269,7 +2269,8 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
                 pending.pid,
                 signalled=pending.signalled,
                 generation=pending.generation,
-                agent_namespace=namespace if scratch.suffix == AGENT_SCRATCH_SUFFIX else None,
+                namespace=namespace,
+                agent=scratch.suffix == AGENT_SCRATCH_SUFFIX,
                 darwin_id=pending.darwin_id,
             )
         except (ReelError, OSError) as error:

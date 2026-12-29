@@ -54,11 +54,34 @@ import os
 import signal
 import sys
 
-fd, request_fd = map(int, sys.argv[2:])
+fd, request_fd, reap_login = map(int, sys.argv[2:])
 os.set_inheritable(fd, False)
 # Only the supervisor writes to this private socket.
 with os.fdopen(request_fd, "rb") as stream:
     cwd, command, env = marshal.load(stream)
+if reap_login:
+    # This isolated session leader, never the CLI, adopts orphaned login
+    # helpers. ECHILD proves completion even without a readable procfs.
+    from ctypes import CDLL, get_errno
+    pr_set_child_subreaper = 36
+    if CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0):
+        raise OSError(get_errno(), "Cannot supervise login descendants")
+    login_pid = os.fork()
+    if login_pid:
+        result = None
+        while True:
+            try:
+                pid, status = os.waitpid(-1, 0)
+            except ChildProcessError:
+                break
+            if pid == login_pid:
+                result = os.waitstatus_to_exitcode(status)
+        if result is None:
+            os._exit(1)
+        # Separate from the target's exec error at the start of this file.
+        os.pwrite(fd, b"drained", 32)
+        os._exit(result if result >= 0 else 128 - result)
+
 # Python ignores signals that Popen would normally restore for the target.
 for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
     if (signum := getattr(signal, name, None)) is not None:
@@ -276,6 +299,7 @@ def _run_command(
             error_fd = start_error.fileno()
             request_fd = bootstrap.fileno()
             request = dumps(native)
+            reap_login = login and sys.platform == "linux"
             supervisor.setblocking(False)
             if monotonic() >= deadline:
                 raise TimeoutExpired(executable, timeout)
@@ -291,6 +315,7 @@ def _run_command(
                     "--",
                     str(error_fd),
                     str(request_fd),
+                    str(int(reap_login)),
                 ],
                 env=_bootstrap_environment(),
                 stdin=stdin,
@@ -312,8 +337,12 @@ def _run_command(
                     interrupted,
                     supervisor,
                     request,
-                    login_namespace=namespace if login else None,
+                    wait_for_helpers=login and not reap_login,
                 )
+                if reap_login and os.pread(error_fd, 7, 32) != b"drained":
+                    # The supervisor itself died. Still own its unreaped PGID;
+                    # cancel the group rather than trusting the exit status.
+                    raise OSError("Login supervisor exited without confirming shutdown.")
                 # Darwin's controller must settle its own interrupts before
                 # this worker can release the unreaped group leader.
                 if confirm_exit is not None:
@@ -329,7 +358,7 @@ def _run_command(
                     if isinstance(error, ChildProcessError):
                         # Without our child we no longer pin the PGID.
                         raise error
-                    _stop_command_group(process, record_signal)
+                    _stop_command_group(process, record_signal, namespace)
                 except (OSError, TimeoutExpired) as cleanup_error:
                     if isinstance(error, TimeoutExpired):
                         reason = f"timed out after {timeout:g} seconds"
@@ -349,7 +378,7 @@ def _run_command(
             if login:
                 prepare_agent_scratch(scratch)
             start_error.seek(0)
-            if message := start_error.read(32):
+            if message := start_error.read(32).rstrip(b"\0"):
                 phase, number = message.split()
                 errno = int(number)
                 raise OSError(errno, strerror(errno), cwd if phase == b"cwd" else executable)
@@ -369,7 +398,7 @@ def _wait_for_process_exit(
     supervisor: socket,
     request: bytes,
     *,
-    login_namespace: str | None,
+    wait_for_helpers: bool,
 ) -> None:
     """Observe exit without reaping, so the leader still pins the group."""
     if sys.platform == "darwin":
@@ -386,15 +415,12 @@ def _wait_for_process_exit(
         if interrupted():
             raise KeyboardInterrupt
         if exited:
-            if login_namespace is None:
+            if not wait_for_helpers:
                 return
             # A login helper may still own scratch. Keep the leader pinned and
             # cancellation armed until the whole group is quiescent, before
             # Darwin acknowledges completion or either platform calls wait().
-            if sys.platform == "linux":
-                drained = _linux_evidence(pid, login_namespace, "zombies", deadline) == b"drained"
-            else:
-                drained = _command_group_is_drained(pid, signalled=False)
+            drained = _command_group_is_drained(pid, signalled=False)
             if interrupted():
                 raise KeyboardInterrupt
             if drained and monotonic() < deadline:
@@ -677,7 +703,7 @@ def stop_process_group(process: Popen[bytes] | Popen[str]) -> None:
     process.wait()
 
 
-def _stop_command_group(process: Popen[bytes], record_signal: Callable[[], None]) -> None:
+def _stop_command_group(process: Popen[bytes], record_signal: Callable[[], None], namespace: str) -> None:
     deadline = monotonic() + COMMAND_CLEANUP_SECONDS
     signalled = False
     while monotonic() < deadline:
@@ -697,7 +723,13 @@ def _stop_command_group(process: Popen[bytes], record_signal: Callable[[], None]
         # Probe before reaping the leader so its PID still pins the PGID.
         if monotonic() >= deadline:
             raise TimeoutExpired(process.args, COMMAND_CLEANUP_SECONDS)
-        if _command_group_is_drained(process.pid):
+        if sys.platform == "linux":
+            # Even opening a PID's stat can stall. A late or failed observer
+            # cannot release the journal or extend the shared cleanup deadline.
+            drained = signalled and _linux_evidence(process.pid, namespace, "killed", deadline) == b"drained"
+        else:
+            drained = _command_group_is_drained(process.pid)
+        if drained and monotonic() < deadline:
             process.wait(timeout=max(0.0, deadline - monotonic()))
             return
         remaining = deadline - monotonic()
@@ -950,8 +982,8 @@ def _read_procfs(root: int, pgid: int, namespace: str, query: str) -> bytes | No
         namespaces = directory("ns", reader)
         if link("pid", namespaces) != f"pid:[{namespace.partition(':')[2]}]":
             return None
-        if query == "zombies":
-            if _linux_zombie_session(pgid, root, verified_open, read):
+        if query in ("zombies", "killed"):
+            if _linux_zombie_session(pgid, root, verified_open, read, killed=query == "killed"):
                 if _require_visible_procfs(reader_open, generation=False) == str(mount):
                     return b"drained"
             return None
@@ -984,19 +1016,18 @@ def command_group_is_drained(
     *,
     signalled: bool = True,
     generation: CommandGeneration | None = None,
-    agent_namespace: str | None = None,
+    namespace: str,
+    agent: bool,
     darwin_id: int | None = None,
 ) -> bool:
     """Passively confirm that a command group has no live members."""
     if sys.platform != "darwin":
         if _command_group_is_drained(pgid, signalled=signalled, generation=generation):
             return True
-        return (
-            sys.platform == "linux"
-            and agent_namespace is not None
-            and not signalled
-            and _linux_evidence(pgid, agent_namespace, "zombies") == b"drained"
-        )
+        if sys.platform != "linux" or not (agent or signalled):
+            return False
+        query = "killed" if signalled else "zombies"
+        return _linux_evidence(pgid, namespace, query) == b"drained"
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.
     process = subprocess.Popen(
@@ -1033,7 +1064,10 @@ def _command_group_is_drained(
     except PermissionError:
         if sys.platform == "linux" and not signalled:
             return False
-    if sys.platform == "linux" and not signalled:
+    if sys.platform == "linux":
+        if signalled:
+            # Only the isolated observer may walk procfs for a surviving group.
+            return False
         # A scan can miss a fork. Linux retains the PID allocation while any
         # old group/session member remains (kernel/pid.c, __change_pid).
         # Nonleader exec preserves leader start_boottime (fs/exec.c, de_thread).
@@ -1051,9 +1085,6 @@ def _command_group_is_drained(
 def _group_has_live_processes(pgid: int) -> bool:
     if sys.platform == "darwin":
         return _darwin_group_has_live_processes(pgid)
-    if sys.platform == "linux":
-        _require_visible_procfs()
-        return _linux_group_has_live_processes(pgid)
     processes = run(
         ["/bin/ps", "-A", "-o", "pgid=", "-o", "stat="],
         env={"LC_ALL": "C"},
@@ -1144,6 +1175,8 @@ def _linux_zombie_session(
     root: int,
     verified_open: Callable[[str, int, int], int],
     read: Callable[[str, int], bytes],
+    *,
+    killed: bool,
 ) -> bool:
     # A fork can escape a passive scan. Require a fork-free interval on the
     # same pinned procfs as the PID directories. Missing counters, overmounts
@@ -1156,8 +1189,10 @@ def _linux_zombie_session(
         raise OSError("Cannot verify the kernel fork count.")
 
     session = str(pgid).encode()
+    identity = os.getpgid if killed else os.getsid
     for _ in range(3):
-        before = forks()
+        # A successful Linux group kill serializes with fork publication.
+        before = None if killed else forks()
         zombie = False
         os.lseek(root, 0, os.SEEK_SET)
         with os.scandir(root) as entries:
@@ -1165,7 +1200,7 @@ def _linux_zombie_session(
                 if not entry.name.isdecimal():
                     continue
                 try:
-                    if os.getsid(int(entry.name)) != pgid:
+                    if identity(int(entry.name)) != pgid:
                         continue
                 except ProcessLookupError:
                     continue
@@ -1179,38 +1214,10 @@ def _linux_zombie_session(
                 if len(fields) < 18 or fields[3] != session or fields[0] != b"Z" or fields[17] != b"1":
                     return False
                 zombie |= fields[2] == session
+        if killed:
+            return True
         if before == forks():
             return zombie
-    return False
-
-
-def _linux_group_has_live_processes(pgid: int) -> bool:
-    group = str(pgid).encode()
-    # Linux serializes group signalling with fork publication, and a fork
-    # that loses the race to SIGKILL is aborted. No new member can appear
-    # behind this scan after a successful group kill.
-    with os.scandir("/proc") as entries:
-        for entry in entries:
-            if not entry.name.isdecimal():
-                continue
-            try:
-                if os.getpgid(int(entry.name)) != pgid:
-                    continue
-            except ProcessLookupError:
-                continue
-            try:
-                with open(f"{entry.path}/stat", "rb") as stat:
-                    # The executable name can contain spaces and ')'.
-                    fields = stat.read().rpartition(b") ")[2].split(maxsplit=18)
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                # Group membership was observed, but its state is unknown.
-                return True
-            # Fields 3, 5, and 20: state, pgrp, and number of threads.
-            # A changed group can mean we raced with exit or a leader change.
-            if len(fields) < 18 or fields[2] != group or fields[0] != b"Z" or fields[17] != b"1":
-                return True
-    # Do not accept a negative scan if the procfs view became restricted.
-    _require_visible_procfs()
     return False
 
 
