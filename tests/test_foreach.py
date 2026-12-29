@@ -677,6 +677,45 @@ def test_cached_check_details_follow_video_and_current_item_scope(channel, scene
     assert "DETAIL-RUN-1" not in current
 
 
+def test_interrupted_foreach_status_keeps_other_failed_item_detail(channel, scene_pack, monkeypatch):
+    pack, plan, brief = scene_pack
+    add_clip_check(pack)
+    intro = "- {id: intro, data: {text: bad intro}}\n"
+    end = "- {id: end, data: {text: end}}\n"
+    plan.write_text(intro + end)
+    start(brief)
+    first = failure("tick", "rain")
+    assert "render[intro]: failed" in first
+    assert "Detailed check output" in first
+
+    plan.write_text(end + intro)
+    install = Promotion.install
+
+    def interrupt(promotion, candidate):
+        if promotion.item == "end":
+            raise KeyboardInterrupt
+        install(promotion, candidate)
+
+    monkeypatch.setattr(Promotion, "install", interrupt)
+    assert "Aborted!" in failure("tick", "rain")
+
+    status = invoke("status", "rain")
+    assert "render: blocked" in status
+    assert "render[end]" in status
+    assert "Interrupted; run reel tick." in status
+    assert (
+        "render[intro]: Check pack demo/clip-ok did not pass for artifact 'clip': Detailed check output"
+        in status
+    )
+
+    (channel / "videos/rain/artifacts/write/scenes.yaml").write_text(end)
+    retired = invoke("status", "rain")
+    assert "Interrupted; run reel tick." in retired
+    assert "render[intro]" not in retired
+    assert "Detailed check output" not in retired
+    assert (pack / "check-log").read_text().splitlines() == ["bad intro", "end"]
+
+
 def test_approval_reruns_only_the_checks_of_edited_items(channel, scene_pack):
     pack, _, brief = scene_pack
     add_gate(pack)

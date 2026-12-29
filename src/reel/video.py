@@ -2152,15 +2152,18 @@ def video_status(root: Path, name: str) -> VideoStatus:
         for stage, progress in state.stages.items():
             if progress.status != "running":
                 continue
-            detail = status.stages[stage].detail
+            report = status.stages[stage]
+            detail = report.detail
             if progress.active_items is not None:
                 recorded = foreach_progress_detail(stage, progress)
-                if detail and status.stages[stage].status != "running":
+                if detail and report.status != "running":
                     recorded = f"{recorded}. {detail}"
                 detail = recorded
             interrupted = "Interrupted; run reel tick."
-            status.stages[stage] = StageReport(
-                "blocked", f"{detail.rstrip('.')}. {interrupted}" if detail else interrupted
+            status.stages[stage] = replace(
+                report,
+                status="blocked",
+                detail=f"{detail.rstrip('.')}. {interrupted}" if detail else interrupted,
             )
         return _status_check_details(root, video, state, status)
     return deferred_status(VideoState.load(video))
