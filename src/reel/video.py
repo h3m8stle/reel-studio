@@ -152,6 +152,7 @@ from reel.stage_environment import (
     CompletedCommandInterrupt,
     command_group_is_drained,
     command_pid_namespace,
+    prepare_agent_scratch,
     require_outside_stage,
     run_command_process,
 )
@@ -2191,10 +2192,15 @@ class _PendingCommand:
         if self.pid is None:
             return f"{message}: preparing an agent."
         if self.scratch.suffix == AGENT_SCRATCH_SUFFIX:
+            guidance = (
+                " If only zombies remain, have their parent reap them or restore access to /proc/stat."
+                if self.namespace != b"-"
+                else ""
+            )
             return (
                 f"{message}: agent process group {self.pid} may still be active. "
                 "Wait for tick to finish. If it was interrupted, verify the group belongs to "
-                "the previous agent, stop it if still running, then retry."
+                f"the previous agent and stop it if still running.{guidance} Then retry."
             )
         return f"{message}: a previous command is still stopping."
 
@@ -3799,7 +3805,7 @@ def _stage_scratch(staging: Path, stage: Stage) -> Iterator[Path]:
         # Publish before mkdir. The supervisor atomically replaces this record
         # with the group identity before allowing the target to exec.
         scratch = staging / f"{stage.id[:32]}-{uuid4().hex}{AGENT_SCRATCH_SUFFIX}"
-        write_atomically(staging / PENDING_COMMAND_FILE, f"preparing {scratch.name}\n".encode("ascii"))
+        prepare_agent_scratch(scratch)
         scratch.mkdir(mode=0o700)
     else:
         scratch = Path(mkdtemp(prefix="command-", dir=staging))

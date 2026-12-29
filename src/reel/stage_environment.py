@@ -25,6 +25,8 @@ from time import monotonic, sleep
 from types import FrameType
 from typing import TextIO, cast
 
+from reel.storage import write_atomically
+
 IN_STAGE_ENV = "REEL_IN_STAGE"
 COMMAND_CLEANUP_SECONDS = 5.0
 PENDING_COMMAND_FILE = "pending-command"
@@ -34,7 +36,7 @@ _DARWIN_EXIT_READY = b"R"
 _DARWIN_EXIT_ACCEPTED = b"A"
 
 type _NativeCommand = tuple[bytes, list[bytes], dict[bytes, bytes]]
-type _SupervisorRequest = tuple[_NativeCommand, str, str, str, float, float, float]
+type _SupervisorRequest = tuple[_NativeCommand, str, str, str, float, float, float, bool]
 type _SupervisorReply = tuple[str, int | str | tuple[int | None, str, str | None]]
 _BOOTSTRAP_LIBRARY_PATHS = (
     "LD_LIBRARY_PATH",
@@ -142,6 +144,10 @@ def _defer_interrupts(*, agent: bool = False) -> Iterator[Callable[[], bool]]:
         raise KeyboardInterrupt
 
 
+def prepare_agent_scratch(scratch: Path) -> None:
+    write_atomically(scratch.parent / PENDING_COMMAND_FILE, f"preparing {scratch.name}\n".encode("ascii"))
+
+
 def run_command_process(
     command: list[str],
     *,
@@ -153,6 +159,7 @@ def run_command_process(
     scratch: Path,
     stdin: int = DEVNULL,
     stderr: int = STDOUT,
+    login: bool = False,
 ) -> int:
     # Convert to native bytes before either isolated interpreter can apply its locale.
     native = (
@@ -163,7 +170,7 @@ def run_command_process(
     deadline = monotonic() + timeout
     if sys.platform == "darwin":
         return _run_darwin_command(
-            native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, stdin, stderr
+            native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, stdin, stderr, login
         )
     try:
         if sys.platform == "linux" and scratch.suffix != AGENT_SCRATCH_SUFFIX:
@@ -185,6 +192,7 @@ def run_command_process(
         namespace=namespace,
         stdin=stdin,
         stderr=stderr,
+        login=login,
     )
 
 
@@ -250,6 +258,7 @@ def _run_command(
     namespace: str = "-",
     stdin: int = DEVNULL,
     stderr: int = STDOUT,
+    login: bool = False,
     confirm_exit: Callable[[Callable[[], bool]], None] | None = None,
 ) -> int:
     completed = False
@@ -329,7 +338,19 @@ def _run_command(
                         f"Command {reason}; could not confirm its process group stopped: {detail}."
                     ) from cleanup_error
                 raise
-            result = process.wait()
+            if login:
+                # Do not hand off scratch until every login helper is gone.
+                # After reaping, only a passive check is safe.
+                try:
+                    result = process.wait()
+                    drained = _command_group_is_drained(process.pid, signalled=False)
+                except (KeyboardInterrupt, OSError) as error:
+                    raise CommandCleanupError(f"Cannot verify login group shutdown: {error}") from error
+                if not drained:
+                    raise CommandCleanupError("Login helper group is still running. Stop it and retry.")
+                prepare_agent_scratch(scratch)
+            else:
+                result = process.wait()
             start_error.seek(0)
             if message := start_error.read(32):
                 phase, number = message.split()
@@ -417,7 +438,7 @@ def _darwin_worker_args(mode: str, *args: str) -> list[str]:
 
 def _darwin_supervise(request: _SupervisorRequest, lock_fd: int, controller: socket) -> _SupervisorReply:
     global COMMAND_CLEANUP_SECONDS
-    native, executable, cwd, scratch, timeout, deadline, COMMAND_CLEANUP_SECONDS = request
+    native, executable, cwd, scratch, timeout, deadline, COMMAND_CLEANUP_SECONDS, login = request
     try:
         return "exit", _run_command(
             native,
@@ -430,6 +451,7 @@ def _darwin_supervise(request: _SupervisorRequest, lock_fd: int, controller: soc
             deadline,
             stdin=0,
             stderr=2,
+            login=login,
             confirm_exit=lambda interrupted: _darwin_confirm_exit(controller, interrupted),
         )
     except CommandCleanupError as error:
@@ -465,6 +487,18 @@ def _darwin_confirm_exit(controller: socket, interrupted: Callable[[], bool]) ->
     raise CommandCleanupError("Command completion could not be confirmed by the CLI.")
 
 
+def _target_published(scratch: Path) -> bool:
+    journal = scratch.parent / PENDING_COMMAND_FILE
+    try:
+        fd = os.open(journal, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            return stream.read(513) != f"preparing {scratch.name}\n".encode("ascii")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def _run_darwin_command(
     native: _NativeCommand,
     executable: str,
@@ -476,6 +510,7 @@ def _run_darwin_command(
     deadline: float,
     stdin: int,
     stderr: int,
+    login: bool,
 ) -> int:
     # XNU can wait uninterruptibly in a group operation while a member execs.
     # The isolated supervisor owns the unreaped group leader and inherits the
@@ -491,7 +526,7 @@ def _run_darwin_command(
         ):
             request_fd, outcome_fd = worker.fileno(), outcome.fileno()
             request = dumps(
-                (native, executable, cwd, str(scratch), timeout, deadline, COMMAND_CLEANUP_SECONDS)
+                (native, executable, cwd, str(scratch), timeout, deadline, COMMAND_CLEANUP_SECONDS, login)
             )
             controller.setblocking(False)
             process = subprocess.Popen(
@@ -516,8 +551,7 @@ def _run_darwin_command(
                 raise CommandCleanupError(
                     f"Could not confirm the command supervisor stopped: {error}."
                 ) from error
-            if status == -SIGINT and cancelled and not (scratch.parent / PENDING_COMMAND_FILE).exists():
-                # An interrupted startup never published a target identity.
+            if status == -SIGINT and cancelled and not _target_published(scratch):
                 raise KeyboardInterrupt
             outcome.seek(0)
             try:
@@ -720,13 +754,23 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from reel import stage_environment
 
-generation = stage_environment._observe_generation(int(sys.argv[3]), sys.argv[4])
-if generation is not None:
-    sys.stdout.buffer.write(generation.encode())
+evidence = stage_environment._observe_procfs(int(sys.argv[3]), sys.argv[4], sys.argv[5])
+if evidence is not None:
+    sys.stdout.buffer.write(evidence)
 """
 
 
 def _command_generation(pgid: int, namespace: str, deadline: float | None = None) -> CommandGeneration | None:
+    evidence = _linux_evidence(pgid, namespace, "generation", deadline)
+    if evidence is None:
+        return None
+    try:
+        return CommandGeneration.parse(namespace.encode("ascii"), evidence)
+    except ValueError:
+        return None
+
+
+def _linux_evidence(pgid: int, namespace: str, query: str, deadline: float | None = None) -> bytes | None:
     if sys.platform != "linux" or get_native_id() != os.getpid():
         return None
     # Even O_PATH followed by statx can stall on a transient FUSE overmount.
@@ -743,12 +787,12 @@ def _command_generation(pgid: int, namespace: str, deadline: float | None = None
     # off the lock owner as well as bounding the worker's own I/O. The
     # launcher owns any late child; its result cannot change the journal.
     finished = Event()
-    result: CommandGeneration | None = None
+    result: bytes | None = None
 
     def observe() -> None:
         nonlocal result
         try:
-            result = _run_generation_observer(pgid, namespace, until)
+            result = _run_procfs_observer(pgid, namespace, query, until)
         finally:
             finished.set()
 
@@ -761,7 +805,7 @@ def _command_generation(pgid: int, namespace: str, deadline: float | None = None
     return result
 
 
-def _run_generation_observer(pgid: int, namespace: str, until: float) -> CommandGeneration | None:
+def _run_procfs_observer(pgid: int, namespace: str, query: str, until: float) -> bytes | None:
     # Use only the absolute import path already supplied by Python. Resolving
     # symlinks here could itself stall on the module's backing filesystem.
     module = Path(__file__)
@@ -793,6 +837,7 @@ def _run_generation_observer(pgid: int, namespace: str, until: float) -> Command
                 "--",
                 str(pgid),
                 namespace,
+                query,
             ],
             env=_bootstrap_environment(),
             stdin=DEVNULL,
@@ -814,12 +859,12 @@ def _run_generation_observer(pgid: int, namespace: str, until: float) -> Command
                 process.stdout.close()
         if process.returncode != 0 or not output:
             return None
-        return CommandGeneration.parse(namespace.encode("ascii"), output)
+        return output
     except (OSError, ValueError):
         return None
 
 
-def _observe_generation(pgid: int, namespace: str) -> CommandGeneration | None:
+def _observe_procfs(pgid: int, namespace: str, query: str) -> bytes | None:
     # Only use the verified 64-bit Linux statfs/statx layouts.
     if sizeof(c_void_p) != 8 or os.uname().machine not in {"x86_64", "aarch64"}:
         return None
@@ -827,12 +872,12 @@ def _observe_generation(pgid: int, namespace: str) -> CommandGeneration | None:
         return None
     root = os.open("/proc", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
-        return _read_generation(root, pgid, namespace)
+        return _read_procfs(root, pgid, namespace, query)
     finally:
         os.close(root)
 
 
-def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration | None:
+def _read_procfs(root: int, pgid: int, namespace: str, query: str) -> bytes | None:
     # Verify the root independently of the mountinfo file we are about to trust.
     libc = CDLL(None)
     filesystem = create_string_buffer(256)
@@ -889,10 +934,15 @@ def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration 
         def reader_open(path: str, flags: int) -> int:
             return verified_open(path.removeprefix("/proc/self/"), flags, reader)
 
-        if _require_visible_procfs(reader_open) != str(mount):
+        if _require_visible_procfs(reader_open, generation=query == "generation") != str(mount):
             return None
         namespaces = directory("ns", reader)
         if link("pid", namespaces) != f"pid:[{namespace.partition(':')[2]}]":
+            return None
+        if query == "zombies":
+            if _linux_zombie_session(pgid, root, verified_open, read):
+                if _require_visible_procfs(reader_open, generation=False) == str(mount):
+                    return b"drained"
             return None
         # stat uses the reader's clock; timens_offsets describes its children.
         if link("time", namespaces) != link("time_for_children", namespaces):
@@ -915,7 +965,7 @@ def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration 
     fields = stat.rpartition(b") ")[2].split(maxsplit=20)
     if not stat.startswith(pid + b" (") or len(fields) < 21 or fields[2] != pid or fields[3] != pid:
         return None
-    return CommandGeneration(namespace, boot, _start_ticks(fields[19]))
+    return CommandGeneration(namespace, boot, _start_ticks(fields[19])).encode()
 
 
 def command_group_is_drained(
@@ -930,7 +980,12 @@ def command_group_is_drained(
     if sys.platform != "darwin":
         if _command_group_is_drained(pgid, signalled=signalled, generation=generation):
             return True
-        return sys.platform == "linux" and agent and not signalled and _linux_zombie_session(pgid)
+        return (
+            sys.platform == "linux"
+            and agent
+            and not signalled
+            and _linux_evidence(pgid, command_pid_namespace(), "zombies") == b"drained"
+        )
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.
     process = subprocess.Popen(
@@ -1004,7 +1059,9 @@ def _group_has_live_processes(pgid: int) -> bool:
     )
 
 
-def _require_visible_procfs(opener: Callable[[str, int], int] | None = None) -> str:
+def _require_visible_procfs(
+    opener: Callable[[str, int], int] | None = None, *, generation: bool = True
+) -> str:
     # A hidden process need not appear in a /proc directory scan at all.
     # Reject restricted views even when this caller can still see itself.
     roots: dict[str, tuple[str, str]] = {}
@@ -1019,15 +1076,22 @@ def _require_visible_procfs(opener: Callable[[str, int], int] | None = None) -> 
                 # In a mount stack the lower mount is the parent of the
                 # mount above it; only the topmost mount is visible.
                 covered_roots.add(fields[1])
-            elif opener is not None and path in {
-                "/proc/sys",
-                "/proc/sys/kernel",
-                "/proc/sys/kernel/random",
-                "/proc/sys/kernel/random/boot_id",
-                "/proc/self/ns/time",
-                "/proc/self/ns/time_for_children",
-                "/proc/self/timens_offsets",
-            }:
+            # Only generation evidence reads the boot ID and time namespace.
+            # Containers often mount /proc/sys read-only over the procfs root.
+            elif (
+                generation
+                and opener is not None
+                and path
+                in {
+                    "/proc/sys",
+                    "/proc/sys/kernel",
+                    "/proc/sys/kernel/random",
+                    "/proc/sys/kernel/random/boot_id",
+                    "/proc/self/ns/time",
+                    "/proc/self/ns/time_for_children",
+                    "/proc/self/timens_offsets",
+                }
+            ):
                 break
             elif path in {
                 "/proc/self",
@@ -1064,41 +1128,48 @@ def _require_visible_procfs(opener: Callable[[str, int], int] | None = None) -> 
     raise OSError("Command supervision requires unrestricted /proc in the current PID namespace.")
 
 
-def _linux_forks() -> int:
-    with open("/proc/stat", "rb") as stats:
-        for line in stats:
-            if line.startswith(b"processes "):
-                return int(line.split()[1])
-    raise OSError("Cannot verify the kernel fork count.")
+def _linux_zombie_session(
+    pgid: int,
+    root: int,
+    verified_open: Callable[[str, int, int], int],
+    read: Callable[[str, int], bytes],
+) -> bool:
+    # A fork can escape a passive scan. Require a fork-free interval on the
+    # same pinned procfs as the PID directories. Missing counters, overmounts
+    # and stalled reads yield no evidence, never permission to delete.
+    def forks() -> int:
+        with os.fdopen(verified_open("stat", os.O_RDONLY, root), "rb") as stats:
+            for line in stats:
+                if line.startswith(b"processes "):
+                    return int(line.split()[1])
+        raise OSError("Cannot verify the kernel fork count.")
 
-
-def _linux_zombie_session(pgid: int) -> bool:
-    # An unsignalled group can fork behind a /proc walk. Require a fork-free
-    # interval and check the entire setsid session: a live sibling could move
-    # into the group. Only a positive observation of dead members counts.
-    mount = _require_visible_procfs()
     session = str(pgid).encode()
     for _ in range(3):
-        before = _linux_forks()
+        before = forks()
         zombie = False
-        with os.scandir("/proc") as entries:
+        os.lseek(root, 0, os.SEEK_SET)
+        with os.scandir(root) as entries:
             for entry in entries:
                 if not entry.name.isdecimal():
                     continue
                 try:
                     if os.getsid(int(entry.name)) != pgid:
                         continue
-                    with open(f"{entry.path}/stat", "rb") as stat:
-                        fields = stat.read().rpartition(b") ")[2].split(maxsplit=18)
                 except ProcessLookupError:
                     continue
-                except FileNotFoundError:
-                    return False
+                member = verified_open(entry.name, os.O_RDONLY | os.O_DIRECTORY, root)
+                try:
+                    fields = read("stat", member).rpartition(b") ")[2].split(maxsplit=18)
+                finally:
+                    os.close(member)
+                # A zombie leader can have live threads. A live sibling in
+                # another group in the same session can still join this one.
                 if len(fields) < 18 or fields[3] != session or fields[0] != b"Z" or fields[17] != b"1":
                     return False
                 zombie |= fields[2] == session
-        if before == _linux_forks():
-            return zombie and mount == _require_visible_procfs()
+        if before == forks():
+            return zombie
     return False
 
 
@@ -1172,13 +1243,13 @@ def _darwin_unique_id(pid: int) -> int | None:
 
 
 def _darwin_session_replaced(pgid: int, recorded: int) -> bool:
-    # A missing leader does not imply its children are gone. Only a different
-    # session leader with stable identity proves the numeric ID was reused.
+    # A missing leader does not imply its children are gone. A different
+    # group leader proves reuse, including a job in an existing session.
     current = _darwin_unique_id(pgid)
     if not current or current == recorded:
         return False
     try:
-        return os.getsid(pgid) == pgid and _darwin_unique_id(pgid) == current
+        return os.getpgid(pgid) == pgid and _darwin_unique_id(pgid) == current
     except ProcessLookupError:
         return False
 

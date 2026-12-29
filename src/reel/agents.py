@@ -5,7 +5,7 @@ from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, environ, fdopen, fstat
 from os import open as open_fd
 from pathlib import Path
 from stat import S_ISREG
-from subprocess import DEVNULL, PIPE, STDOUT, CompletedProcess, TimeoutExpired, run
+from subprocess import DEVNULL, STDOUT, CompletedProcess, TimeoutExpired
 from tempfile import TemporaryFile
 from typing import Protocol, TextIO
 
@@ -13,9 +13,10 @@ from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofol
 from reel.fingerprint import VideoParam
 from reel.integrity import ArtifactCopy, FileCopy
 from reel.pipeline import BLOCKED_FILENAME, REVIEW_FILENAME, AgentStage
-from reel.stage_environment import IN_STAGE_ENV, run_command_process
+from reel.stage_environment import IN_STAGE_ENV, CommandCleanupError, run_command_process
 
 BLOCKED_LIMIT = 4096
+LOGIN_TIMEOUT_SECONDS = 10
 # How long one agent run may take before it is killed and counted as a failed
 # attempt (ADR-0017). A module constant: a channel setting would change the
 # channel file format, which needs the owner's approval.
@@ -82,20 +83,22 @@ def login_status(
     name: str, command: list[str], work: Path, env: dict[str, str], lock_fd: int, *, install: str, retry: str
 ) -> CompletedProcess[str]:
     try:
-        return run(
-            command,
-            cwd=work,
-            env=env,
-            stdin=DEVNULL,
-            pass_fds=(lock_fd,),
-            stdout=PIPE,
-            stderr=STDOUT,
-            text=True,
-            errors="replace",
-            timeout=10,
-            check=False,
-            shell=False,
-        )
+        with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
+            status = run_command_process(
+                command,
+                cwd=work,
+                env=env,
+                log=output,
+                lock_fd=lock_fd,
+                timeout=LOGIN_TIMEOUT_SECONDS,
+                scratch=work.parent,
+                login=True,
+            )
+            output.seek(0)
+            return CompletedProcess(command, status, output.read())
+    except CommandCleanupError:
+        # Uncertain ownership must retain scratch and the inherited lock.
+        raise
     except FileNotFoundError as error:
         raise StagePrerequisiteError(f"{name} CLI is unavailable. {install}") from error
     except OSError as error:

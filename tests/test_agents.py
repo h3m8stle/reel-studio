@@ -579,7 +579,7 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
 
     with monkeypatch.context() as patch:
         if login == "permission-error":
-            patch.setattr("reel.agents.run", deny_launch)
+            patch.setattr("reel.agents.run_command_process", deny_launch)
         result = runner.invoke(main, ["tick", "rain"])
     official = storage / "rain/artifacts/write/script.md"
     if login in {"chatgpt", "hidepid"}:
