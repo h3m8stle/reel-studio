@@ -1,24 +1,39 @@
-from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from enum import StrEnum
 from hashlib import file_digest, sha256
 from json import dumps
-from os import close, environ, fstat, read
+from os import (
+    O_CREAT,
+    O_DIRECTORY,
+    O_EXCL,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    O_RDONLY,
+    O_WRONLY,
+    close,
+    environ,
+    fdopen,
+    fstat,
+    fsync,
+    mkdir,
+    read,
+    replace,
+    unlink,
+)
+from os import open as open_fd
 from pathlib import Path
 from stat import S_ISREG
 from subprocess import DEVNULL, Popen, TimeoutExpired
 from tempfile import TemporaryFile
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import ValidationError
 
-from reel.artifacts import (
-    ArtifactHashes,
-    open_artifact_nofollow,
-    require_no_symlink,
-    verify_staged_artifacts,
-)
-from reel.channel import ReelError, StagePrerequisiteError
+from reel.artifacts import ArtifactHashes, verify_staged_artifacts
+from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
 from reel.dependencies import prepare_dependencies
 from reel.fingerprint import digest_payload
 from reel.media_checks import MediaProbe, media_check_failure, probe_command
@@ -34,7 +49,6 @@ from reel.pipeline import (
     pack_checks,
 )
 from reel.stage_environment import IN_STAGE_ENV, interrupt_on_termination, stop_process_group
-from reel.storage import write_atomically
 
 CHECK_TIMEOUT = 120
 MEDIA_CHECK_VERSION = 4
@@ -167,43 +181,81 @@ def _check_message(label: str, artifact: str, *, rejected: bool) -> str:
     return f"Check {label} {result} for artifact {artifact!r}"
 
 
-_DETAIL_UNAVAILABLE = "rejection detail unavailable"
+class _DetailProblem(StrEnum):
+    MISSING = "rejection detail file missing"
+    UNAVAILABLE = "rejection detail unavailable"
 
 
-def _detail_path(key: str, result: CheckResult) -> Path:
-    identity = digest_payload([key, result.artifact_hash, result.definition_hash])
-    return Path(".staging", "check-details", f"{identity}.txt")
+def _detail_name(key: str, result: CheckResult) -> str:
+    return f"{digest_payload([key, result.artifact_hash, result.definition_hash])}.txt"
 
 
-def _save_detail(video: Path, key: str, result: CheckResult, detail: str) -> None:
-    relative = _detail_path(key, result)
-    target = video / relative
-    try:
-        require_no_symlink(video, relative)
-        target.parent.mkdir(exist_ok=True)
-        write_atomically(target, detail.encode("utf-8"))
-    except (ReelError, OSError):
-        # The diagnostic is local and optional; the check's verdict is not.
-        pass
+@dataclass(frozen=True)
+class CheckDetails:
+    root: Path
+    relative_video: Path | None
 
+    @contextmanager
+    def _directory(self, *, create: bool = False) -> Iterator[int]:
+        if self.relative_video is None:
+            raise ReelError("Check details require video storage inside the channel.")
+        # Resolve via the channel's video resolver first, then open every component
+        # without following links. All detail operations use the pinned directory.
+        flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+        with ExitStack() as directories:
+            fd = open_directory_nofollow(self.root, "Channel directory")
+            directories.callback(close, fd)
+            for component in (*self.relative_video.parts, ".staging"):
+                fd = open_fd(component, flags, dir_fd=fd)
+                directories.callback(close, fd)
+            if create:
+                with suppress(FileExistsError):
+                    mkdir("check-details", mode=0o700, dir_fd=fd)
+            directory = open_fd("check-details", flags, dir_fd=fd)
+            directories.callback(close, directory)
+            yield directory
 
-def _read_detail(video: Path, key: str, result: CheckResult) -> str | None:
-    try:
-        fd = open_artifact_nofollow(video, _detail_path(key, result))
+    def save(self, key: str, result: CheckResult, detail: str) -> None:
         try:
-            if S_ISREG(fstat(fd).st_mode):
-                data = read(fd, 4097)
-                if len(data) <= 4096:
-                    return data.decode("utf-8")
-        finally:
-            close(fd)
-    except (OSError, UnicodeError):
-        pass
-    return None
+            with self._directory(create=True) as directory:
+                temporary = f".{uuid4().hex}.tmp"
+                flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+                fd = open_fd(temporary, flags, 0o600, dir_fd=directory)
+                try:
+                    with fdopen(fd, "wb") as stream:
+                        stream.write(detail.encode("utf-8"))
+                        stream.flush()
+                        fsync(stream.fileno())
+                    replace(temporary, _detail_name(key, result), src_dir_fd=directory, dst_dir_fd=directory)
+                except BaseException:
+                    with suppress(FileNotFoundError):
+                        unlink(temporary, dir_fd=directory)
+                    raise
+        except (ReelError, OSError):
+            # The diagnostic is local and optional; the check's verdict is not.
+            pass
+
+    def read(self, key: str, result: CheckResult) -> str | _DetailProblem:
+        try:
+            with self._directory() as directory:
+                fd = open_fd(_detail_name(key, result), O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=directory)
+                try:
+                    info = fstat(fd)
+                    if S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        data = read(fd, 4097)
+                        if len(data) <= 4096:
+                            return data.decode("utf-8")
+                finally:
+                    close(fd)
+        except FileNotFoundError:
+            return _DetailProblem.MISSING
+        except (ReelError, OSError, UnicodeError):
+            pass
+        return _DetailProblem.UNAVAILABLE
 
 
 def recorded_check_details(
-    video: Path, results: dict[str, CheckResult], failures: dict[str, set[str]]
+    store: CheckDetails, results: dict[str, CheckResult], failures: dict[str, set[str]]
 ) -> tuple[str, ...]:
     """Resolve only rejections named in the recorded failure summaries."""
     details = []
@@ -218,17 +270,17 @@ def recorded_check_details(
         summary = _check_message(label, artifact, rejected=True)
         if summary not in summaries:
             continue
-        detail = _read_detail(video, key, result)
-        if detail != "":
+        detail = store.read(key, result)
+        if detail:
             prefix = f"{scope}: " if scope else ""
-            details.append(f"{prefix}{summary}: {_DETAIL_UNAVAILABLE if detail is None else detail}")
+            details.append(f"{prefix}{summary}: {detail}")
     return tuple(details)
 
 
 @dataclass(frozen=True)
 class StageChecks:
     root: Path
-    video: Path
+    details: CheckDetails
     pack_dir: Path
     declarations: tuple[DeclaredCheck, ...]
     results: dict[str, CheckResult]
@@ -293,10 +345,10 @@ class StageChecks:
                 if cached.passed:
                     outcomes[key] = CheckOutcome("passed")
                 else:
-                    saved = _read_detail(self.video, key, cached)
+                    saved = self.details.read(key, cached)
                     detail = "cached result"
-                    if saved is None:
-                        detail += f" ({_DETAIL_UNAVAILABLE})"
+                    if isinstance(saved, _DetailProblem):
+                        detail += f" ({saved})"
                     elif saved:
                         detail += f": {saved}"
                     outcomes[key] = CheckOutcome("rejected", detail)
@@ -322,7 +374,7 @@ class StageChecks:
             outcomes.pop(key, None)
         for key, result in verdicts.items():
             if not result.passed:
-                _save_detail(self.video, key, result, outcomes[key].detail)
+                self.details.save(key, result, outcomes[key].detail)
         self.results.update(verdicts)
         summaries = []
         details = []

@@ -157,7 +157,7 @@ def test_agent_failures_leave_the_official_artifact_unpromoted(
     assert message in runner.invoke(main, ["status", "rain"]).output
 
 
-@pytest.mark.parametrize("saved_detail", ["present", "missing", "symlink"])
+@pytest.mark.parametrize("saved_detail", ["present", "missing", "symlink", "invalid"])
 def test_cached_check_rejection_remains_diagnosable_after_retries(
     channel, tmp_path, agent_pack, fake_adapter, saved_detail
 ):
@@ -177,11 +177,15 @@ def test_cached_check_rejection_remains_diagnosable_after_retries(
     files = list((video / ".staging/check-details").glob("*.txt"))
     outside = tmp_path / "outside.txt"
     outside.write_text("OUTSIDE-DIAGNOSTIC")
-    if saved_detail != "present":
-        for detail in files:
+    for detail in files:
+        if saved_detail == "missing":
             detail.unlink()
-            if saved_detail == "symlink":
-                detail.symlink_to(outside)
+        elif saved_detail == "symlink":
+            detail.unlink()
+            detail.symlink_to(outside)
+        elif saved_detail == "invalid":
+            detail.write_bytes(b"\xff")
+    problem = "rejection detail file missing" if saved_detail == "missing" else "rejection detail unavailable"
 
     for _ in range(2):
         retry = runner.invoke(main, ["tick", "rain"])
@@ -190,7 +194,7 @@ def test_cached_check_rejection_remains_diagnosable_after_retries(
         if saved_detail == "present":
             assert reason in retry.output
         else:
-            assert "rejection detail unavailable" in retry.output
+            assert problem in retry.output
             assert reason not in retry.output
             assert "OUTSIDE-DIAGNOSTIC" not in retry.output
     assert "retries exhausted" in retry.output
@@ -204,13 +208,111 @@ def test_cached_check_rejection_remains_diagnosable_after_retries(
         [detail] = files
         assert reason in detail.read_text()
     else:
-        assert "rejection detail unavailable" in status.output
+        assert problem in status.output
         assert reason not in status.output
         assert "OUTSIDE-DIAGNOSTIC" not in status.output
     assert len(fake_adapter.calls) == 3
     assert (agent_pack / "citations.runs").read_text() == "."
     assert reason not in (video / "state.json").read_text()
     assert not (video / "artifacts/write/script.md").exists()
+
+
+@pytest.mark.parametrize("changed", ["artifact", "definition"])
+def test_cached_check_detail_uses_current_identity(channel, tmp_path, agent_pack, fake_adapter, changed):
+    runner = CliRunner()
+    set_max_retries(channel, 3)
+    checker = agent_pack / "citations.sh"
+
+    def write_checker(version):
+        checker.write_text(
+            f'printf . >> citations.runs\nprintf "{version}: %s\\n" "$(cat "$REEL_ARTIFACT")"\nexit 1\n'
+        )
+
+    write_checker("v1")
+    declare_check(agent_pack, "pack.yaml", "citations", "script", ["sh", checker.name], uses=[checker.name])
+    start_video(tmp_path, runner)
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 1, first.output
+    assert "v1: accepted" in first.output
+    store = channel / "videos/rain/.staging/check-details"
+    [original] = store.glob("*.txt")
+
+    if changed == "artifact":
+        fake_adapter.output = "revised\n"
+        expected = "v1: revised"
+    else:
+        write_checker("v2")
+        expected = "v2: accepted"
+    for cached in (False, True):
+        result = runner.invoke(main, ["tick", "rain"])
+        assert result.exit_code == 1, result.output
+        assert ("cached result" in result.output) is cached
+        assert expected in result.output
+        assert "v1: accepted" not in result.output
+
+    status = runner.invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert expected in status.output
+    assert "v1: accepted" not in status.output
+    assert original.read_text() == "v1: accepted"
+    assert (agent_pack / "citations.runs").read_text() == ".."
+
+
+def test_advisory_check_detail_is_not_a_failed_stage_diagnostic(channel, tmp_path, agent_pack, fake_adapter):
+    runner = CliRunner()
+    for name, blocking in (("style", False), ("citations", True)):
+        path = agent_pack / f"{name}.sh"
+        path.write_text(f"printf . >> {name}.runs\nprintf '%s\\n' 'DETAIL: {name}'\nexit 1\n")
+        declare_check(
+            agent_pack, "pack.yaml", name, "script", ["sh", path.name], uses=[path.name], blocking=blocking
+        )
+    start_video(tmp_path, runner)
+    for _ in range(2):
+        tick = runner.invoke(main, ["tick", "rain"])
+        assert tick.exit_code == 1, tick.output
+        assert "DETAIL: style" in tick.output
+        assert "DETAIL: citations" in tick.output
+    assert "cached result: DETAIL: style" in tick.output
+
+    status = runner.invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert "DETAIL: citations" in status.output
+    assert "DETAIL: style" not in status.output
+    assert (agent_pack / "style.runs").read_text() == "."
+    assert (agent_pack / "citations.runs").read_text() == "."
+
+
+def test_check_details_do_not_follow_external_video_storage(channel, tmp_path, agent_pack, fake_adapter):
+    runner = CliRunner()
+    set_max_retries(channel, 3)
+    checker = agent_pack / "citations.sh"
+    checker.write_text('printf . >> citations.runs\ncat "$REEL_ARTIFACT"\nexit 1\n')
+    declare_check(agent_pack, "pack.yaml", "citations", "script", ["sh", checker.name], uses=[checker.name])
+    start_video(tmp_path, runner)
+    fake_adapter.output = "ORIGINAL-DIAGNOSTIC\n"
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 1, first.output
+    assert "ORIGINAL-DIAGNOSTIC" in first.output
+
+    videos = channel / "videos"
+    storage = videos.rename(tmp_path / "storage")
+    videos.symlink_to(storage, target_is_directory=True)
+    store = storage / "rain/.staging/check-details"
+    [original] = store.glob("*.txt")
+    for args in (["status", "rain"], ["tick", "rain"]):
+        result = runner.invoke(main, args)
+        assert result.exit_code == (0 if args[0] == "status" else 1), result.output
+        assert "rejection detail unavailable" in result.output
+        assert "ORIGINAL-DIAGNOSTIC" not in result.output
+    assert "cached result" in result.output
+
+    fake_adapter.output = "REVISED-DIAGNOSTIC\n"
+    fresh = runner.invoke(main, ["tick", "rain"])
+    assert fresh.exit_code == 1, fresh.output
+    assert "REVISED-DIAGNOSTIC" in fresh.output
+    assert list(store.glob("*.txt")) == [original]
+    assert original.read_text() == "ORIGINAL-DIAGNOSTIC"
+    assert (agent_pack / "citations.runs").read_text() == ".."
 
 
 def test_reject_uses_exact_previous_output_until_checked_replacement_promotes(
