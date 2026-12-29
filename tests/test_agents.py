@@ -157,6 +157,62 @@ def test_agent_failures_leave_the_official_artifact_unpromoted(
     assert message in runner.invoke(main, ["status", "rain"]).output
 
 
+@pytest.mark.parametrize("saved_detail", ["present", "missing", "symlink"])
+def test_cached_check_rejection_remains_diagnosable_after_retries(
+    channel, tmp_path, agent_pack, fake_adapter, saved_detail
+):
+    runner = CliRunner()
+    set_max_retries(channel, 2)
+    reason = "CHECK-DETAIL: line 1 has no source"
+    checker = agent_pack / "citations.sh"
+    checker.write_text(f"printf . >> citations.runs\nprintf '%s\\n' '{reason}' >&2\nexit 1\n")
+    declare_check(agent_pack, "pack.yaml", "citations", "script", ["sh", checker.name], uses=[checker.name])
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+
+    first = runner.invoke(main, ["tick", "rain"])
+    assert first.exit_code == 1, first.output
+    assert reason in first.output
+
+    files = list((video / ".staging/check-details").glob("*.txt"))
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE-DIAGNOSTIC")
+    if saved_detail != "present":
+        for detail in files:
+            detail.unlink()
+            if saved_detail == "symlink":
+                detail.symlink_to(outside)
+
+    for _ in range(2):
+        retry = runner.invoke(main, ["tick", "rain"])
+        assert retry.exit_code == 1, retry.output
+        assert "cached result" in retry.output
+        if saved_detail == "present":
+            assert reason in retry.output
+        else:
+            assert "rejection detail unavailable" in retry.output
+            assert reason not in retry.output
+            assert "OUTSIDE-DIAGNOSTIC" not in retry.output
+    assert "retries exhausted" in retry.output
+
+    status = CliRunner().invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert "write: failed" in status.output
+    assert "Check pack demo/citations did not pass for artifact 'script'" in status.output
+    if saved_detail == "present":
+        assert reason in status.output
+        [detail] = files
+        assert reason in detail.read_text()
+    else:
+        assert "rejection detail unavailable" in status.output
+        assert reason not in status.output
+        assert "OUTSIDE-DIAGNOSTIC" not in status.output
+    assert len(fake_adapter.calls) == 3
+    assert (agent_pack / "citations.runs").read_text() == "."
+    assert reason not in (video / "state.json").read_text()
+    assert not (video / "artifacts/write/script.md").exists()
+
+
 def test_reject_uses_exact_previous_output_until_checked_replacement_promotes(
     channel, tmp_path, agent_pack, fake_adapter
 ):

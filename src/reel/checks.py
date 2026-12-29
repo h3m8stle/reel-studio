@@ -3,17 +3,24 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from json import dumps
-from os import environ
+from os import close, environ, fstat, read
 from pathlib import Path
+from stat import S_ISREG
 from subprocess import DEVNULL, Popen, TimeoutExpired
 from tempfile import TemporaryFile
 from typing import Literal
 
 from pydantic import ValidationError
 
-from reel.artifacts import ArtifactHashes, verify_staged_artifacts
+from reel.artifacts import (
+    ArtifactHashes,
+    open_artifact_nofollow,
+    require_no_symlink,
+    verify_staged_artifacts,
+)
 from reel.channel import ReelError, StagePrerequisiteError
 from reel.dependencies import prepare_dependencies
+from reel.fingerprint import digest_payload
 from reel.media_checks import MediaProbe, media_check_failure, probe_command
 from reel.pipeline import (
     BuiltinCheck,
@@ -27,6 +34,7 @@ from reel.pipeline import (
     pack_checks,
 )
 from reel.stage_environment import IN_STAGE_ENV, interrupt_on_termination, stop_process_group
+from reel.storage import write_atomically
 
 CHECK_TIMEOUT = 120
 MEDIA_CHECK_VERSION = 4
@@ -154,14 +162,73 @@ def execute_check(check: DeclaredCheck, artifact: Path, lock_fd: int, *, root: P
         return CheckOutcome("error", f"{reason}: {output}" if output else reason)
 
 
-def check_message(check: DeclaredCheck, outcome: CheckOutcome) -> str:
-    result = "did not pass" if outcome.verdict == "rejected" else "could not be completed"
-    return f"Check {check.label} {result} for artifact {check.definition.artifact!r}"
+def _check_message(label: str, artifact: str, *, rejected: bool) -> str:
+    result = "did not pass" if rejected else "could not be completed"
+    return f"Check {label} {result} for artifact {artifact!r}"
+
+
+_DETAIL_UNAVAILABLE = "rejection detail unavailable"
+
+
+def _detail_path(key: str, result: CheckResult) -> Path:
+    identity = digest_payload([key, result.artifact_hash, result.definition_hash])
+    return Path(".staging", "check-details", f"{identity}.txt")
+
+
+def _save_detail(video: Path, key: str, result: CheckResult, detail: str) -> None:
+    relative = _detail_path(key, result)
+    target = video / relative
+    try:
+        require_no_symlink(video, relative)
+        target.parent.mkdir(exist_ok=True)
+        write_atomically(target, detail.encode("utf-8"))
+    except (ReelError, OSError):
+        # The diagnostic is local and optional; the check's verdict is not.
+        pass
+
+
+def _read_detail(video: Path, key: str, result: CheckResult) -> str | None:
+    try:
+        fd = open_artifact_nofollow(video, _detail_path(key, result))
+        try:
+            if S_ISREG(fstat(fd).st_mode):
+                data = read(fd, 4097)
+                if len(data) <= 4096:
+                    return data.decode("utf-8")
+        finally:
+            close(fd)
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
+def recorded_check_details(
+    video: Path, results: dict[str, CheckResult], failures: dict[str, set[str]]
+) -> tuple[str, ...]:
+    """Resolve only rejections named in the recorded failure summaries."""
+    details = []
+    for key, result in results.items():
+        if result.passed:
+            continue
+        scope, _, check_key = key.rpartition(":")
+        summaries = failures.get(scope)
+        if not summaries:
+            continue
+        label, _, artifact = check_key.rpartition("/")
+        summary = _check_message(label, artifact, rejected=True)
+        if summary not in summaries:
+            continue
+        detail = _read_detail(video, key, result)
+        if detail != "":
+            prefix = f"{scope}: " if scope else ""
+            details.append(f"{prefix}{summary}: {_DETAIL_UNAVAILABLE if detail is None else detail}")
+    return tuple(details)
 
 
 @dataclass(frozen=True)
 class StageChecks:
     root: Path
+    video: Path
     pack_dir: Path
     declarations: tuple[DeclaredCheck, ...]
     results: dict[str, CheckResult]
@@ -223,7 +290,16 @@ class StageChecks:
             cached = self.results.get(key)
             artifact_hash = hashes[name].check
             if cached and (cached.artifact_hash, cached.definition_hash) == (artifact_hash, digest):
-                outcomes[key] = CheckOutcome("passed" if cached.passed else "rejected", "cached result")
+                if cached.passed:
+                    outcomes[key] = CheckOutcome("passed")
+                else:
+                    saved = _read_detail(self.video, key, cached)
+                    detail = "cached result"
+                    if saved is None:
+                        detail += f" ({_DETAIL_UNAVAILABLE})"
+                    elif saved:
+                        detail += f": {saved}"
+                    outcomes[key] = CheckOutcome("rejected", detail)
                 continue
             artifact = (directory / stage.produces[name].path).absolute()
             outcome = execute_check(check, artifact, lock_fd, root=self.root)
@@ -244,6 +320,9 @@ class StageChecks:
         for key in changed:
             verdicts.pop(key, None)
             outcomes.pop(key, None)
+        for key, result in verdicts.items():
+            if not result.passed:
+                _save_detail(self.video, key, result, outcomes[key].detail)
         self.results.update(verdicts)
         summaries = []
         details = []
@@ -251,7 +330,9 @@ class StageChecks:
             if outcome.verdict == "passed":
                 continue
             check = declarations[key]
-            summary = check_message(check, outcome)
+            summary = _check_message(
+                check.label, check.definition.artifact, rejected=outcome.verdict == "rejected"
+            )
             detail = f"{summary}: {outcome.detail}" if outcome.detail else summary
             if check.definition.blocking:
                 summaries.append(summary)

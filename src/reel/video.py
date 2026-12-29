@@ -54,7 +54,7 @@ from reel.channel import (
     open_directory_nofollow,
     validate_name,
 )
-from reel.checks import BlockingCheckError, CheckResult, StageChecks
+from reel.checks import BlockingCheckError, CheckResult, StageChecks, recorded_check_details
 from reel.cross_review import (
     MAX_REVIEWS,
     MAX_RUNS,
@@ -1294,6 +1294,7 @@ class VideoStatus:
     # A tick was changing the state, so only recorded progress is shown and no gates.
     deferred: bool = False
     g1_revision: G1Revision | None = None
+    check_details: tuple[str, ...] = ()
 
 
 def stage_input_paths(video: Path, pipeline: ResolvedPipeline) -> dict[str, Path]:
@@ -2094,6 +2095,20 @@ def deferred_status(state: VideoState) -> VideoStatus:
     return VideoStatus(reports, deferred=True, g1_revision=state.g1_revision)
 
 
+def _status_check_details(video: Path, state: VideoState) -> tuple[str, ...]:
+    if not state.check_results:
+        return ()
+    failures: dict[str, set[str]] = {}
+    for stage, progress in state.stages.items():
+        if progress.status == "failed" and progress.error:
+            failures.setdefault("", set()).update(progress.error.split("; "))
+        for item in progress.active_items or ():
+            attempt = progress.items.get(item)
+            if attempt and attempt.status == "failed" and attempt.error:
+                failures[f"{stage}[{item}]"] = set(attempt.error.split("; "))
+    return recorded_check_details(video, state.check_results, failures) if failures else ()
+
+
 # How often `reel status` inspects a v2 video again when its state changed meanwhile.
 STATUS_ATTEMPTS = 3
 
@@ -2113,7 +2128,7 @@ def video_status(root: Path, name: str) -> VideoStatus:
         except (ReelError, OSError) as error:
             status = VideoStatus(recorded_reports(state), error=str(error), g1_revision=state.g1_revision)
         if state.schema_version != 2:
-            return status
+            return replace(status, check_details=_status_check_details(video, state))
         if tick_active(video):
             return deferred_status(VideoState.load(video))
         if identity != state_identity(video):
@@ -2132,7 +2147,7 @@ def video_status(root: Path, name: str) -> VideoStatus:
             status.stages[stage] = StageReport(
                 "blocked", f"{detail.rstrip('.')}. {interrupted}" if detail else interrupted
             )
-        return status
+        return replace(status, check_details=_status_check_details(video, state))
     return deferred_status(VideoState.load(video))
 
 
@@ -2436,7 +2451,7 @@ def tick_video(
         for check in channel_checks:
             check.validate()
         checks = StageChecks(
-            root, pipeline.pack_dir, (*channel_checks, *pipeline.checks), state.check_results
+            root, video, pipeline.pack_dir, (*channel_checks, *pipeline.checks), state.check_results
         )
         declared_gates = {stage.gate for stage in pipeline.stages}
         retired_rejections = [
@@ -2589,7 +2604,7 @@ def decide_gate(
                 channel = ChannelSettings.read(root / "channel.yaml")
                 declarations = (*declared_checks(root, "channel", channel.checks), *pipeline.checks)
                 checks = StageChecks(
-                    root, pipeline.pack_dir, declarations, state.check_results, blocking_only=True
+                    root, video, pipeline.pack_dir, declarations, state.check_results, blocking_only=True
                 )
                 hashes = check_reviewed_artifacts(
                     video,
@@ -2873,7 +2888,9 @@ def decide_foreach_gate(
 
     channel = ChannelSettings.read(root / "channel.yaml")
     declarations = (*declared_checks(root, "channel", channel.checks), *pipeline.checks)
-    checks = StageChecks(root, pipeline.pack_dir, declarations, state.check_results, blocking_only=True)
+    checks = StageChecks(
+        root, video, pipeline.pack_dir, declarations, state.check_results, blocking_only=True
+    )
     try:
         verify_reviewed_items(video, stage, hashes, checks, lock_fd, warn)
         settings = VideoSettings.read(video / "video.yaml")
