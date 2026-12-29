@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+from ctypes import CDLL, byref, c_int
 from dataclasses import dataclass
 from errno import EMFILE, ENFILE, ENOENT
 from fcntl import LOCK_EX, LOCK_NB, flock
@@ -2902,29 +2903,105 @@ def process_is_gone(pid):
     return False
 
 
+def tick_command():
+    source = Path(__file__).resolve().parents[1] / "src"
+    return [
+        sys.executable,
+        "-I",
+        "-c",
+        "import sys; sys.path.insert(0, sys.argv.pop(1)); from reel.cli import main; main()",
+        str(source),
+        "tick",
+        "rain",
+    ]
+
+
+def test_killed_tick_during_agent_login_recovers_scratch(
+    channel, tmp_path, review_pack, adapter, monkeypatch
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    marker = tmp_path / "login"
+    codex = tmp_path / "codex"
+    codex.write_text("""#!/bin/sh
+case "$*" in
+  *"login status"*) echo "$PWD" > "$MARKER"; kill -KILL "$PPID" ;;
+  *) exit 1 ;;
+esac
+""")
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("MARKER", str(marker))
+    killed = subprocess.run(tick_command(), cwd=channel, timeout=10, check=False, shell=False)
+    assert killed.returncode == -signal.SIGKILL
+    scratch = Path(marker.read_text().strip()).parent
+    assert scratch.is_dir()
+    recovered = runner.invoke(main, ["tick", "rain"])
+    assert recovered.exit_code == 0, recovered.output
+    assert not scratch.exists()
+    assert adapter.calls == ["maker", "reviewer"]
+
+
 @pytest.fixture
-def dispatched_agent(channel, tmp_path, monkeypatch, review_pack):
+def reap_orphans():
+    # Make the test worker the adoptive parent even under a non-reaping PID 1.
+    if sys.platform != "linux":
+        yield
+        return
+    libc = CDLL(None)
+    previous = c_int()
+    get_subreaper, set_subreaper = 37, 36
+    assert libc.prctl(get_subreaper, byref(previous), 0, 0, 0) == 0
+    assert libc.prctl(set_subreaper, 1, 0, 0, 0) == 0
+    try:
+        yield
+    finally:
+        assert libc.prctl(set_subreaper, previous.value, 0, 0, 0) == 0
+
+
+@pytest.fixture
+def dispatched_agent(channel, tmp_path, monkeypatch, review_pack, reap_orphans, request):
     runner = CliRunner()
     start_video(tmp_path, runner)
     marker = tmp_path / "dispatched"
     codex = tmp_path / "codex"
-    codex.write_text("""#!/bin/sh
-case "$*" in
-  *"login status"*) echo "Logged in using ChatGPT"; exit 0 ;;
-esac
-test ! -e "$MARKER" || exit 1
-trap '' INT TERM HUP
-cat > /dev/null
-echo partial > script.md
-sleep 30 &
-echo "$$ $! $PWD" > "$MARKER.tmp"
-mv "$MARKER.tmp" "$MARKER"
-wait
+    codex.write_text(f"""#!{sys.executable}
+import os
+import signal
+import subprocess
+import sys
+from fcntl import LOCK_EX, flock
+from pathlib import Path
+from time import sleep
+
+marker = Path(os.environ["MARKER"])
+if sys.argv[-2:] == ["login", "status"]:
+    print("Logged in using ChatGPT")
+    sys.exit(0)
+if marker.exists():
+    sys.exit(1)
+if sys.argv[1] == "child":
+    # No inherited video lock: recovery must also check the group.
+    with (Path.cwd() / "alive").open("w") as alive:
+        flock(alive, LOCK_EX)
+        draft = marker.with_suffix(".tmp")
+        draft.write_text(f"{{os.getpgrp()}} {{os.getpid()}} {{Path.cwd()}}")
+        draft.replace(marker)
+        sleep(30)
+    sys.exit(0)
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, signal.SIG_IGN)
+sys.stdin.read()
+Path("script.md").write_text("partial\\n")
+subprocess.run([sys.executable, __file__, "child"], check=True, shell=False)
 """)
     codex.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setenv("MARKER", str(marker))
-    tick = subprocess.Popen(["reel", "tick", "rain"], cwd=channel, start_new_session=True, shell=False)
+    launch = tick_command()
+    if getattr(request, "param", False):
+        launch = ["/bin/sh", "-c", "trap '' INT; exec \"$@\"", "--", *launch]
+    tick = subprocess.Popen(launch, cwd=channel, start_new_session=True, shell=False)
     try:
         deadline = monotonic() + 10
         while not marker.exists():
@@ -2932,11 +3009,18 @@ wait
             assert monotonic() < deadline, "agent did not dispatch"
             sleep(0.01)
         leader, child, work = marker.read_text().strip().split(" ", 2)
-        yield tick, int(leader), int(child), Path(work), runner
+        with (Path(work) / "alive").open() as alive:
+            with pytest.raises(BlockingIOError):
+                flock(alive, LOCK_EX | LOCK_NB)
+            yield tick, int(leader), int(child), Path(work), runner, alive
     finally:
         if tick.poll() is None:
-            tick.kill()
-        tick.wait(timeout=5)
+            tick.terminate()
+            try:
+                tick.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                tick.kill()
+                tick.wait(timeout=5)
         if marker.exists():
             group, member = map(int, marker.read_text().split()[:2])
             for pid in (member, group):
@@ -2946,15 +3030,28 @@ wait
                         break
                 except ProcessLookupError:
                     continue
+            if sys.platform == "linux":
+                for pid in (group, member):
+                    try:
+                        os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
 
 
+@pytest.mark.parametrize("dispatched_agent", [False, True], indirect=True, ids=["default", "ignored"])
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
 def test_interrupted_agent_stops_before_tick_exits(channel, monkeypatch, dispatched_agent, signum):
-    tick, leader, child, work, runner = dispatched_agent
+    tick, leader, child, work, runner, alive = dispatched_agent
     tick.send_signal(signum)
     assert tick.wait(timeout=8) != 0
-    for pid in (leader, child):
-        assert process_is_gone(pid), f"agent process {pid} survived {signum.name}"
+    flock(alive, LOCK_EX | LOCK_NB)
+    # No grace period after tick exits. The leader must have been reaped.
+    with pytest.raises(ProcessLookupError):
+        os.kill(leader, 0)
+    if sys.platform == "linux":
+        assert os.waitpid(child, os.WNOHANG)[0] == child
+    else:
+        assert process_is_gone(child)
     assert not (channel / "videos/rain/artifacts/write/script.md").exists()
     shrink_run_cap(monkeypatch, 1)
     result = runner.invoke(main, ["tick", "rain"])
@@ -2964,7 +3061,7 @@ def test_interrupted_agent_stops_before_tick_exits(channel, monkeypatch, dispatc
 
 
 def test_killed_tick_recovers_only_after_agent_stops(channel, dispatched_agent, adapter):
-    tick, leader, child, work, runner = dispatched_agent
+    tick, leader, child, work, runner, _ = dispatched_agent
     script = channel / "videos/rain/artifacts/write/script.md"
     active = runner.invoke(main, ["tick", "rain"])
     assert active.exit_code == 1
@@ -2984,14 +3081,56 @@ def test_killed_tick_recovers_only_after_agent_stops(channel, dispatched_agent, 
     assert not adapter.calls
 
     assert os.getpgid(leader) == leader
-    os.killpg(leader, signal.SIGKILL)
-    assert process_is_gone(leader)
-    assert process_is_gone(child)
+    os.kill(leader, signal.SIGKILL)
+    if sys.platform == "linux":
+        assert os.waitid(os.P_PID, leader, os.WEXITED | os.WNOWAIT).si_pid == leader
+    else:
+        assert process_is_gone(leader)
+    still_busy = runner.invoke(main, ["tick", "rain"])
+    assert still_busy.exit_code == 1, still_busy.output
+    assert "agent process group" in still_busy.output
+    assert (work / "script.md").read_text() == "partial\n"
+    assert os.getpgid(child) == leader
+    os.kill(child, signal.SIGKILL)
+    if sys.platform == "linux":
+        # Leave both zombies in their original group throughout recovery.
+        for pid in (leader, child):
+            assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT).si_pid == pid
+    else:
+        assert process_is_gone(leader)
+        assert process_is_gone(child)
     recovered = runner.invoke(main, ["tick", "rain"])
     assert recovered.exit_code == 0, recovered.output
     assert not work.parent.exists()
     assert script.read_text() == "A script about rain.\n"
     assert cross_review(channel).runs == 3
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin process unique ID")
+def test_reused_agent_group_does_not_block_or_signal_an_unrelated_session(dispatched_agent, adapter):
+    tick, leader, child, work, runner, _ = dispatched_agent
+    tick.kill()
+    tick.wait(timeout=5)
+    assert os.getpgid(leader) == leader
+    os.killpg(leader, signal.SIGKILL)
+    assert process_is_gone(leader)
+    assert process_is_gone(child)
+    journal = work.parents[1] / "pending-command"
+    other = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True, shell=False
+    )
+    try:
+        # Model numeric reuse without waiting for the kernel PID counter to wrap.
+        pid, record = journal.read_bytes().split(b" ", 1)
+        assert int(pid) == leader
+        journal.write_bytes(str(other.pid).encode() + b" " + record)
+        result = runner.invoke(main, ["tick", "rain"])
+        assert result.exit_code == 0, result.output
+        assert other.poll() is None
+        assert not work.parent.exists()
+    finally:
+        other.kill()
+        other.wait(timeout=5)
 
 
 def shrink_run_cap(monkeypatch, runs):

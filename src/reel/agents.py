@@ -79,7 +79,7 @@ class AgentAdapter(Protocol):
 
 
 def login_status(
-    name: str, command: list[str], work: Path, env: dict[str, str], *, install: str, retry: str
+    name: str, command: list[str], work: Path, env: dict[str, str], lock_fd: int, *, install: str, retry: str
 ) -> CompletedProcess[str]:
     try:
         return run(
@@ -87,6 +87,7 @@ def login_status(
             cwd=work,
             env=env,
             stdin=DEVNULL,
+            pass_fds=(lock_fd,),
             stdout=PIPE,
             stderr=STDOUT,
             text=True,
@@ -125,6 +126,7 @@ class CodexAdapter:
             [*codex, "login", "status"],
             work,
             env,
+            lock_fd,
             install="Install codex and run codex login.",
             retry="Run codex login status.",
         )
@@ -183,6 +185,7 @@ class ClaudeAdapter:
             [*claude, "auth", "status", "--json"],
             work,
             env,
+            lock_fd,
             install="Install claude and run claude auth login --claudeai.",
             retry="Run claude auth status.",
         )
@@ -239,6 +242,7 @@ class AntigravityAdapter:
             [*agy, "login", "--status"],
             work,
             env,
+            lock_fd,
             install="Install agy and run agy login.",
             retry="Run agy login --status.",
         )

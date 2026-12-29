@@ -15,7 +15,7 @@ from json import load as load_reply
 from marshal import dumps
 from os import environ, killpg, strerror
 from pathlib import Path
-from signal import SIG_DFL, SIGHUP, SIGINT, SIGKILL, SIGTERM, default_int_handler, getsignal, signal
+from signal import SIG_DFL, SIG_IGN, SIGHUP, SIGINT, SIGKILL, SIGTERM, default_int_handler, getsignal, signal
 from socket import MSG_NOSIGNAL, SHUT_WR, socket, socketpair
 from struct import Struct
 from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
@@ -76,14 +76,21 @@ _DARWIN_WORKER = """\
 import json
 import marshal
 import os
+import signal
 import sys
 from socket import socket
+
+# The controller uses SIGINT for cancellation, even if its parent ignored it.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 sys.path.insert(0, sys.argv[1])
 from reel import stage_environment
 mode, _, *args = sys.argv[2:]
 if mode == "probe":
-    drained = stage_environment._command_group_is_drained(int(args[0]), signalled=False)
+    pgid, unique_id = map(int, args)
+    drained = (
+        unique_id and stage_environment._darwin_session_replaced(pgid, unique_id)
+    ) or stage_environment._command_group_is_drained(pgid, signalled=False)
     sys.exit(0 if drained else stage_environment._DARWIN_PROBE_LIVE)
 
 request_fd, outcome_fd, lock_fd = map(int, args)
@@ -120,14 +127,14 @@ def _defer_interrupts(*, agent: bool = False) -> Iterator[Callable[[], bool]]:
     # Don't mask SIGINT across Popen: an executed command would inherit the mask.
     with ExitStack() as handlers:
         if current_thread() is main_thread():
-            if getsignal(SIGINT) is default_int_handler:
-                signal(SIGINT, record_interrupt)
-                handlers.callback(signal, SIGINT, default_int_handler)
-            if agent:
-                for signum in (SIGTERM, SIGHUP):
-                    if getsignal(signum) == SIG_DFL:
-                        signal(signum, record_interrupt)
-                        handlers.callback(signal, signum, SIG_DFL)
+            for signum in (SIGINT, SIGTERM, SIGHUP) if agent else (SIGINT,):
+                previous = getsignal(signum)
+                default = default_int_handler if signum == SIGINT else SIG_DFL
+                # A background shell can leave SIGINT ignored across exec.
+                # Own these signals during agent dispatch, not custom callbacks.
+                if previous == default or (agent and previous == SIG_IGN):
+                    signal(signum, record_interrupt)
+                    handlers.callback(signal, signum, previous)
         yield lambda: interrupted
     # Check the flag after restoration: the outgoing handler may have
     # recorded a SIGINT while it was still installed during the handoff.
@@ -159,7 +166,7 @@ def run_command_process(
             native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, stdin, stderr
         )
     try:
-        if sys.platform == "linux":
+        if sys.platform == "linux" and scratch.suffix != AGENT_SCRATCH_SUFFIX:
             _require_visible_procfs()
         namespace = command_pid_namespace()
     except OSError as error:
@@ -197,7 +204,10 @@ def _track_command(
     def record_pid(pid: int, namespace: str) -> None:
         nonlocal identity
         record = f"{pid} {namespace} {scratch.name}".encode("ascii")
-        if generation := _command_generation(pid, namespace, deadline):
+        if sys.platform == "darwin" and scratch.suffix == AGENT_SCRATCH_SUFFIX:
+            if unique_id := _darwin_unique_id(pid):
+                record += f" darwin:{unique_id}".encode("ascii")
+        elif generation := _command_generation(pid, namespace, deadline):
             record += b" " + generation.encode()
         record += b"\n"
         # Do not send the target request until its complete identity is visible.
@@ -909,15 +919,22 @@ def _read_generation(root: int, pgid: int, namespace: str) -> CommandGeneration 
 
 
 def command_group_is_drained(
-    pgid: int, *, signalled: bool = True, generation: CommandGeneration | None = None
+    pgid: int,
+    *,
+    signalled: bool = True,
+    generation: CommandGeneration | None = None,
+    agent: bool = False,
+    darwin_id: int | None = None,
 ) -> bool:
     """Passively confirm that a command group has no live members."""
     if sys.platform != "darwin":
-        return _command_group_is_drained(pgid, signalled=signalled, generation=generation)
+        if _command_group_is_drained(pgid, signalled=signalled, generation=generation):
+            return True
+        return sys.platform == "linux" and agent and not signalled and _linux_zombie_session(pgid)
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.
     process = subprocess.Popen(
-        _darwin_worker_args("probe", str(pgid)),
+        _darwin_worker_args("probe", str(pgid), str(darwin_id or 0)),
         env=_bootstrap_environment(),
         stdin=DEVNULL,
         stdout=DEVNULL,
@@ -1047,6 +1064,44 @@ def _require_visible_procfs(opener: Callable[[str, int], int] | None = None) -> 
     raise OSError("Command supervision requires unrestricted /proc in the current PID namespace.")
 
 
+def _linux_forks() -> int:
+    with open("/proc/stat", "rb") as stats:
+        for line in stats:
+            if line.startswith(b"processes "):
+                return int(line.split()[1])
+    raise OSError("Cannot verify the kernel fork count.")
+
+
+def _linux_zombie_session(pgid: int) -> bool:
+    # An unsignalled group can fork behind a /proc walk. Require a fork-free
+    # interval and check the entire setsid session: a live sibling could move
+    # into the group. Only a positive observation of dead members counts.
+    mount = _require_visible_procfs()
+    session = str(pgid).encode()
+    for _ in range(3):
+        before = _linux_forks()
+        zombie = False
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdecimal():
+                    continue
+                try:
+                    if os.getsid(int(entry.name)) != pgid:
+                        continue
+                    with open(f"{entry.path}/stat", "rb") as stat:
+                        fields = stat.read().rpartition(b") ")[2].split(maxsplit=18)
+                except ProcessLookupError:
+                    continue
+                except FileNotFoundError:
+                    return False
+                if len(fields) < 18 or fields[3] != session or fields[0] != b"Z" or fields[17] != b"1":
+                    return False
+                zombie |= fields[2] == session
+        if before == _linux_forks():
+            return zombie and mount == _require_visible_procfs()
+    return False
+
+
 def _linux_group_has_live_processes(pgid: int) -> bool:
     group = str(pgid).encode()
     # Linux serializes group signalling with fork publication, and a fork
@@ -1107,30 +1162,42 @@ def _darwin_group_members(pgid: int) -> list[int]:
         capacity *= 2
 
 
+def _darwin_unique_id(pid: int) -> int | None:
+    info = create_string_buffer(_DARWIN_UNIQUE_ID_INFO.size)
+    # arg=1 includes zombies. The unique ID survives exec, unlike the PID version.
+    if _darwin_libproc().proc_pidinfo(pid, _DARWIN_UNIQUE_ID_INFO_FLAVOR, 1, info, len(info)) != len(info):
+        return None
+    (identity,) = _DARWIN_UNIQUE_ID_INFO.unpack(info)
+    return int(identity)
+
+
+def _darwin_session_replaced(pgid: int, recorded: int) -> bool:
+    # A missing leader does not imply its children are gone. Only a different
+    # session leader with stable identity proves the numeric ID was reused.
+    current = _darwin_unique_id(pgid)
+    if not current or current == recorded:
+        return False
+    try:
+        return os.getsid(pgid) == pgid and _darwin_unique_id(pgid) == current
+    except ProcessLookupError:
+        return False
+
+
 def _darwin_group_has_live_processes(pgid: int) -> bool:
     proc_info = _darwin_libproc().proc_pidinfo
     status_info = create_string_buffer(_DARWIN_SHORT_BSD_INFO.size)
-    identity_info = create_string_buffer(_DARWIN_UNIQUE_ID_INFO.size)
     status_size = len(status_info)
-    identity_size = len(identity_info)
-
-    def unique_id(pid: int) -> int | None:
-        # arg=1 includes zombies.
-        if proc_info(pid, _DARWIN_UNIQUE_ID_INFO_FLAVOR, 1, identity_info, identity_size) != identity_size:
-            return None
-        (identity,) = _DARWIN_UNIQUE_ID_INFO.unpack(identity_info)
-        return int(identity)
 
     def zombie_id(pid: int) -> int | None:
         # These two flavors work across effective UIDs. Bracket the separate
         # status lookup with identity checks to reject a recycled PID.
-        identity = unique_id(pid)
+        identity = _darwin_unique_id(pid)
         if identity is None:
             return None
         if proc_info(pid, _DARWIN_SHORT_BSD_INFO_FLAVOR, 1, status_info, status_size) != status_size:
             return None
         (status,) = _DARWIN_SHORT_BSD_INFO.unpack(status_info)
-        return identity if status == _DARWIN_ZOMBIE and unique_id(pid) == identity else None
+        return identity if status == _DARWIN_ZOMBIE and _darwin_unique_id(pid) == identity else None
 
     zombies: dict[int, int] = {}
     for pid in _darwin_group_members(pgid):

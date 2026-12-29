@@ -69,6 +69,17 @@ def agent_pack(channel):
     return pack
 
 
+def test_long_agent_stage_id_fits_staging(tmp_path, agent_pack, fake_adapter):
+    declaration = agent_pack / "pack.yaml"
+    stage_id = "a" * 241
+    declaration.write_text(declaration.read_text().replace("id: write", f"id: {stage_id}"))
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert (agent_pack.parents[1] / "videos/rain/artifacts" / stage_id / "script.md").is_file()
+
+
 @pytest.fixture
 def fake_adapter(monkeypatch):
     adapter = FakeAdapter()
@@ -496,7 +507,15 @@ def test_g1_snapshot_reader_rejects_revision_with_path_components(channel):
         read_approved_positioning(channel, "../positioning")
 
 
-@pytest.mark.parametrize("login", ["chatgpt", "api-key", "permission-error"])
+@pytest.mark.parametrize(
+    "login",
+    [
+        "chatgpt",
+        "api-key",
+        "permission-error",
+        pytest.param("hidepid", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs")),
+    ],
+)
 def test_codex_adapter_requires_chatgpt_and_guards_subprocess(
     channel, tmp_path, agent_pack, monkeypatch, login
 ):
@@ -542,6 +561,18 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
     monkeypatch.setenv("CODEX_API_KEY", "test-only")
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
     monkeypatch.setenv("REEL_TEST_CHATGPT_LOGIN", "no" if login == "api-key" else "yes")
+    if login == "hidepid":
+        import builtins
+        from io import StringIO
+
+        open_file = builtins.open
+
+        def read_mounts(file, *args, **kwargs):
+            if file == "/proc/self/mountinfo":
+                return StringIO("22 20 0:7 / /proc rw - proc proc rw,hidepid=invisible\n")
+            return open_file(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", read_mounts)
 
     def deny_launch(*args, **kwargs):
         raise PermissionError("test permission failure")
@@ -551,7 +582,7 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
             patch.setattr("reel.agents.run", deny_launch)
         result = runner.invoke(main, ["tick", "rain"])
     official = storage / "rain/artifacts/write/script.md"
-    if login == "chatgpt":
+    if login in {"chatgpt", "hidepid"}:
         assert result.exit_code == 0, result.output
         assert official.read_text() == "Codex adapter wrote this.\n"
     else:

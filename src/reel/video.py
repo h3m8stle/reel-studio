@@ -2179,14 +2179,17 @@ class _VideoBusyError(ReelError):
 
 @dataclass(frozen=True)
 class _PendingCommand:
-    pid: int
+    pid: int | None
     namespace: bytes
     scratch: Path
     signalled: bool
     generation: CommandGeneration | None
+    darwin_id: int | None = None
 
     def busy_message(self, video: Path) -> str:
         message = f"Video {video.name!r} is already running"
+        if self.pid is None:
+            return f"{message}: preparing an agent."
         if self.scratch.suffix == AGENT_SCRATCH_SUFFIX:
             return (
                 f"{message}: agent process group {self.pid} may still be active. "
@@ -2206,12 +2209,22 @@ def _pending_command(staging: Path) -> _PendingCommand | None:
         if not S_ISREG(fstat(stream.fileno()).st_mode):
             raise ReelError("Pending command recovery record must be a regular file.")
         record = stream.read(513)
+    if preparing := fullmatch(rb"preparing ([a-z0-9][a-z0-9_-]{0,31}-[0-9a-f]{32}\.agent)\n", record):
+        scratch = staging / preparing[1].decode("ascii")
+        return _PendingCommand(None, b"", scratch, False, None)
     identity, newline, signal_record = record.partition(b"\n")
     pid, _, rest = identity.partition(b" ")
     namespace, _, rest = rest.partition(b" ")
     name, separator, token = rest.partition(b" ")
+    darwin_id = None
     try:
-        generation = CommandGeneration.parse(namespace, token) if separator else None
+        if namespace == b"-" and name.endswith(b".agent") and fullmatch(rb"darwin:[1-9][0-9]{0,19}", token):
+            darwin_id = int(token.removeprefix(b"darwin:"))
+            if darwin_id >= 2**64:
+                raise ValueError("Invalid Darwin process identity.")
+            generation = None
+        else:
+            generation = CommandGeneration.parse(namespace, token) if separator else None
     except ValueError as error:
         raise ReelError("Cannot confirm the pending command stopped: invalid generation.") from error
     if (
@@ -2225,7 +2238,12 @@ def _pending_command(staging: Path) -> _PendingCommand | None:
     ):
         raise ReelError("Cannot confirm the pending command stopped: incomplete staging recovery record.")
     return _PendingCommand(
-        int(pid), namespace, staging / name.decode("ascii"), signal_record == b"killed\n", generation
+        int(pid),
+        namespace,
+        staging / name.decode("ascii"),
+        signal_record == b"killed\n",
+        generation,
+        darwin_id,
     )
 
 
@@ -2236,18 +2254,23 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
     scratch = pending.scratch
     if scratch.is_symlink():
         raise ReelError("Pending command staging must not use a symbolic link.")
-    try:
-        if pending.namespace != command_pid_namespace().encode("ascii"):
-            raise ReelError("The pending command belongs to a different PID namespace.")
-        drained = command_group_is_drained(
-            pending.pid, signalled=pending.signalled, generation=pending.generation
-        )
-    except (ReelError, OSError) as error:
-        raise _VideoBusyError(
-            f"Video {video.name!r} is already running or cannot be confirmed stopped: {error}"
-        ) from error
-    if not drained:
-        raise _VideoBusyError(pending.busy_message(video))
+    if pending.pid is not None:
+        try:
+            if pending.namespace != command_pid_namespace().encode("ascii"):
+                raise ReelError("The pending command belongs to a different PID namespace.")
+            drained = command_group_is_drained(
+                pending.pid,
+                signalled=pending.signalled,
+                generation=pending.generation,
+                agent=scratch.suffix == AGENT_SCRATCH_SUFFIX,
+                darwin_id=pending.darwin_id,
+            )
+        except (ReelError, OSError) as error:
+            raise _VideoBusyError(
+                f"Video {video.name!r} is already running or cannot be confirmed stopped: {error}"
+            ) from error
+        if not drained:
+            raise _VideoBusyError(pending.busy_message(video))
     # Leave the record in place across an interruption during deletion.
     if scratch.exists():
         discard_artifacts(scratch)
@@ -3772,8 +3795,14 @@ def _record_command_cleanup_failure(
 @contextmanager
 def _stage_scratch(staging: Path, stage: Stage) -> Iterator[Path]:
     agent = isinstance(stage, AgentStage)
-    prefix = f"{stage.id}-" if agent else "command-"
-    scratch = Path(mkdtemp(prefix=prefix, suffix=AGENT_SCRATCH_SUFFIX if agent else "", dir=staging))
+    if agent:
+        # Publish before mkdir. The supervisor atomically replaces this record
+        # with the group identity before allowing the target to exec.
+        scratch = staging / f"{stage.id[:32]}-{uuid4().hex}{AGENT_SCRATCH_SUFFIX}"
+        write_atomically(staging / PENDING_COMMAND_FILE, f"preparing {scratch.name}\n".encode("ascii"))
+        scratch.mkdir(mode=0o700)
+    else:
+        scratch = Path(mkdtemp(prefix="command-", dir=staging))
     retain = False
     try:
         yield scratch
@@ -3986,9 +4015,10 @@ def run_stage(
                                 # Its failure-state save also persists the refund or reports the write error.
                                 pass
                         raise
-                except CommandCleanupError:
+                except CommandCleanupError as error:
                     # The group may still be writing; leave the guard for recovery.
-                    raise
+                    target = stage.id if promotion.item is None else f"{stage.id}[{promotion.item}]"
+                    raise CommandCleanupError(f"Agent stage {target!r}: {error}") from error
                 except (ReelError, OSError) as error:
                     verify_official_artifacts(guard, snapshot, stage)
                     if isinstance(error, AgentTimeoutError):
