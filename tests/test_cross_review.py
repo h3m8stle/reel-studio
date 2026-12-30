@@ -3163,13 +3163,25 @@ def test_login_cancellation_retains_scratch_for_other_group(dispatched_agent, tm
 
 
 @pytest.mark.parametrize("dispatched_agent", ["login-timeout"], indirect=True)
-def test_login_timeout_stops_helper_before_removing_scratch(dispatched_agent):
+def test_login_timeout_stops_helper_before_removing_scratch(
+    dispatched_agent, tmp_path, private_fd_table_available
+):
     tick, leader, _, work, _, alive = dispatched_agent
     assert tick.wait(timeout=12) == 1
     flock(alive, LOCK_EX | LOCK_NB)
+    if sys.platform == "linux" and not private_fd_table_available:
+        assert_unconfirmed_login(tmp_path, work)
+        return
     with pytest.raises(ProcessLookupError):
         os.kill(leader, 0)
     assert not work.parent.exists()
+
+
+def assert_unconfirmed_login(tmp_path, work):
+    assert "could not confirm" in (tmp_path / "tick.stderr").read_text()
+    assert (work.parents[1] / "pending-command").is_file()
+    assert (work / "script.md").read_text() == "partial\n"
+    assert not (tmp_path / "agent-started").exists()
 
 
 def stop_login_leader(tmp_path):
@@ -3182,7 +3194,9 @@ def stop_login_leader(tmp_path):
 
 @pytest.mark.parametrize("dispatched_agent", ["login-timeout"], indirect=True)
 @pytest.mark.parametrize("finish", ["drain", "timeout", signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
-def test_login_leader_exits_before_helper(channel, tmp_path, dispatched_agent, finish):
+def test_login_leader_exits_before_helper(
+    channel, tmp_path, dispatched_agent, finish, private_fd_table_available
+):
     tick, leader, child, work, _, alive = dispatched_agent
     stop_login_leader(tmp_path)
     # Wait for the supervisor to observe exit. It must not abandon the helper
@@ -3200,6 +3214,11 @@ def test_login_leader_exits_before_helper(channel, tmp_path, dispatched_agent, f
         if finish != "timeout":
             tick.send_signal(finish)
         assert tick.wait(timeout=12) != 0
+        if sys.platform == "linux" and not private_fd_table_available:
+            assert_unconfirmed_login(tmp_path, work)
+            flock(alive, LOCK_EX | LOCK_NB)
+            wait_for_exit(child)
+            return
         diagnostic = (tmp_path / "tick.stderr").read_text()
         if finish == "timeout":
             assert "Timed out checking Codex login" in diagnostic

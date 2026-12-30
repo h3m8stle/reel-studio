@@ -1144,7 +1144,12 @@ main()
         ),
     ],
 )
-def test_stopping_a_command_stops_its_child_and_preserves_the_artifact(channel, tmp_path, stop):
+def test_stopping_a_command_stops_its_child_and_preserves_the_artifact(
+    channel, tmp_path, stop, private_fd_table_available
+):
+    # reap-sigint arrives after completion and needs no post-kill observation.
+    if sys.platform == "linux" and stop != "reap-sigint" and not private_fd_table_available:
+        pytest.skip("Confirmed command cleanup requires an isolated procfs observer")
     runner = CliRunner()
     start_video(tmp_path, runner)
     initial = runner.invoke(main, ["tick", "rain"])
