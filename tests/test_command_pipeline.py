@@ -481,7 +481,9 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux cleanup without close_range")
-@pytest.mark.parametrize("mount_id", ["statx", "fdinfo", "no-mask", "unavailable", "foreign", "stalled"])
+@pytest.mark.parametrize(
+    "mount_id", ["statx", "fdinfo", "no-mask", "unavailable", "foreign", "stalled", "same-device"]
+)
 def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, mount_id):
     from reel import stage_environment, video
 
@@ -495,24 +497,30 @@ def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, mou
         monkeypatch.setattr(libc, "statx", lambda *args: 0, raising=False)
     elif mount_id != "statx":
         monkeypatch.setattr(libc, "statx", None, raising=False)
-    if mount_id in {"unavailable", "foreign", "stalled"}:
+    if mount_id in {"unavailable", "foreign", "stalled", "same-device"}:
         from threading import Event
 
-        original_open = os.open
         entered = Event()
         release = Event()
+        real_syscall = libc.syscall
 
-        def fault_fdinfo(path, *args, **kwargs):
-            if path == "fdinfo":
-                entered.set()
-                if mount_id == "foreign":
-                    return original_open(tmp_path, *args, **kwargs)
-                if mount_id == "stalled":
-                    release.wait(6)
-                raise PermissionError("unavailable fdinfo")
-            return original_open(path, *args, **kwargs)
+        def fault_fdinfo(number, root, path, how, size):
+            if number != 437 or b"/fdinfo/" not in path:
+                return real_syscall(number, root, path, how, size)
+            entered.set()
+            if mount_id == "same-device":
+                # Simulate a same-device bind crossing. Without NO_XDEV this
+                # would return plausible fdinfo, so only that flag rejects it.
+                resolve = int.from_bytes(how[16:24], sys.byteorder)
+                if not resolve & 1:
+                    return os.open(path, os.O_RDONLY, dir_fd=root)
+            if mount_id == "foreign":
+                return os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+            if mount_id == "stalled":
+                release.wait(6)
+            return -1
 
-        monkeypatch.setattr(os, "open", fault_fdinfo)
+        monkeypatch.setattr(libc, "syscall", fault_fdinfo)
     monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
     monkeypatch.setattr(video, "COMMAND_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(stage_environment, "COMMAND_CLEANUP_SECONDS", 1)
@@ -527,7 +535,7 @@ def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, mou
     assert result.exit_code == 1
     assert "timed out" in result.output
     staging = channel / "videos/rain/.staging"
-    if mount_id in {"unavailable", "foreign", "stalled"}:
+    if mount_id in {"unavailable", "foreign", "stalled", "same-device"}:
         assert entered.is_set()
         assert "could not confirm" in result.output
         assert (staging / "pending-command").exists()

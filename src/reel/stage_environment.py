@@ -824,22 +824,31 @@ def _mount_id(libc: CDLL, fd: int, *, legacy_root: int | None = None) -> int:
     if legacy_root is None:
         raise OSError("Mount identity unavailable")
 
-    # Linux 3.15+ exposes the open descriptor's mount ID in fdinfo. Use
-    # this only for bounded post-kill scans on older kernels. Pin the
-    # reader and fdinfo directory under the already verified procfs root;
-    # the mountinfo checks also reject mounts covering numeric PID paths.
-    device = os.fstat(legacy_root).st_dev
-    target = os.fstat(fd)
-    if target.st_dev != device:
-        raise OSError("Evidence is not on this procfs")
-    with ExitStack() as stack:
-        parent = legacy_root
-        for name, flags in ((str(os.getpid()), os.O_DIRECTORY), ("fdinfo", os.O_DIRECTORY), (str(fd), 0)):
-            parent = os.open(name, flags | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            stack.callback(os.close, parent)
-            if os.fstat(parent).st_dev != device:
-                raise OSError("Invalid procfs fdinfo source")
-        data = os.read(parent, 4096)
+    # Linux 5.6/5.7 has openat2 but not STATX_MNT_ID. Only trust fdinfo
+    # reached directly from the pinned procfs mount: st_dev cannot distinguish
+    # a bind-mounted substitute. No fallback if the kernel denies this proof.
+    syscall = getattr(libc, "syscall", None)
+    if syscall is None:
+        raise OSError("Cannot verify fdinfo provenance")
+    # SYS_openat2 is 437 on the two ABIs admitted by _observe_procfs.
+    resolve_no_xdev, resolve_no_symlinks, resolve_beneath = 0x01, 0x04, 0x08
+    how = Struct("=QQQ").pack(
+        os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC,
+        0,
+        resolve_no_xdev | resolve_no_symlinks | resolve_beneath,
+    )
+    path = f"{os.getpid()}/fdinfo/{fd}".encode("ascii")
+    info = int(syscall(437, legacy_root, path, how, len(how)))
+    if info < 0:
+        raise OSError("Cannot verify fdinfo provenance")
+    try:
+        target = os.fstat(fd)
+        device = os.fstat(legacy_root).st_dev
+        if target.st_dev != device or os.fstat(info).st_dev != device:
+            raise OSError("Invalid procfs fdinfo source")
+        data = os.read(info, 4096)
+    finally:
+        os.close(info)
     ids = re.findall(rb"^mnt_id:[ \t]*([1-9][0-9]*)$", data, re.MULTILINE)
     inodes = re.findall(rb"^ino:[ \t]*([0-9]+)$", data, re.MULTILINE)
     if (
@@ -964,8 +973,14 @@ def _run_procfs_observer(pgid: int, namespace: str, query: str, until: float) ->
                 raise
             return None
         finally:
-            if process.stdout is not None:
-                process.stdout.close()
+            # Only this disposable daemon waits past the evidence deadline.
+            # If it exited first, Linux would reparent its delayed observer
+            # to the main thread, making __WNOTHREAD wait for it at shutdown.
+            try:
+                if process.stdout is not None:
+                    process.stdout.close()
+            finally:
+                process.wait()
         if process.returncode != 0 or not output:
             return None
         return output

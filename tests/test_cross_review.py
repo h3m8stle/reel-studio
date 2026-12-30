@@ -2984,30 +2984,63 @@ def test_blocked_post_kill_observation_retains_agent_scratch(dispatched_agent, t
 
 
 @pytest.mark.usefixtures("private_fd_table")
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux observer pre-exec stall")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux observer stalls")
+@pytest.mark.parametrize("phase", ["before-exec", "after-exec", "late-registration"])
 def test_stalled_login_observer_does_not_hold_video_lock(
-    channel, tmp_path, review_pack, budget_codex, monkeypatch, reap_orphans
+    channel, tmp_path, review_pack, budget_codex, monkeypatch, reap_orphans, phase
 ):
     runner = CliRunner()
     start_video(tmp_path, runner)
     release = tmp_path / "release-observers"
+    delayed_exit = """\
+import sys, time
+from pathlib import Path
+directory = Path(sys.argv[1])
+(directory / "executed").touch()
+for _ in range(1500):
+    if (directory / "release-observers").exists():
+        break
+    time.sleep(0.01)
+"""
     setup = f"""
 from pathlib import Path
 import subprocess
 import time
+from fcntl import LOCK_SH, flock
 directory = Path({str(tmp_path)!r})
+phase = {phase!r}
 launch = subprocess.Popen
-def before_exec():
-    (directory / f"observer-{{os.getpid()}}").touch()
-    for _ in range(1500):
-        if (directory / "release-observers").exists():
-            break
-        time.sleep(0.01)
-    os._exit(1)
 def intercept(args, **kwargs):
-    if stage_environment._GENERATION_WORKER in args:
+    if stage_environment._GENERATION_WORKER not in args:
+        return launch(args, **kwargs)
+    # Register the fork before it can stall on either side of exec. The
+    # shared lock spans fork, even if the launcher disappears before return.
+    with (directory / "registration").open("a") as registry:
+        flock(registry, LOCK_SH)
+        if (directory / "closed").exists():
+            raise OSError("registration closed")
+        def before_exec():
+            if phase == "late-registration":
+                for _ in range(1500):
+                    if (directory / "release-observers").exists():
+                        break
+                    time.sleep(0.01)
+            (directory / f"owned-{{os.getpid()}}").touch()
+            os.close(registry.fileno())
+            if phase != "after-exec":
+                for _ in range(1500):
+                    if (directory / "release-observers").exists():
+                        break
+                    time.sleep(0.01)
+                os._exit(1)
         kwargs["preexec_fn"] = before_exec
-    return launch(args, **kwargs)
+        if phase == "after-exec":
+            args = [sys.executable, "-I", "-S", "-c", {delayed_exit!r}, str(directory)]
+        child = launch(args, **kwargs)
+        if phase == "after-exec":
+            # Model delayed kernel exit after SIGKILL without blocking a real process.
+            child.kill = lambda: (directory / "kill-requested").touch()
+        return child
 subprocess.Popen = intercept
 """
     anchor = "from reel import stage_environment\n"
@@ -3019,26 +3052,15 @@ subprocess.Popen = intercept
         result = runner.invoke(main, ["tick", "rain"])
         assert result.exit_code == 0, result.output
         assert budget_codex.read_text().splitlines() == ["maker", "reviewer"]
-        assert list(tmp_path.glob("observer-*"))
+        if phase == "after-exec":
+            assert (tmp_path / "executed").exists()
+            assert (tmp_path / "kill-requested").exists()
         with (channel / "videos/rain/.staging/tick.lock").open("a") as lock:
             flock(lock, LOCK_EX | LOCK_NB)
     finally:
         release.touch()
-        deadline = monotonic() + 5
-        for path in tmp_path.glob("observer-*"):
-            pid = int(path.name.removeprefix("observer-"))
-            while monotonic() < deadline:
-                try:
-                    if os.waitpid(pid, os.WNOHANG)[0] == pid:
-                        break
-                except ChildProcessError:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        break
-                sleep(0.01)
-            else:
-                pytest.fail("stalled login observer did not exit")
+        reap_registered_processes(tmp_path, monotonic() + 5)
+    assert list(tmp_path.glob("owned-*"))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux login subreaper")
@@ -3069,8 +3091,11 @@ def test_denied_login_subreaper_refunds_before_dispatch(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux login subreaper")
-@pytest.mark.parametrize("dispatched_agent", ["separate-group"], indirect=True)
-@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize(
+    ("dispatched_agent", "interrupt"),
+    [("separate-group", False), ("separate-group-interrupt", True)],
+    indirect=["dispatched_agent"],
+)
 def test_login_cancellation_retains_scratch_for_other_group(dispatched_agent, tmp_path, adapter, interrupt):
     tick, leader, helper, work, runner, alive = dispatched_agent
     assert os.getpgid(helper) == helper
@@ -3210,6 +3235,10 @@ def stop_fixture_processes(tick, tmp_path):
         except subprocess.TimeoutExpired:
             tick.kill()
             tick.wait(timeout=max(0, deadline - monotonic()))
+    reap_registered_processes(tmp_path, deadline)
+
+
+def reap_registered_processes(tmp_path, deadline):
     # A child inherits its parent's shared registration lock across exec.
     # Seal the roster only after every outstanding registrar has closed it.
     (tmp_path / "closing").touch()
@@ -3351,12 +3380,14 @@ if login:
         monkeypatch.setenv("PAUSE_BEFORE_READY", "1")
     if mode == "late-registration":
         monkeypatch.setenv("LATE_REGISTRATION", "1")
-    if mode == "separate-group":
+    if mode in ("separate-group", "separate-group-interrupt"):
         monkeypatch.setenv("SEPARATE_GROUP", "1")
         monkeypatch.setenv("STALL_LOGIN", "1")
+        # SIGINT must settle inside tick.wait(10), well before the login timeout.
+        timeout = 60 if mode == "separate-group-interrupt" else 3
         launch[3] = launch[3].replace(
             "main()",
-            "from reel import agents, stage_environment; agents.LOGIN_TIMEOUT_SECONDS = 3; "
+            f"from reel import agents, stage_environment; agents.LOGIN_TIMEOUT_SECONDS = {timeout}; "
             "stage_environment.COMMAND_CLEANUP_SECONDS = 1; main()",
         )
     if mode == "blocked-cleanup":
