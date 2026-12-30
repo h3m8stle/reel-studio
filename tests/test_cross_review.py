@@ -3216,6 +3216,40 @@ subprocess.Popen = intercept
         assert reaped == registered
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID namespace setup")
+@pytest.mark.parametrize("phase", ["login", "agent"])
+def test_namespace_lookup_denial_refunds_only_before_dispatch(
+    channel, tmp_path, review_pack, budget_codex, monkeypatch, phase
+):
+    runner = CliRunner()
+    set_max_retries(channel, 0)
+    start_video(tmp_path, runner)
+    fault = f"""
+def deny_namespace():
+    raise PermissionError("namespace lookup denied")
+if request[-1] == {phase == "login"!r}:
+    stage_environment.command_pid_namespace = deny_namespace
+"""
+    anchor = "request = marshal.load(stream)"
+    worker = stage_environment._SUPERVISOR_WORKER.replace(anchor, anchor + f"\n        exec({fault!r})")
+    with monkeypatch.context() as denied:
+        denied.setattr(stage_environment, "_SUPERVISOR_WORKER", worker)
+        result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1, result.output
+    assert "namespace lookup denied" in result.output, result.output
+    assert "could not confirm" not in result.output
+    assert not budget_codex.read_text()
+    video = channel / "videos/rain"
+    assert VideoState.load(video).stages["write"].failures == 0
+    assert cross_review(channel).runs == 0
+    assert not (video / ".staging/pending-command").exists()
+    assert not list((video / ".staging").glob("*.agent"))
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert budget_codex.read_text().splitlines() == ["maker", "reviewer"]
+    assert cross_review(channel).runs == 2
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux login subreaper")
 def test_denied_login_subreaper_refunds_before_dispatch(
     channel, tmp_path, review_pack, budget_codex, monkeypatch
@@ -3576,7 +3610,8 @@ if login:
         timeout = 3 if mode == "agent-separate-timeout" else 60
         launch[3] = launch[3].replace(
             "main()",
-            f"from reel import agents; agents.AGENT_TIMEOUT_SECONDS = {timeout}; "
+            "from reel import agents, stage_environment as stages; "
+            f"agents.AGENT_TIMEOUT_SECONDS = {timeout}; "
             "stages.COMMAND_CLEANUP_SECONDS = 1; main()",
         )
     if mode == "lost-supervisor" and sys.platform == "linux":
@@ -3702,7 +3737,7 @@ def test_interrupted_agent_stops_before_tick_exits(
     assert not work.parent.exists()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux agent session ownership")
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="Agent session ownership")
 @pytest.mark.parametrize(
     ("dispatched_agent", "signum"),
     [
@@ -3734,8 +3769,14 @@ def test_interrupted_agent_retains_scratch_for_other_group(
     assert (work / "script.md").read_text() == "partial\n"
     journal = work.parents[1] / "pending-command"
     record = journal.read_bytes()
-    with (journal.parent / "tick.lock").open("a") as lock, pytest.raises(BlockingIOError):
-        flock(lock, LOCK_EX | LOCK_NB)
+    if sys.platform == "linux":
+        with (journal.parent / "tick.lock").open("a") as lock, pytest.raises(BlockingIOError):
+            flock(lock, LOCK_EX | LOCK_NB)
+    else:
+        # No inherited lock or original group: recovery must check the session.
+        wait_for_supervisor_unlock(work)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(leader, 0)
     busy = runner.invoke(main, ["tick", "rain"])
     assert busy.exit_code == 1, busy.output
     assert "already running" in busy.output
@@ -3976,6 +4017,55 @@ os.fdopen = stable_counter
     assert not work.parent.exists()
     assert script.read_text() == "A script about rain.\n"
     assert cross_review(channel).runs == 3
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin agent session observations")
+@pytest.mark.parametrize("uncertain", ["unreadable", "new-member", "reused-pid"])
+def test_darwin_agent_recovery_requires_a_stable_session_snapshot(
+    channel, tmp_path, review_pack, adapter, monkeypatch, uncertain
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    staging = channel / "videos/rain/.staging"
+    scratch = staging / "write-previous.agent"
+    scratch.mkdir(parents=True)
+    journal = staging / "pending-command"
+    record = f"12345 - {scratch.name}\n"
+    journal.write_text(record)
+    # Simulate an absent group and incomplete observations in the probe
+    # process. No historical PID is passed to a real process operation.
+    fault = f"""
+import itertools
+probe = os.getpid()
+member = probe + 1
+def missing(*args):
+    raise ProcessLookupError
+os.killpg = missing
+os.getsid = lambda pid: probe
+stage_environment._darwin_is_zombie = lambda pid: False
+snapshots = itertools.cycle(([probe], [probe, member]))
+identities = itertools.count(10)
+def members(group):
+    if {uncertain!r} == "new-member":
+        return next(snapshots)
+    return [probe, member]
+def identity(pid):
+    if pid == probe:
+        return 1
+    return next(identities) if {uncertain!r} == "reused-pid" else None
+stage_environment._darwin_group_members = members
+stage_environment._darwin_unique_id = identity
+"""
+    anchor = "mode, _, *args = sys.argv[2:]"
+    with monkeypatch.context() as patch:
+        worker = stage_environment._SUPERVISOR_WORKER.replace(anchor, fault + anchor)
+        patch.setattr(stage_environment, "_SUPERVISOR_WORKER", worker)
+        busy = runner.invoke(main, ["tick", "rain"])
+    assert busy.exit_code == 1, busy.output
+    assert "already running" in busy.output
+    assert journal.read_text() == record
+    assert scratch.is_dir()
+    assert not adapter.calls
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin process unique ID")

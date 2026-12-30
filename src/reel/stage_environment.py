@@ -112,10 +112,13 @@ sys.path.insert(0, sys.argv[1])
 from reel import stage_environment
 mode, _, *args = sys.argv[2:]
 if mode == "probe":
-    pgid, unique_id = map(int, args)
-    drained = (
-        unique_id and stage_environment._darwin_session_replaced(pgid, unique_id)
-    ) or stage_environment._command_group_is_drained(pgid, signalled=False)
+    pgid, unique_id, agent = map(int, args)
+    if agent:
+        drained = (
+            unique_id and stage_environment._darwin_session_replaced(pgid, unique_id)
+        ) or stage_environment._darwin_session_drained(pgid)
+    else:
+        drained = stage_environment._command_group_is_drained(pgid, signalled=False)
     sys.exit(0 if drained else stage_environment._DARWIN_PROBE_LIVE)
 
 request_fd, outcome_fd, lock_fd = map(int, args)
@@ -138,13 +141,17 @@ try:
                 phase = "login" if login else "agent"
                 reply = "prerequisite", f"Cannot adopt {phase} descendants: {os.strerror(get_errno())}"
             else:
-                namespace = stage_environment.command_pid_namespace()
-                reap_descendants = True
-                reply = stage_environment._supervise(request, lock_fd, controller, namespace)
-                # Do not change the normal agent-exit contract. Cancellation,
-                # timeout and loss of the controller require a full drain.
-                if not login and reply[0] in ("exit", "completed-interrupt"):
-                    reap_descendants = False
+                try:
+                    namespace = stage_environment.command_pid_namespace()
+                except OSError as error:
+                    reply = "prerequisite", f"Cannot identify PID namespace before launch: {error}"
+                else:
+                    reap_descendants = True
+                    reply = stage_environment._supervise(request, lock_fd, controller, namespace)
+                    # Do not change the normal agent-exit contract. Cancellation,
+                    # timeout and loss of the controller require a full drain.
+                    if not login and reply[0] in ("exit", "completed-interrupt"):
+                        reap_descendants = False
         else:
             reply = stage_environment._supervise(request, lock_fd, controller)
 except KeyboardInterrupt:
@@ -409,7 +416,7 @@ def _run_command(
                     if isinstance(error, ChildProcessError):
                         # Without our child we no longer pin the PGID.
                         raise error
-                    _stop_command_group(process, record_signal, namespace)
+                    _stop_command_group(process, record_signal, namespace, agent=agent)
                 except (OSError, TimeoutExpired) as cleanup_error:
                     if isinstance(error, TimeoutExpired):
                         reason = f"timed out after {timeout:g} seconds"
@@ -469,9 +476,12 @@ def _wait_for_process_exit(
             if not wait_for_helpers:
                 return
             # A login helper may still own scratch. Keep the leader pinned and
-            # cancellation armed until the whole group is quiescent, before
+            # cancellation armed until the session is quiescent, before
             # Darwin acknowledges completion or either platform calls wait().
-            drained = _command_group_is_drained(pid, signalled=False)
+            if sys.platform == "darwin":
+                drained = _darwin_session_drained(pid)
+            else:
+                drained = _command_group_is_drained(pid, signalled=False)
             if interrupted():
                 raise KeyboardInterrupt
             if drained and monotonic() < deadline:
@@ -765,7 +775,9 @@ def stop_process_group(process: Popen[bytes] | Popen[str]) -> None:
     process.wait()
 
 
-def _stop_command_group(process: Popen[bytes], record_signal: Callable[[], None], namespace: str) -> None:
+def _stop_command_group(
+    process: Popen[bytes], record_signal: Callable[[], None], namespace: str, *, agent: bool
+) -> None:
     deadline = monotonic() + COMMAND_CLEANUP_SECONDS
     signalled = False
     while monotonic() < deadline:
@@ -789,6 +801,8 @@ def _stop_command_group(process: Popen[bytes], record_signal: Callable[[], None]
             # Even opening a PID's stat can stall. A late or failed observer
             # cannot release the journal or extend the shared cleanup deadline.
             drained = signalled and _linux_evidence(process.pid, namespace, "killed", deadline) == b"drained"
+        elif agent and sys.platform == "darwin":
+            drained = _darwin_session_drained(process.pid)
         else:
             drained = _command_group_is_drained(process.pid)
         if drained and monotonic() < deadline:
@@ -1145,7 +1159,7 @@ def command_group_is_drained(
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.
     process = subprocess.Popen(
-        _worker_args("probe", str(pgid), str(darwin_id or 0)),
+        _worker_args("probe", str(pgid), str(darwin_id or 0), str(int(agent))),
         env=_bootstrap_environment(),
         stdin=DEVNULL,
         stdout=DEVNULL,
@@ -1342,20 +1356,27 @@ _DARWIN_ZOMBIE = 5
 @cache
 def _darwin_libproc() -> CDLL:
     libproc = CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    libproc.proc_listallpids.argtypes = [c_void_p, c_int]
     libproc.proc_listpgrppids.argtypes = [c_int, c_void_p, c_int]
     libproc.proc_pidinfo.argtypes = [c_int, c_int, c_uint64, c_void_p, c_int]
     return libproc
 
 
-def _darwin_group_members(pgid: int) -> list[int]:
-    list_pids = _darwin_libproc().proc_listpgrppids
-    capacity = 16
+def _darwin_group_members(pgid: int | None) -> list[int]:
+    """Return one libproc snapshot; None selects all processes across groups."""
+    libproc = _darwin_libproc()
+    capacity = 16 if pgid is not None else 1024
     while True:
         pids = (c_int * capacity)()
         set_errno(0)
-        count = list_pids(pgid, pids, sizeof(pids))
+        if pgid is None:
+            count = libproc.proc_listallpids(pids, sizeof(pids))
+        else:
+            count = libproc.proc_listpgrppids(pgid, pids, sizeof(pids))
         if error := get_errno():
             raise OSError(error, strerror(error))
+        if count < 0:
+            raise OSError("Cannot enumerate Darwin processes.")
         if count < capacity:
             return pids[:count]
         capacity *= 2
@@ -1382,21 +1403,52 @@ def _darwin_session_replaced(pgid: int, recorded: int) -> bool:
         return False
 
 
-def _darwin_group_has_live_processes(pgid: int) -> bool:
-    proc_info = _darwin_libproc().proc_pidinfo
-    status_info = create_string_buffer(_DARWIN_SHORT_BSD_INFO.size)
-    status_size = len(status_info)
+def _darwin_session_drained(sid: int) -> bool:
+    # libproc lists groups, not sessions. A group can disappear while a
+    # helper in another group keeps the session alive. Classify identities
+    # before the final snapshot: no existing process can join this session
+    # from outside it, and zombies cannot fork. A new or recycled PID in the
+    # final snapshot needs another pass, not an assumption about its parent.
+    for _ in range(3):
+        safe = {}
+        for pid in _darwin_group_members(None):
+            if pid <= 0:
+                continue
+            identity = _darwin_unique_id(pid)
+            if not identity:
+                continue
+            try:
+                outside = os.getsid(pid) != sid
+            except ProcessLookupError:
+                outside = False
+            if not outside and not _darwin_is_zombie(pid):
+                continue
+            if _darwin_unique_id(pid) == identity:
+                safe[pid] = identity
+        snapshot = _darwin_group_members(None)
+        if os.getpid() in snapshot and all(
+            pid in safe and _darwin_unique_id(pid) == safe[pid] for pid in snapshot if pid > 0
+        ):
+            return True
+    return False
 
+
+def _darwin_is_zombie(pid: int) -> bool:
+    info = create_string_buffer(_DARWIN_SHORT_BSD_INFO.size)
+    if _darwin_libproc().proc_pidinfo(pid, _DARWIN_SHORT_BSD_INFO_FLAVOR, 1, info, len(info)) != len(info):
+        return False
+    (status,) = _DARWIN_SHORT_BSD_INFO.unpack(info)
+    return bool(status == _DARWIN_ZOMBIE)
+
+
+def _darwin_group_has_live_processes(pgid: int) -> bool:
     def zombie_id(pid: int) -> int | None:
         # These two flavors work across effective UIDs. Bracket the separate
         # status lookup with identity checks to reject a recycled PID.
         identity = _darwin_unique_id(pid)
-        if identity is None:
+        if identity is None or not _darwin_is_zombie(pid):
             return None
-        if proc_info(pid, _DARWIN_SHORT_BSD_INFO_FLAVOR, 1, status_info, status_size) != status_size:
-            return None
-        (status,) = _DARWIN_SHORT_BSD_INFO.unpack(status_info)
-        return identity if status == _DARWIN_ZOMBIE and _darwin_unique_id(pid) == identity else None
+        return identity if _darwin_unique_id(pid) == identity else None
 
     zombies: dict[int, int] = {}
     for pid in _darwin_group_members(pgid):
