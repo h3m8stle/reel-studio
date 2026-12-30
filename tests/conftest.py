@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 
@@ -5,6 +7,32 @@ import pytest
 from click.testing import CliRunner
 
 from reel.cli import main
+
+
+@pytest.fixture(scope="session")
+def private_fd_table_available():
+    # Probe in a disposable process, never unshare the test runner's FD table.
+    if sys.platform != "linux":
+        return False
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from ctypes import CDLL, c_uint; "
+            "close_range = getattr(CDLL(None), 'close_range', None); "
+            "raise SystemExit(0 if close_range and close_range(3, c_uint(-1), 2) == 0 else 1)",
+        ],
+        check=False,
+        shell=False,
+        timeout=5,
+    )
+    return probe.returncode == 0
+
+
+@pytest.fixture(scope="session")
+def private_fd_table(private_fd_table_available):
+    if not private_fd_table_available:
+        pytest.skip("Observer requires libc close_range with CLOSE_RANGE_UNSHARE")
 
 
 @pytest.fixture(autouse=True)

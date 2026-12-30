@@ -520,7 +520,7 @@ def test_g1_snapshot_reader_rejects_revision_with_path_components(channel):
     ],
 )
 def test_codex_adapter_requires_chatgpt_and_guards_subprocess(
-    channel, tmp_path, agent_pack, monkeypatch, login
+    channel, tmp_path, agent_pack, monkeypatch, login, private_fd_table_available
 ):
     runner = CliRunner()
     set_max_retries(channel, 0)
@@ -570,6 +570,7 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
 
         monkeypatch.setattr(agents, "LOGIN_TIMEOUT_SECONDS", 2)
         if login == "no-close-range":
+            setup = "stage_environment.CDLL = lambda name: object()\n"
             monkeypatch.setattr(stage_environment, "CDLL", lambda name: object())
         else:
             # Restrict the isolated observer itself, not just the CLI's view.
@@ -591,6 +592,10 @@ os.open = restricted_open
             anchor = "from reel import stage_environment\n"
             worker = stage_environment._GENERATION_WORKER.replace(anchor, anchor + fault)
             monkeypatch.setattr(stage_environment, "_GENERATION_WORKER", worker)
+            setup = f"stage_environment._GENERATION_WORKER = {worker!r}\n"
+        anchor = "from reel import stage_environment\n"
+        supervisor = stage_environment._SUPERVISOR_WORKER.replace(anchor, anchor + setup)
+        monkeypatch.setattr(stage_environment, "_SUPERVISOR_WORKER", supervisor)
 
     def deny_launch(*args, **kwargs):
         raise PermissionError("test permission failure")
@@ -602,7 +607,7 @@ os.open = restricted_open
     official = storage / "rain/artifacts/write/script.md"
     if login == "chatgpt" or restricted:
         assert result.exit_code == 0, result.output
-        if login in {"hidepid", "missing-stat"}:
+        if login in {"hidepid", "missing-stat"} and private_fd_table_available:
             assert (tmp_path / "observer-ran").exists()
         assert official.read_text() == "Codex adapter wrote this.\n"
     else:

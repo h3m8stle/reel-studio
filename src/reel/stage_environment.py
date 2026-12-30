@@ -97,7 +97,7 @@ except OSError as error:
     os._exit(127)
 """
 
-_DARWIN_WORKER = """\
+_SUPERVISOR_WORKER = """\
 import json
 import marshal
 import os
@@ -125,9 +125,27 @@ try:
     with socket(fileno=request_fd) as controller:
         with controller.makefile("rb") as stream:
             request = marshal.load(stream)
-        reply = stage_environment._darwin_supervise(request, lock_fd, controller)
+        if sys.platform == "linux":
+            # Stay outside the login session. If cancellation kills the inner
+            # subreaper, even helpers that changed groups are adopted here.
+            from ctypes import CDLL, get_errno
+            if CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
+                raise OSError(get_errno(), "Cannot adopt login descendants")
+        reply = stage_environment._supervise(request, lock_fd, controller)
 except KeyboardInterrupt:
     reply = "interrupt", 0
+finally:
+    if sys.platform == "linux":
+        # The controller can time out and leave, but this worker still owns
+        # the video lock until all descendants have exited. Never signal an
+        # adopted helper by PID or assume that it stayed in the login group.
+        while True:
+            try:
+                os.waitpid(-1, 0)
+            except ChildProcessError:
+                break
+            except KeyboardInterrupt:
+                continue
 with os.fdopen(outcome_fd, "w", encoding="ascii") as stream:
     json.dump(reply, stream)
 """
@@ -191,8 +209,8 @@ def run_command_process(
         {os.fsencode(key): os.fsencode(value) for key, value in env.items()},
     )
     deadline = monotonic() + timeout
-    if sys.platform == "darwin":
-        return _run_darwin_command(
+    if sys.platform == "darwin" or (login and sys.platform == "linux"):
+        return _run_isolated_command(
             native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, stdin, stderr, login
         )
     try:
@@ -457,7 +475,7 @@ def _send_command_request(
     return pending[sent:] if sent else pending
 
 
-def _darwin_worker_args(mode: str, *args: str) -> list[str]:
+def _worker_args(mode: str, *args: str) -> list[str]:
     # The worker needs only the stdlib and this module, not the harness's
     # installed dependencies or site hooks.
     return [
@@ -465,7 +483,7 @@ def _darwin_worker_args(mode: str, *args: str) -> list[str]:
         "-I",
         "-S",
         "-c",
-        _DARWIN_WORKER,
+        _SUPERVISOR_WORKER,
         str(Path(__file__).resolve().parents[1]),
         mode,
         "--",
@@ -473,7 +491,7 @@ def _darwin_worker_args(mode: str, *args: str) -> list[str]:
     ]
 
 
-def _darwin_supervise(request: _SupervisorRequest, lock_fd: int, controller: socket) -> _SupervisorReply:
+def _supervise(request: _SupervisorRequest, lock_fd: int, controller: socket) -> _SupervisorReply:
     global COMMAND_CLEANUP_SECONDS
     native, executable, cwd, scratch, timeout, deadline, COMMAND_CLEANUP_SECONDS, login = request
     try:
@@ -486,10 +504,11 @@ def _darwin_supervise(request: _SupervisorRequest, lock_fd: int, controller: soc
             lock_fd,
             timeout,
             deadline,
+            namespace=command_pid_namespace(),
             stdin=0,
             stderr=2,
             login=login,
-            confirm_exit=lambda interrupted: _darwin_confirm_exit(controller, interrupted),
+            confirm_exit=lambda interrupted: _confirm_exit(controller, interrupted),
         )
     except CommandCleanupError as error:
         return "cleanup", str(error)
@@ -503,7 +522,7 @@ def _darwin_supervise(request: _SupervisorRequest, lock_fd: int, controller: soc
         return "oserror", (error.errno, error.strerror or str(error), error.filename)
 
 
-def _darwin_confirm_exit(controller: socket, interrupted: Callable[[], bool]) -> None:
+def _confirm_exit(controller: socket, interrupted: Callable[[], bool]) -> None:
     try:
         controller.sendall(_DARWIN_EXIT_READY, MSG_NOSIGNAL)
         controller.settimeout(0.05)
@@ -536,7 +555,7 @@ def _target_published(scratch: Path) -> bool:
         return True
 
 
-def _run_darwin_command(
+def _run_isolated_command(
     native: _NativeCommand,
     executable: str,
     cwd: str,
@@ -567,7 +586,7 @@ def _run_darwin_command(
             )
             controller.setblocking(False)
             process = subprocess.Popen(
-                _darwin_worker_args("command", str(request_fd), str(outcome_fd), str(lock_fd)),
+                _worker_args("command", str(request_fd), str(outcome_fd), str(lock_fd)),
                 env=_bootstrap_environment(),
                 stdin=stdin,
                 stdout=log,
@@ -578,9 +597,7 @@ def _run_darwin_command(
             )
             worker.close()
             try:
-                cancelled = _wait_for_darwin_worker(
-                    process, controller, request, timeout, deadline, interrupted
-                )
+                cancelled = _wait_for_worker(process, controller, request, timeout, deadline, interrupted)
                 status = process.wait()
             except CommandCleanupError:
                 raise
@@ -620,7 +637,7 @@ def _run_darwin_command(
         raise
 
 
-def _wait_for_darwin_worker(
+def _wait_for_worker(
     process: Popen[bytes],
     controller: socket,
     request: bytes,
@@ -628,7 +645,13 @@ def _wait_for_darwin_worker(
     deadline: float,
     interrupted: Callable[[], bool],
 ) -> bool:
-    probe = _darwin_exit_probe(process.pid)
+    if sys.platform == "darwin":
+        probe = _darwin_exit_probe(process.pid)
+    else:
+
+        def probe() -> bool:
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
     cleanup_deadline = deadline + COMMAND_CLEANUP_SECONDS
     pending: memoryview[int] | None = memoryview(request)
     cancelled = accepted = False
@@ -636,11 +659,11 @@ def _wait_for_darwin_worker(
         if not cancelled and not accepted and interrupted():
             cancelled = True
             cleanup_deadline = min(cleanup_deadline, monotonic() + COMMAND_CLEANUP_SECONDS)
-            _interrupt_darwin_worker(process.pid)
+            _interrupt_worker(process.pid)
         remaining = cleanup_deadline - monotonic()
         if remaining <= 0:
             if not cancelled and not accepted:
-                _interrupt_darwin_worker(process.pid)
+                _interrupt_worker(process.pid)
             reason = "was interrupted" if cancelled else f"timed out after {timeout:g} seconds"
             raise CommandCleanupError(
                 f"Command {reason}; could not confirm its process group stopped: "
@@ -666,7 +689,7 @@ def _wait_for_darwin_worker(
     return cancelled
 
 
-def _interrupt_darwin_worker(pid: int) -> None:
+def _interrupt_worker(pid: int) -> None:
     # This trusted child does not exec again. It is still unreaped.
     try:
         os.kill(pid, SIGINT)
@@ -862,6 +885,12 @@ def _run_procfs_observer(pgid: int, namespace: str, query: str, until: float) ->
         close_range = getattr(CDLL(None), "close_range", None)
         close_range_unshare = 1 << 1
         if close_range is None or close_range(0, c_uint(-1), close_range_unshare) != 0:
+            # Never fork with the lock owner's descriptor table. For cleanup
+            # only, the deadline-bounded daemon can read procfs directly:
+            # all descriptors it opens are local to the observation and it
+            # neither duplicates the video lock nor signals any process.
+            if query == "killed":
+                return _observe_procfs(pgid, namespace, query)
             return None
         # Reserve stdio in the private table; the kernel drops it on thread exit.
         for expected in range(3):
@@ -911,7 +940,9 @@ def _observe_procfs(pgid: int, namespace: str, query: str) -> bytes | None:
     # Only use the verified 64-bit Linux statfs/statx layouts.
     if sizeof(c_void_p) != 8 or os.uname().machine not in {"x86_64", "aarch64"}:
         return None
-    if get_native_id() != os.getpid() or command_pid_namespace() != namespace:
+    if query != "killed" and get_native_id() != os.getpid():
+        return None
+    if command_pid_namespace() != namespace:
         return None
     root = os.open("/proc", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -1031,7 +1062,7 @@ def command_group_is_drained(
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.
     process = subprocess.Popen(
-        _darwin_worker_args("probe", str(pgid), str(darwin_id or 0)),
+        _worker_args("probe", str(pgid), str(darwin_id or 0)),
         env=_bootstrap_environment(),
         stdin=DEVNULL,
         stdout=DEVNULL,
@@ -1065,9 +1096,6 @@ def _command_group_is_drained(
         if sys.platform == "linux" and not signalled:
             return False
     if sys.platform == "linux":
-        if signalled:
-            # Only the isolated observer may walk procfs for a surviving group.
-            return False
         # A scan can miss a fork. Linux retains the PID allocation while any
         # old group/session member remains (kernel/pid.c, __change_pid).
         # Nonleader exec preserves leader start_boottime (fs/exec.c, de_thread).

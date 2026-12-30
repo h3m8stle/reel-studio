@@ -480,23 +480,28 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
     assert (channel / "videos/rain/artifacts/write/script.md").read_text() == "Make a scene about rain.\n"
 
 
-@pytest.fixture(scope="module")
-def private_fd_table():
-    # Probe in a disposable process, never unshare the test runner's FD table.
-    probe = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from ctypes import CDLL, c_uint; "
-            "close_range = getattr(CDLL(None), 'close_range', None); "
-            "raise SystemExit(0 if close_range and close_range(3, c_uint(-1), 2) == 0 else 1)",
-        ],
-        check=False,
-        shell=False,
-        timeout=5,
-    )
-    if probe.returncode != 0:
-        pytest.skip("Observer requires libc close_range with CLOSE_RANGE_UNSHARE")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cleanup without close_range")
+def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch):
+    from reel import stage_environment, video
+
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    (channel / "packs/demo/write.sh").write_text('echo "started" > started\nexec sleep 30\n')
+    libc = stage_environment.CDLL(None)
+    monkeypatch.setattr(libc, "close_range", None, raising=False)
+    monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
+    monkeypatch.setattr(video, "COMMAND_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(stage_environment, "COMMAND_CLEANUP_SECONDS", 1)
+    started = monotonic()
+    result = runner.invoke(main, ["tick", "rain"])
+    assert monotonic() - started < 4
+    assert (channel / "packs/demo/started").exists()
+    assert result.exit_code == 1
+    assert "timed out" in result.output
+    assert "could not confirm" not in result.output
+    staging = channel / "videos/rain/.staging"
+    assert not (staging / "pending-command").exists()
+    assert not list(staging.glob("command-*"))
 
 
 @pytest.mark.usefixtures("private_fd_table")
@@ -624,6 +629,9 @@ def install_generation_view(stage_environment, directory, case, recovering, tick
     from struct import pack_into
     from types import SimpleNamespace
 
+    if case == "killed-newer" and recovering and sys.argv[5] == "killed":
+        # A replacement group is still live; its scan cannot prove old work stopped.
+        raise PermissionError("Replacement group is inaccessible")
     tmp_path = Path(directory)
     for entry in Path("/proc/self/fd").iterdir():
         if int(entry.name) > 2 and entry.exists():
@@ -784,6 +792,7 @@ def install_generation_view(stage_environment, directory, case, recovering, tick
         "extra",
         "locked",
         "killed",
+        "killed-newer",
     ],
 )
 def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
@@ -889,7 +898,9 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     # Replay the actual atomic publication as left by termination before SIGKILL.
     record = published[1] if case == "killed" else published[0]
     pid, namespace, scratch_name, *_ = record.split()
-    if case == "other-namespace":
+    if case == "killed-newer":
+        record += b"killed\n"
+    elif case == "other-namespace":
         record = record.replace(namespace, b"1:1", 1)
     elif case == "other-thread":
         monkeypatch.setattr(stage_environment, "get_native_id", lambda: os.getpid() + 1)
@@ -934,7 +945,7 @@ def test_reused_command_group(channel, tmp_path, monkeypatch, consumer, case):
     if case in {"blocked-stat", "blocked-mountinfo", "blocked-statx", "blocked-launch"}:
         assert (tmp_path / "entered").exists()
         assert not (tmp_path / "overdue").exists()
-    if case not in {"newer", "legacy-gone", "killed"}:
+    if case not in {"newer", "legacy-gone", "killed", "killed-newer"}:
         assert result.exit_code == 1, result.output
         if case in {"bad-token", "truncated", "extra"}:
             assert "Cannot confirm the pending command stopped" in result.output
@@ -993,7 +1004,7 @@ def stop_when_record_opens(path, mode="r", *args, **kwargs):
 Path.open = stop_when_record_opens
 '''
 if sys.platform == "darwin":
-    stage_environment._DARWIN_WORKER = stage_environment._DARWIN_WORKER.replace(
+    stage_environment._SUPERVISOR_WORKER = stage_environment._SUPERVISOR_WORKER.replace(
         "mode, _, *args", fault + "mode, _, *args",
     )
 else:
@@ -1262,7 +1273,7 @@ elif stop.startswith("missed-"):
 '''
 if sys.platform == "darwin":
     fault = f"stop = {stop!r}\\n" + fault
-    stage_environment._DARWIN_WORKER = stage_environment._DARWIN_WORKER.replace(
+    stage_environment._SUPERVISOR_WORKER = stage_environment._SUPERVISOR_WORKER.replace(
         "mode, _, *args", fault + "mode, _, *args",
     )
 else:
@@ -1590,7 +1601,7 @@ stage_environment.killpg = stalled_killpg
 '''
 if sys.platform == "darwin":
     fault = f"stalled = {stalled!r}\\n" + fault
-    stage_environment._DARWIN_WORKER = stage_environment._DARWIN_WORKER.replace(
+    stage_environment._SUPERVISOR_WORKER = stage_environment._SUPERVISOR_WORKER.replace(
         "mode, _, *args", fault + "mode, _, *args",
     )
 else:
@@ -1653,7 +1664,7 @@ stage_environment._darwin_group_members = fail_group_probe
 failure = sys.argv[1]
 exec(fault)
 fault = f"failure = {failure!r}\\n" + fault
-stage_environment._DARWIN_WORKER = stage_environment._DARWIN_WORKER.replace(
+stage_environment._SUPERVISOR_WORKER = stage_environment._SUPERVISOR_WORKER.replace(
     "mode, _, *args", fault + "mode, _, *args",
 )
 stage_environment.COMMAND_CLEANUP_SECONDS = 0.75
@@ -1798,7 +1809,7 @@ if before == "request":
 
 if sys.platform == "darwin":
     fault = f"before = {before!r}\n" + fault
-    stage_environment._DARWIN_WORKER = stage_environment._DARWIN_WORKER.replace(
+    stage_environment._SUPERVISOR_WORKER = stage_environment._SUPERVISOR_WORKER.replace(
         "mode, _, *args", fault + "mode, _, *args",
     )
 else:
