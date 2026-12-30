@@ -1,13 +1,15 @@
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from json import JSONDecodeError, dumps, loads
 from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, environ, fdopen, fstat, killpg
 from os import open as open_fd
 from pathlib import Path
+from shutil import which
 from signal import SIGINT, SIGKILL
 from stat import S_ISREG
 from subprocess import DEVNULL, PIPE, STDOUT, CompletedProcess, Popen, TimeoutExpired, run
-from typing import Protocol, TextIO
+from typing import Protocol, TextIO, runtime_checkable
 
 from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
 from reel.fingerprint import VideoParam
@@ -112,19 +114,23 @@ def login_status(
         raise StagePrerequisiteError(f"Timed out checking {name} login. {retry}") from error
 
 
-class CodexAdapter:
+@runtime_checkable
+class LoginProbe(Protocol):
+    def check_login(self, work: Path) -> None: ...
+
+
+class SubscriptionAdapter(ABC):
+    def check_login(self, work: Path) -> None:
+        self._authenticated_cli(work)
+
+    @abstractmethod
+    def _authenticated_cli(self, work: Path) -> tuple[list[str], dict[str, str]]: ...
+
+
+class CodexAdapter(SubscriptionAdapter):
     reads_images = True
 
-    def run(
-        self,
-        model: str,
-        prompt: str,
-        work: Path,
-        log: TextIO,
-        lock_fd: int,
-        *,
-        images: tuple[Path, ...] = (),
-    ) -> int:
+    def _authenticated_cli(self, work: Path) -> tuple[list[str], dict[str, str]]:
         env = {**environ, IN_STAGE_ENV: "1"}
         env.pop("CODEX_API_KEY", None)
         env.pop("OPENAI_API_KEY", None)
@@ -141,7 +147,19 @@ class CodexAdapter:
             raise StagePrerequisiteError(
                 "Codex requires a ChatGPT login. Run codex login with your ChatGPT account."
             )
+        return codex, env
 
+    def run(
+        self,
+        model: str,
+        prompt: str,
+        work: Path,
+        log: TextIO,
+        lock_fd: int,
+        *,
+        images: tuple[Path, ...] = (),
+    ) -> int:
+        codex, env = self._authenticated_cli(work)
         command = [
             *codex,
             "-c",
@@ -160,17 +178,8 @@ class CodexAdapter:
         return run_agent_process(command, prompt, work, env, log, lock_fd)
 
 
-class ClaudeAdapter:
-    def run(
-        self,
-        model: str,
-        prompt: str,
-        work: Path,
-        log: TextIO,
-        lock_fd: int,
-        *,
-        images: tuple[Path, ...] = (),
-    ) -> int:
+class ClaudeAdapter(SubscriptionAdapter):
+    def _authenticated_cli(self, work: Path) -> tuple[list[str], dict[str, str]]:
         env = {**environ, IN_STAGE_ENV: "1", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1"}
         for name in (
             "ANTHROPIC_API_KEY",
@@ -209,6 +218,19 @@ class ClaudeAdapter:
             raise StagePrerequisiteError(
                 "Claude Code requires a claude.ai subscription login. Run claude auth login --claudeai."
             )
+        return claude, env
+
+    def run(
+        self,
+        model: str,
+        prompt: str,
+        work: Path,
+        log: TextIO,
+        lock_fd: int,
+        *,
+        images: tuple[Path, ...] = (),
+    ) -> int:
+        claude, env = self._authenticated_cli(work)
         command = [
             *claude,
             "--print",
@@ -228,17 +250,8 @@ class ClaudeAdapter:
         return run_agent_process(command, prompt, work, env, log, lock_fd)
 
 
-class AntigravityAdapter:
-    def run(
-        self,
-        model: str,
-        prompt: str,
-        work: Path,
-        log: TextIO,
-        lock_fd: int,
-        *,
-        images: tuple[Path, ...] = (),
-    ) -> int:
+class AntigravityAdapter(SubscriptionAdapter):
+    def _authenticated_cli(self, work: Path) -> tuple[list[str], dict[str, str]]:
         env = {**environ, IN_STAGE_ENV: "1"}
         for name in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"):
             env.pop(name, None)
@@ -265,6 +278,19 @@ class AntigravityAdapter:
                 "Antigravity requires a Google account subscription login. "
                 "Use agy 1.5.28 or newer and run agy login."
             )
+        return agy, env
+
+    def run(
+        self,
+        model: str,
+        prompt: str,
+        work: Path,
+        log: TextIO,
+        lock_fd: int,
+        *,
+        images: tuple[Path, ...] = (),
+    ) -> int:
+        agy, env = self._authenticated_cli(work)
         command = [
             *agy,
             "--mode=accept-edits",
@@ -279,6 +305,14 @@ class AntigravityAdapter:
 
 class OmpAdapter:
     reads_images = False
+
+    def check_login(self, work: Path) -> None:
+        if which("omp") is None:
+            raise StagePrerequisiteError("OMP CLI is unavailable. Install omp and run omp login.")
+        # There is no local login-status command; never start a review to test credentials.
+        raise StagePrerequisiteError(
+            "OMP login could not be verified without running a review. Check your sign-in with omp login."
+        )
 
     def run(
         self,
@@ -330,6 +364,19 @@ AGENT_ADAPTERS: dict[str, AgentAdapter] = {
     "agy": AntigravityAdapter(),
     "omp": OmpAdapter(),
 }
+
+
+def agent_preflight_warning(agent: str, work: Path) -> str | None:
+    adapter = AGENT_ADAPTERS[agent]
+    if isinstance(adapter, LoginProbe):
+        try:
+            adapter.check_login(work)
+        except StagePrerequisiteError as error:
+            if isinstance(error.__cause__, OSError) and not isinstance(error.__cause__, FileNotFoundError):
+                # The dispatch diagnostic may include an OS path; preflight emits fixed text.
+                return f"Cannot launch {agent} to check its login. Verify the CLI is executable on PATH."
+            return str(error)
+    return None
 
 
 @dataclass(frozen=True)

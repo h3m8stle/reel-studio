@@ -77,6 +77,13 @@ existing outputs.
 
 ## Run an agent stage
 
+Before its first runnable stage, `reel tick` warns about agent CLI availability
+and sign-in, and about missing `ffprobe` for built-in media checks. It looks
+ahead only to the next gate and still runs eligible stages. These checks do not
+use execution attempts or run a model. OMP has no local sign-in status command,
+so tick checks its availability and asks you to verify sign-in separately.
+An idle tick does not probe tools; `reel check` still validates configuration only.
+
 Install the CLI for the stage's `agent` and sign in with its subscription account:
 
 - `codex`: `codex login` with ChatGPT.

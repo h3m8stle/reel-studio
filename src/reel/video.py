@@ -5,12 +5,14 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
+from functools import partial
 from hashlib import sha256
+from itertools import islice
 from json import dumps
 from os import O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, close, environ, fdopen, fstat, pread
 from os import open as open_fd
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, which
 from stat import S_ISREG
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory, TemporaryFile, mkdtemp
@@ -27,6 +29,7 @@ from reel.agents import (
     RejectedOutput,
     ReviewedOutput,
     ReviewTask,
+    agent_preflight_warning,
     agent_prompt,
     check_agent_blocked,
 )
@@ -116,6 +119,7 @@ from reel.integrity import (
 from reel.pipeline import (
     REVIEW_FILENAME,
     AgentStage,
+    BuiltinCheck,
     ChannelSettings,
     Config,
     Foreach,
@@ -1579,6 +1583,7 @@ def run_foreach(
     *,
     retry: list[tuple[str, str]],
     earlier_gates: list[int],
+    before_run: Callable[[], None],
     video_repair: VideoRepair | None = None,
 ) -> tuple[GateReview | None, dict[str, Collection]]:
     progress = state.stages[stage.id]
@@ -1702,6 +1707,7 @@ def run_foreach(
                 f"{stage.id}[{item}]: retries exhausted ({attempt.failures}/{max_retries + 1}): "
                 f"{attempt.error}"
             )
+        before_run()
         if target == item:
             retry.pop()
         if item in progress.unverified_items:
@@ -2922,6 +2928,184 @@ class RoundStarted:
 ROUND_STARTED = RoundStarted()
 
 
+def _preflight_stages(
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    video_params: dict[str, VideoParam],
+    max_retries: int,
+    first: int,
+    collections: dict[str, Collection],
+    retry: list[tuple[str, str]],
+) -> Iterator[Stage]:
+    """Project successful promotions up to the next gate, without executing stages."""
+    paths = stage_input_paths(video, pipeline)
+    collections = collections.copy()
+    changing: set[str] = set()
+    gate_end: str | None = None
+    repairs = pending_video_repairs(pipeline, state)
+    deferred = deferred_video_repairs(pipeline, state, repairs)
+    skipped = deferred.stages if deferred is not None else set()
+    unavailable: set[str] = set()
+
+    for index, stage in enumerate(islice(pipeline.stages, first, None), start=first):
+        if stage.id in skipped:
+            unavailable.update(stage.produces)
+            continue
+        needs = {*stage.needs, *stage.needs_collections}
+        if is_review_stage(stage):
+            needs.add("brief")
+        if stage.foreach is not None:
+            needs.add(stage.foreach.artifact)
+        if not needs.isdisjoint(unavailable):
+            return
+        maker = reviewed_stage(pipeline, index) if is_review_stage(stage) else None
+        approved_review = None
+        try:
+            if maker is not None and gate_end is None:
+                approved_review = recorded_gate_review(video, pipeline, state, maker)
+            if approved_review is not None and approved_review.status == "blocked":
+                return
+            if index == first:
+                runs, approved = True, False
+            elif approved_review is not None and approved_review.status == "approved":
+                runs, approved = False, True
+            else:
+                # A projected input may not exist yet. Check all other prerequisites
+                # without running a pack's runtime probe or preparing its dependencies.
+                ordinary = (paths[name].relative_to(video) for name in needs - changing if name in paths)
+                if missing_artifacts(video, ordinary):
+                    return
+                stage_params(stage, video_params)
+                for name in stage.uses:
+                    resolve_used_file(pipeline.pack_dir, f"Stage {stage.id!r}", name)
+                projected = not changing.isdisjoint(needs)
+                runs, approved = _project_stage(
+                    video,
+                    pipeline,
+                    state,
+                    stage,
+                    index,
+                    paths,
+                    video_params,
+                    collections,
+                    max_retries,
+                    retry,
+                    projected,
+                )
+                repair = repairs.get(stage.id)
+                if repair is not None and (
+                    repair.record.repair_stopped
+                    or (runs and isinstance(stage, AgentStage) and repair.record.runs >= MAX_RUNS)
+                ):
+                    return
+                record = gate_record(state, maker or stage)
+                if (
+                    runs
+                    and isinstance(stage, AgentStage)
+                    and record is not None
+                    and (
+                        record.runs >= MAX_RUNS
+                        or (
+                            (maker is not None or isinstance(stage.review, list))
+                            and (record.reviews or 0) >= MAX_REVIEWS
+                        )
+                    )
+                ):
+                    return
+        except (ReelError, OSError):
+            # Dispatch owns diagnostics and recovery. This suffix cannot establish reachability.
+            return
+
+        if runs:
+            yield stage
+            changing.update(stage.produces)
+        if stage.gate is not None and not approved:
+            if not stage.review_chain:
+                return
+            gate_end = stage.review_chain[-1]
+        if stage.id == gate_end or (
+            maker is not None and (approved_review is None or approved_review.status != "approved")
+        ):
+            return
+
+
+def _project_stage(
+    video: Path,
+    pipeline: ResolvedPipeline,
+    state: VideoState,
+    stage: Stage,
+    index: int,
+    paths: dict[str, Path],
+    video_params: dict[str, VideoParam],
+    collections: dict[str, Collection],
+    max_retries: int,
+    retry: list[tuple[str, str]],
+    projected: bool,
+) -> tuple[bool, bool]:
+    """Return whether the stage could run and whether its gate is already cleared."""
+    progress = state.stages[stage.id]
+    # Runtime identity is a pack concern, not a preflight tool. For a command
+    # with one, leave that part of currency to actual dispatch.
+    runtime_sensitive = "runtime_identity.py" in stage.uses
+    if stage.foreach is not None and not projected and not runtime_sensitive:
+        plan = foreach_plan(video, pipeline, stage, progress, paths, video_params)
+        target = retry[0][1] if retry and retry[0][0] == stage.id else None
+        if target is not None and (
+            target not in plan.plans or plan.plans[target].report.status == "complete"
+        ):
+            raise ReelError("Selected item cannot run.")
+        gate = state.gates.get(stage.gate) if stage.gate is not None else None
+        runs = False
+        for item, work in plan.plans.items():
+            decision = plan_item_attempt(
+                stage,
+                item,
+                progress.items.get(item, AttemptState()),
+                work,
+                max_retries,
+                retry=item == target,
+                preserve_approved_text=False,
+                video_name=video.name,
+            )
+            if decision == "exhausted":
+                raise ReelError("Item retries exhausted.")
+            runs |= decision is not None
+        review = foreach_gate(video, stage, gate, plan.hashes, ready=not runs)
+        if not runs and (review is None or review.status == "approved"):
+            collections.update(plan.collections(video, stage))
+        return runs, review is None or review.status == "approved"
+    if stage.foreach is not None:
+        return projected or progress.status != "complete", False
+
+    current = not projected and progress.fingerprint is not None
+    failures = progress.failures
+    if not projected and not runtime_sensitive:
+        inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
+        current = progress.fingerprint == inputs.fingerprint
+        if progress.attempt_fingerprint is not None and progress.attempt_fingerprint != inputs.fingerprint:
+            failures = 0
+    elif projected:
+        # Changed inputs can reset retry counts, but an unknown fingerprint
+        # cannot authorize another attempt against a legacy exhausted record.
+        if progress.attempt_fingerprint is not None:
+            failures = 0
+    if stage.gate is not None and not projected:
+        review = stage_gate_review(video, pipeline, state, index, current=current)
+        if review is not None and review.status == "approved":
+            return False, True
+        if review is not None and review.status == "blocked":
+            raise ReelError("Gate blocked.")
+        if review is not None and review.status == "missing" and not stage.produces_media:
+            failures = 0
+    stale = not current or bool(missing_artifacts(video, official_paths(stage).values()))
+    if is_review_stage(stage) and progress.status == "complete":
+        stale = stale or review_file_changed(video, state, stage)
+    if progress.status != "complete" and failures > max_retries:
+        raise ReelError("Stage retries exhausted.")
+    return progress.status != "complete" or stale, False
+
+
 def run_pipeline(
     root: Path,
     video: Path,
@@ -2936,11 +3120,47 @@ def run_pipeline(
 ) -> str | None:
     # Consume a retry only when its item is authorized to run.
     retry = [retry_item] if retry_item is not None else []
+    preflight_done = False
+
+    def before_run(index: int, collections: dict[str, Collection]) -> None:
+        nonlocal preflight_done
+        if preflight_done:
+            return
+        preflight_done = True
+        agents: dict[str, None] = {}
+        media_artifacts = {
+            check.definition.artifact
+            for check in checks.declarations
+            if isinstance(check.definition, BuiltinCheck)
+        }
+        needs_ffprobe = False
+        for stage in _preflight_stages(
+            video, pipeline, state, video_params, max_retries, index, collections, retry
+        ):
+            if isinstance(stage, AgentStage):
+                agents[stage.agent] = None
+            needs_ffprobe |= not media_artifacts.isdisjoint(stage.produces)
+        for agent in agents:
+            if message := agent_preflight_warning(agent, root):
+                warn(message)
+        if needs_ffprobe and which("ffprobe") is None:
+            warn("ffprobe is unavailable. Install FFmpeg and put ffprobe on PATH.")
+
     # Each round is bounded by the cross-review caps, so this loop ends.
     while True:
         try:
             outcome = run_pipeline_pass(
-                root, video, pipeline, state, video_params, max_retries, lock_fd, checks, warn, retry=retry
+                root,
+                video,
+                pipeline,
+                state,
+                video_params,
+                max_retries,
+                lock_fd,
+                checks,
+                warn,
+                retry=retry,
+                before_run=before_run,
             )
         except VideoRepairStoppedError as error:
             if retry:
@@ -3119,6 +3339,7 @@ def run_pipeline_pass(
     warn: Callable[[str], None],
     *,
     retry: list[tuple[str, str]],
+    before_run: Callable[[int, dict[str, Collection]], None],
 ) -> str | None | RoundStarted:
     paths = stage_input_paths(video, pipeline)
     collections: dict[str, Collection] = {}
@@ -3150,6 +3371,7 @@ def run_pipeline_pass(
                 warn,
                 retry=retry,
                 earlier_gates=approved_gates,
+                before_run=partial(before_run, index, collections),
                 video_repair=video_repair,
             )
             if review is not None and review.status == "waiting":
@@ -3344,6 +3566,7 @@ def run_pipeline_pass(
                 if not record.round_pending:
                     record.triggered_by = None
                 record.escalation = None
+            before_run(index, collections)
             if progress.status == "complete":
                 progress.failures = 0
             progress.status = "running"
