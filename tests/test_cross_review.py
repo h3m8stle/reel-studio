@@ -2897,19 +2897,46 @@ wait
 """
 
 
-@pytest.fixture
-def reviewer_pids(tmp_path, reap_orphans):
-    pids = tmp_path / "pids"
-    yield pids
-    # Run before restoring the subreaper flag, even if an assertion failed
-    # before the test could check and reap the reviewer processes itself.
-    if sys.platform == "linux" and pids.exists():
-        reap_fixture_processes([int(pid) for pid in pids.read_text().split()], monotonic() + 5)
+def run_reviewer_timeout(channel):
+    # Only this disposable process adopts the fake reviewer's descendants.
+    # Reap before returning to pytest, even if the reviewer never published
+    # its PIDs. The PID file is evidence for assertions, not a wait list.
+    command = tick_command("""
+import json
+import os
+import signal
+from ctypes import CDLL
+from click.testing import CliRunner
+from reel import agents
+
+agents.AGENT_TIMEOUT_SECONDS = 1
+if sys.platform == "linux" and CDLL(None).prctl(36, 1, 0, 0, 0):
+    raise RuntimeError("Cannot adopt reviewer children")
+reaped = []
+try:
+    result = CliRunner().invoke(main, sys.argv[1:])
+finally:
+    if sys.platform == "linux":
+        signal.alarm(5)
+        try:
+            while True:
+                pid, _ = os.waitpid(-1, 0)
+                reaped.append(pid)
+        except ChildProcessError:
+            pass
+        finally:
+            signal.alarm(0)
+print(json.dumps([result.exit_code, result.output, reaped]))
+""")
+    completed = subprocess.run(
+        command, cwd=channel, capture_output=True, text=True, check=True, timeout=20, shell=False
+    )
+    return json.loads(completed.stdout)
 
 
 @pytest.mark.parametrize("max_retries", [1, 0])
 def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
-    channel, tmp_path, monkeypatch, review_pack, max_retries, private_fd_table_available, reviewer_pids
+    channel, tmp_path, monkeypatch, review_pack, max_retries, private_fd_table_available
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -2917,30 +2944,26 @@ def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
     codex.write_text(FAKE_CODEX)
     codex.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    reviewer_pids = tmp_path / "pids"
     monkeypatch.setenv("FAKE_CODEX_PIDS", str(reviewer_pids))
-    monkeypatch.setattr(agents, "AGENT_TIMEOUT_SECONDS", 1)
     set_max_retries(channel, max_retries)
     runner = CliRunner()
     start_video(tmp_path, runner)
 
     started = monotonic()
-    result = runner.invoke(main, ["tick", "rain"])
+    exit_code, output, reaped = run_reviewer_timeout(channel)
     assert monotonic() - started < 20
-    assert result.exit_code == 1, result.output
+    assert exit_code == 1, output
     leader, child = map(int, reviewer_pids.read_text().split())
     if sys.platform == "linux" and not private_fd_table_available:
-        assert_retained_dispatch(channel, result.output, "check-script", "timed out after 1 seconds", 2)
-        reap_stopped_fixture(leader)
+        assert_retained_dispatch(channel, output, "check-script", "timed out after 1 seconds", 2)
     else:
-        assert "Stage 'check-script' failed" in result.output
-        assert "timed out after 1 seconds" in result.output
-        assert "reviewing slowly" in result.output
-        assert process_is_gone(leader)
-    if sys.platform == "linux":
-        reap_stopped_fixture(child)
-    else:
-        assert process_is_gone(child)
-    reviewer_pids.unlink()
+        assert "Stage 'check-script' failed" in output
+        assert "timed out after 1 seconds" in output
+        assert "reviewing slowly" in output
+        assert leader not in reaped
+    assert process_is_gone(leader)
+    assert process_is_gone(child)
     progress = VideoState.load(channel / "videos/rain").stages["check-script"]
     assert (progress.status, progress.failures) == ("failed", 1)
 
@@ -2962,13 +2985,13 @@ def process_is_gone(pid):
     return False
 
 
-def tick_command():
+def tick_command(entrypoint="main()"):
     source = Path(__file__).resolve().parents[1] / "src"
     return [
         sys.executable,
         "-I",
         "-c",
-        "import sys; sys.path.insert(0, sys.argv.pop(1)); from reel.cli import main; main()",
+        f"import sys; sys.path.insert(0, sys.argv.pop(1)); from reel.cli import main; {entrypoint}",
         str(source),
         "tick",
         "rain",
@@ -3356,10 +3379,6 @@ def reap_registered_processes(tmp_path, deadline):
                 sleep(0.01)
         (tmp_path / "closed").touch()
         pending = [int(path.name.removeprefix("owned-")) for path in tmp_path.glob("owned-*")]
-    return reap_fixture_processes(pending, deadline)
-
-
-def reap_fixture_processes(pending, deadline):
     reaped = set()
     while pending:
         remaining = []
