@@ -18,9 +18,10 @@ def private_fd_table_available():
         [
             sys.executable,
             "-c",
-            "from ctypes import CDLL, c_uint; "
+            "import os; from ctypes import CDLL, c_uint; "
             "close_range = getattr(CDLL(None), 'close_range', None); "
-            "raise SystemExit(0 if close_range and close_range(3, c_uint(-1), 2) == 0 else 1)",
+            # Probe the launcher's exact range; success closes even stdio.
+            "os._exit(0 if close_range and close_range(0, c_uint(-1), 2) == 0 else 1)",
         ],
         check=False,
         shell=False,

@@ -2733,6 +2733,7 @@ model = next(arg.removeprefix("--model=") for arg in sys.argv if arg.startswith(
 with calls.open("a") as log:
     print(model, file=log)
 if os.environ.get("TEST_CODEX_INTERRUPT"):
+    (calls.parent / "maker-pid").write_text(str(os.getpid()))
     os.kill(os.getppid(), signal.SIGINT)
     signal.pause()
 if model == "maker":
@@ -2824,8 +2825,30 @@ def test_state_write_failure_after_agent_login_denial(
     assert "Review rounds: 0/4, reviews: 1/5, agent runs: 2/12" in gate_output(runner)
 
 
+def assert_retained_dispatch(channel, diagnostic, stage, cause, runs):
+    assert cause in diagnostic, diagnostic
+    assert "could not confirm" in diagnostic
+    staging = channel / "videos/rain/.staging"
+    assert (staging / "pending-command").is_file()
+    [scratch] = staging.glob(f"{stage}-*.agent")
+    assert (scratch / "work").is_dir()
+    assert cross_review(channel).runs == runs
+    assert not (channel / "videos/rain/artifacts" / stage).exists()
+    return scratch
+
+
+def reap_stopped_fixture(pid):
+    # The test may own a zombie after an inconclusive cleanup. Reap only
+    # fixture children so the next tick can observe a missing process group.
+    wait_for_exit(pid)
+    try:
+        assert os.waitpid(pid, os.WNOHANG)[0] == pid
+    except ChildProcessError:
+        assert process_is_gone(pid)
+
+
 def test_dispatched_agent_interrupt_spends_a_cross_review_run(
-    channel, tmp_path, monkeypatch, review_pack, budget_codex
+    channel, tmp_path, monkeypatch, review_pack, budget_codex, private_fd_table_available
 ):
     runner = CliRunner()
     start_video(tmp_path, runner)
@@ -2834,8 +2857,12 @@ def test_dispatched_agent_interrupt_spends_a_cross_review_run(
         interrupted_agent.setenv("TEST_CODEX_INTERRUPT", "1")
         interrupted = runner.invoke(main, ["tick", "rain"])
     assert interrupted.exit_code == 1, interrupted.output
-    assert "Aborted!" in interrupted.output
     assert budget_codex.read_text().splitlines() == ["maker"]
+    if sys.platform == "linux" and not private_fd_table_available:
+        assert_retained_dispatch(channel, interrupted.output, "write", "was interrupted", 1)
+        reap_stopped_fixture(int((tmp_path / "maker-pid").read_text()))
+    else:
+        assert "Aborted!" in interrupted.output
 
     # Click can report the interrupt before Codex closes its inherited video lock.
     deadline = monotonic() + 5
@@ -2872,7 +2899,7 @@ wait
 
 @pytest.mark.parametrize("max_retries", [1, 0])
 def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
-    channel, tmp_path, monkeypatch, review_pack, max_retries
+    channel, tmp_path, monkeypatch, review_pack, max_retries, private_fd_table_available, reap_orphans
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -2891,11 +2918,19 @@ def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
     result = runner.invoke(main, ["tick", "rain"])
     assert monotonic() - started < 20
     assert result.exit_code == 1, result.output
-    assert "Stage 'check-script' failed" in result.output
-    assert "timed out after 1 seconds" in result.output
-    assert "reviewing slowly" in result.output
-    for pid in map(int, pids.read_text().split()):
-        assert process_is_gone(pid)
+    leader, child = map(int, pids.read_text().split())
+    if sys.platform == "linux" and not private_fd_table_available:
+        assert_retained_dispatch(channel, result.output, "check-script", "timed out after 1 seconds", 2)
+        reap_stopped_fixture(leader)
+    else:
+        assert "Stage 'check-script' failed" in result.output
+        assert "timed out after 1 seconds" in result.output
+        assert "reviewing slowly" in result.output
+        assert process_is_gone(leader)
+    if sys.platform == "linux":
+        reap_stopped_fixture(child)
+    else:
+        assert process_is_gone(child)
     progress = VideoState.load(channel / "videos/rain").stages["check-script"]
     assert (progress.status, progress.failures) == ("failed", 1)
 
@@ -3170,15 +3205,17 @@ def test_login_timeout_stops_helper_before_removing_scratch(
     assert tick.wait(timeout=12) == 1
     flock(alive, LOCK_EX | LOCK_NB)
     if sys.platform == "linux" and not private_fd_table_available:
-        assert_unconfirmed_login(tmp_path, work)
+        assert_unconfirmed_login(tmp_path, work, "timed out after 5 seconds")
         return
     with pytest.raises(ProcessLookupError):
         os.kill(leader, 0)
     assert not work.parent.exists()
 
 
-def assert_unconfirmed_login(tmp_path, work):
-    assert "could not confirm" in (tmp_path / "tick.stderr").read_text()
+def assert_unconfirmed_login(tmp_path, work, cause):
+    diagnostic = (tmp_path / "tick.stderr").read_text()
+    assert cause in diagnostic, diagnostic
+    assert "could not confirm" in diagnostic
     assert (work.parents[1] / "pending-command").is_file()
     assert (work / "script.md").read_text() == "partial\n"
     assert not (tmp_path / "agent-started").exists()
@@ -3192,8 +3229,17 @@ def stop_login_leader(tmp_path):
         sleep(0.01)
 
 
-@pytest.mark.parametrize("dispatched_agent", ["login-timeout"], indirect=True)
-@pytest.mark.parametrize("finish", ["drain", "timeout", signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize(
+    ("dispatched_agent", "finish"),
+    [
+        ("login-timeout", "drain"),
+        ("login-timeout", "timeout"),
+        ("login-interrupt", signal.SIGINT),
+        ("login-interrupt", signal.SIGTERM),
+        ("login-interrupt", signal.SIGHUP),
+    ],
+    indirect=["dispatched_agent"],
+)
 def test_login_leader_exits_before_helper(
     channel, tmp_path, dispatched_agent, finish, private_fd_table_available
 ):
@@ -3215,7 +3261,8 @@ def test_login_leader_exits_before_helper(
             tick.send_signal(finish)
         assert tick.wait(timeout=12) != 0
         if sys.platform == "linux" and not private_fd_table_available:
-            assert_unconfirmed_login(tmp_path, work)
+            cause = "timed out after 5 seconds" if finish == "timeout" else "was interrupted"
+            assert_unconfirmed_login(tmp_path, work, cause)
             flock(alive, LOCK_EX | LOCK_NB)
             wait_for_exit(child)
             return
@@ -3459,11 +3506,13 @@ stages._GENERATION_WORKER = stages._GENERATION_WORKER.replace(
 main()
 """
         launch[3] = launch[3].replace("main()", setup)
-    if mode in ("login", "login-timeout"):
+    if mode in ("login", "login-timeout", "login-interrupt"):
         monkeypatch.setenv("STALL_LOGIN", "1")
-        if mode == "login-timeout":
+        if mode != "login":
+            # A lost signal cannot pass by hitting the natural timeout within 12s.
+            timeout = 60 if mode == "login-interrupt" else 5
             launch[3] = launch[3].replace(
-                "main()", "from reel import agents; agents.LOGIN_TIMEOUT_SECONDS = 5; main()"
+                "main()", f"from reel import agents; agents.LOGIN_TIMEOUT_SECONDS = {timeout}; main()"
             )
     if mode is True:
         launch = ["/bin/sh", "-c", "trap '' INT; exec \"$@\"", "--", *launch]
@@ -3515,14 +3564,23 @@ def dispatched_agent(channel, tmp_path, monkeypatch, review_pack, reap_orphans, 
 
 @pytest.mark.parametrize("dispatched_agent", [False, True], indirect=True, ids=["default", "ignored"])
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
-def test_interrupted_agent_stops_before_tick_exits(channel, monkeypatch, dispatched_agent, signum):
+def test_interrupted_agent_stops_before_tick_exits(
+    channel, tmp_path, monkeypatch, dispatched_agent, signum, private_fd_table_available
+):
     tick, leader, child, work, runner, alive = dispatched_agent
     tick.send_signal(signum)
     assert tick.wait(timeout=8) != 0
     flock(alive, LOCK_EX | LOCK_NB)
-    # No grace period after tick exits. The leader must have been reaped.
-    with pytest.raises(ProcessLookupError):
-        os.kill(leader, 0)
+    if sys.platform == "linux" and not private_fd_table_available:
+        diagnostic = (tmp_path / "tick.stderr").read_text()
+        scratch = assert_retained_dispatch(channel, diagnostic, "write", "was interrupted", 1)
+        assert scratch == work.parent
+        assert (work / "script.md").read_text() == "partial\n"
+        reap_stopped_fixture(leader)
+    else:
+        # No grace period after confirmed cleanup: the leader must be reaped.
+        with pytest.raises(ProcessLookupError):
+            os.kill(leader, 0)
     if sys.platform == "linux":
         assert os.waitpid(child, os.WNOHANG)[0] == child
     else:
