@@ -481,26 +481,35 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux cleanup without close_range")
+@pytest.mark.parametrize("isolation", ["missing", "denied"])
 @pytest.mark.parametrize("legacy", [False, True])
-def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, legacy):
-    from threading import Event
+def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, isolation, legacy):
+    from struct import pack_into
 
     from reel import stage_environment
 
+    attempted = []
+
+    def statx(fd, path, flags, mask, result):
+        attempted.append("statx")
+        # Plausible mount evidence must not make an in-process probe acceptable.
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+            mount = next(int(line.split()[1]) for line in info if line.startswith(b"mnt_id:"))
+        pack_into("=I140xQ", result, 0, 0x1000, mount)
+        return 0
+
+    def syscall(*args):
+        attempted.append("openat2")
+        return -1
+
     libc = stage_environment.CDLL(None)
-    monkeypatch.setattr(libc, "close_range", None, raising=False)
-    attempted = Event()
-    if legacy:
-        monkeypatch.setattr(libc, "statx", None, raising=False)
-
-        def unsafe_lookup(*args):
-            attempted.set()
-            return -1
-
-        monkeypatch.setattr(libc, "syscall", unsafe_lookup)
+    close_range = None if isolation == "missing" else lambda *args: -1
+    monkeypatch.setattr(libc, "close_range", close_range, raising=False)
+    monkeypatch.setattr(libc, "statx", None if legacy else statx, raising=False)
+    monkeypatch.setattr(libc, "syscall", syscall)
     monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
-    check_command_timeout(channel, tmp_path, monkeypatch, uncertain=legacy)
-    assert not attempted.is_set(), "optional openat2 attempted in the lock owner"
+    check_command_timeout(channel, tmp_path, monkeypatch, uncertain=True)
+    assert attempted == []
 
 
 def install_legacy_lookup(stage_environment, case, marker):
