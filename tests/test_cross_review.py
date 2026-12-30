@@ -3183,8 +3183,11 @@ def intercept(args, **kwargs):
         return child
 subprocess.Popen = intercept
 """
-    anchor = "from reel import stage_environment\n"
-    worker = stage_environment._SUPERVISOR_WORKER.replace(anchor, anchor + setup)
+    # Intercept only login observers, not the subsequent maker/reviewer.
+    anchor = "request = marshal.load(stream)"
+    worker = stage_environment._SUPERVISOR_WORKER.replace(
+        anchor, anchor + f"\n        if request[-1]: exec({setup!r})"
+    )
     monkeypatch.setattr(stage_environment, "_SUPERVISOR_WORKER", worker)
     monkeypatch.setattr(agents, "LOGIN_TIMEOUT_SECONDS", 3)
     monkeypatch.setattr(stage_environment, "COMMAND_CLEANUP_SECONDS", 1)
@@ -3271,6 +3274,13 @@ def test_login_cancellation_retains_scratch_for_other_group(dispatched_agent, tm
     assert work.is_dir()
     (tmp_path / "stop-child").touch()
     wait_for_exit(helper)
+    wait_for_supervisor_unlock(work)
+    recovered = runner.invoke(main, ["tick", "rain"])
+    assert recovered.exit_code == 0, recovered.output
+    assert not work.parent.exists()
+
+
+def wait_for_supervisor_unlock(work):
     deadline = monotonic() + 5
     with (work.parents[1] / "tick.lock").open("a") as lock:
         while True:
@@ -3278,11 +3288,8 @@ def test_login_cancellation_retains_scratch_for_other_group(dispatched_agent, tm
                 flock(lock, LOCK_EX | LOCK_NB)
                 break
             except BlockingIOError:
-                assert monotonic() < deadline, "login supervisor still holds the lock"
+                assert monotonic() < deadline, "supervisor still holds the lock"
                 sleep(0.01)
-    recovered = runner.invoke(main, ["tick", "rain"])
-    assert recovered.exit_code == 0, recovered.output
-    assert not work.parent.exists()
 
 
 @pytest.mark.parametrize("dispatched_agent", ["login-timeout"], indirect=True)
@@ -3550,8 +3557,7 @@ if login:
     monkeypatch.setenv("MARKER", str(marker))
     launch = tick_command()
     if sys.platform == "linux":
-        # The isolated login supervisor can be orphaned when the test kills
-        # tick. Register it too, before the worker can launch a login target.
+        # Register each isolated supervisor before it can launch a target.
         registration = (
             "import os\nfrom pathlib import Path\n"
             f"Path({str(tmp_path)!r}, f'owned-{{os.getpid()}}').touch()\n"
@@ -3565,6 +3571,20 @@ if login:
         monkeypatch.setenv("PAUSE_BEFORE_READY", "1")
     if mode == "late-registration":
         monkeypatch.setenv("LATE_REGISTRATION", "1")
+    if mode in ("agent-separate-group", "agent-separate-timeout"):
+        monkeypatch.setenv("SEPARATE_GROUP", "1")
+        timeout = 3 if mode == "agent-separate-timeout" else 60
+        launch[3] = launch[3].replace(
+            "main()",
+            f"from reel import agents; agents.AGENT_TIMEOUT_SECONDS = {timeout}; "
+            "stages.COMMAND_CLEANUP_SECONDS = 1; main()",
+        )
+    if mode == "lost-supervisor" and sys.platform == "linux":
+        # Exercise passive recovery even when the supervisor dies with tick.
+        fault = "from ctypes import CDLL\nassert CDLL(None).prctl(1, 9, 0, 0, 0) == 0\n"
+        launch[3] = launch[3].replace(
+            "main()", f"stages._SUPERVISOR_WORKER = {fault!r} + stages._SUPERVISOR_WORKER; main()"
+        )
     if mode in ("separate-group", "separate-group-interrupt"):
         monkeypatch.setenv("SEPARATE_GROUP", "1")
         monkeypatch.setenv("STALL_LOGIN", "1")
@@ -3590,6 +3610,9 @@ stages.COMMAND_CLEANUP_SECONDS = 0.8
 anchor = "from reel import stage_environment\\n"
 stages._GENERATION_WORKER = stages._GENERATION_WORKER.replace(
     anchor, anchor + {fault!r} + "if sys.argv[5] == 'killed': stall()\\n"
+)
+stages._SUPERVISOR_WORKER = stages._SUPERVISOR_WORKER.replace(
+    anchor, anchor + "stage_environment._GENERATION_WORKER = " + repr(stages._GENERATION_WORKER) + "\\n"
 )
 main()
 """
@@ -3669,10 +3692,8 @@ def test_interrupted_agent_stops_before_tick_exits(
         # No grace period after confirmed cleanup: the leader must be reaped.
         with pytest.raises(ProcessLookupError):
             os.kill(leader, 0)
-    if sys.platform == "linux":
-        assert os.waitpid(child, os.WNOHANG)[0] == child
-    else:
-        assert process_is_gone(child)
+    # The isolated supervisor now collects the agent's orphaned child.
+    assert process_is_gone(child)
     assert not (channel / "videos/rain/artifacts/write/script.md").exists()
     shrink_run_cap(monkeypatch, 1)
     result = runner.invoke(main, ["tick", "rain"])
@@ -3681,6 +3702,90 @@ def test_interrupted_agent_stops_before_tick_exits(
     assert not work.parent.exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux agent session ownership")
+@pytest.mark.parametrize(
+    ("dispatched_agent", "signum"),
+    [
+        ("agent-separate-group", signal.SIGTERM),
+        ("agent-separate-group", signal.SIGKILL),
+        ("agent-separate-timeout", None),
+    ],
+    indirect=["dispatched_agent"],
+)
+def test_interrupted_agent_retains_scratch_for_other_group(
+    channel, tmp_path, dispatched_agent, signum, adapter
+):
+    tick, leader, helper, work, runner, alive = dispatched_agent
+    assert os.getpgid(helper) == helper
+    assert os.getsid(helper) == leader
+    if signum is not None:
+        tick.send_signal(signum)
+    assert tick.wait(timeout=6) != 0
+    if signum == signal.SIGKILL:
+        (tmp_path / "stop-leader").touch()
+    else:
+        diagnostic = (tmp_path / "tick.stderr").read_text()
+        cause = "was interrupted" if signum else "timed out after 3 seconds"
+        assert cause in diagnostic, diagnostic
+        assert "cleanup deadline" in diagnostic
+    wait_for_exit(leader)
+    with pytest.raises(BlockingIOError):
+        flock(alive, LOCK_EX | LOCK_NB)
+    assert (work / "script.md").read_text() == "partial\n"
+    journal = work.parents[1] / "pending-command"
+    record = journal.read_bytes()
+    with (journal.parent / "tick.lock").open("a") as lock, pytest.raises(BlockingIOError):
+        flock(lock, LOCK_EX | LOCK_NB)
+    busy = runner.invoke(main, ["tick", "rain"])
+    assert busy.exit_code == 1, busy.output
+    assert "already running" in busy.output
+    assert journal.read_bytes() == record
+    assert not adapter.calls
+    assert not (channel / "videos/rain/artifacts/write/script.md").exists()
+    assert cross_review(channel).runs == 1
+    (tmp_path / "stop-child").touch()
+    wait_for_exit(helper)
+    wait_for_supervisor_unlock(work)
+    recovered = runner.invoke(main, ["tick", "rain"])
+    assert recovered.exit_code == 0, recovered.output
+    assert not work.parent.exists()
+    assert not journal.exists()
+    assert cross_review(channel).runs == 3
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID namespaces")
+def test_agent_namespace_change_retains_scratch_and_guides_retry(
+    channel, tmp_path, review_pack, adapter, monkeypatch
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    staging = channel / "videos/rain/.staging"
+    scratch = staging / "write-previous.agent"
+    scratch.mkdir(parents=True)
+    partial = scratch / "partial"
+    partial.touch()
+    journal = staging / "pending-command"
+    record = f"{os.getpid()} 1:1 {scratch.name}\n".encode()
+    journal.write_bytes(record)
+    with monkeypatch.context() as changed:
+        changed.setattr(video_module, "command_pid_namespace", lambda: "2:2")
+        changed.setattr(
+            video_module, "command_group_is_drained", lambda *a, **kw: pytest.fail("wrong namespace")
+        )
+        busy = runner.invoke(main, ["tick", "rain"])
+    assert busy.exit_code == 1, busy.output
+    assert "different PID namespace" in busy.output
+    assert "previous agent may still be running" in busy.output
+    assert "original" in busy.output
+    assert "retry" in busy.output
+    assert scratch.name in busy.output
+    assert journal.name in busy.output
+    assert journal.read_bytes() == record
+    assert partial.exists()
+    assert not adapter.calls
+
+
+@pytest.mark.parametrize("dispatched_agent", ["lost-supervisor"], indirect=True)
 def test_killed_tick_recovers_only_after_agent_stops(
     channel, tmp_path, dispatched_agent, adapter, monkeypatch, private_fd_table_available
 ):

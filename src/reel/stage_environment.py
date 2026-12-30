@@ -120,32 +120,40 @@ if mode == "probe":
 
 request_fd, outcome_fd, lock_fd = map(int, args)
 os.set_inheritable(outcome_fd, False)
+reap_descendants = False
 try:
     # Only the trusted parent has the other end of this socket.
     with socket(fileno=request_fd) as controller:
         with controller.makefile("rb") as stream:
             request = marshal.load(stream)
         if sys.platform == "linux":
-            # Stay outside the login session. If cancellation kills the inner
-            # subreaper, even helpers that changed groups are adopted here.
+            login = request[-1]
+            # Stay outside the target session. When the original group dies,
+            # helpers that changed groups are adopted here, even across forks.
             from ctypes import CDLL, get_errno
             if CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
                 # No bootstrap has been launched: report a prerequisite error,
                 # not a missing reply (which would imply uncertain cleanup).
-                reply = "oserror", (get_errno(), "Cannot adopt login descendants", None)
+                phase = "login" if login else "agent"
+                reply = "prerequisite", f"Cannot adopt {phase} descendants: {os.strerror(get_errno())}"
             else:
+                reap_descendants = True
                 reply = stage_environment._supervise(request, lock_fd, controller)
+                # Do not change the normal agent-exit contract. Cancellation,
+                # timeout and loss of the controller require a full drain.
+                if not login and reply[0] in ("exit", "completed-interrupt"):
+                    reap_descendants = False
         else:
             reply = stage_environment._supervise(request, lock_fd, controller)
 except KeyboardInterrupt:
     reply = "interrupt", 0
 finally:
-    if sys.platform == "linux":
+    if reap_descendants:
         # The controller can time out and leave, but this worker still owns
         # the video lock until all descendants have exited. Never signal an
-        # adopted helper by PID or assume that it stayed in the login group.
+        # adopted helper by PID or assume that it stayed in the target group.
         # Linux __WNOTHREAD excludes observer children of the daemon launcher.
-        # The main thread owns the login bootstrap and its adopted descendants.
+        # The main thread owns the target bootstrap and its adopted descendants.
         # An observer stuck inside Popen before exec must not delay the reply.
         wait_own_children = 0x20000000
         while True:
@@ -218,12 +226,12 @@ def run_command_process(
         {os.fsencode(key): os.fsencode(value) for key, value in env.items()},
     )
     deadline = monotonic() + timeout
-    if sys.platform == "darwin" or (login and sys.platform == "linux"):
+    if sys.platform == "darwin" or (sys.platform == "linux" and scratch.suffix == AGENT_SCRATCH_SUFFIX):
         return _run_isolated_command(
             native, command[0], str(cwd), scratch, log, lock_fd, timeout, deadline, stdin, stderr, login
         )
     try:
-        if sys.platform == "linux" and scratch.suffix != AGENT_SCRATCH_SUFFIX:
+        if sys.platform == "linux":
             _require_visible_procfs()
         namespace = command_pid_namespace()
     except OSError as error:
@@ -579,9 +587,9 @@ def _run_isolated_command(
     stderr: int,
     login: bool,
 ) -> int:
-    # XNU can wait uninterruptibly in a group operation while a member execs.
-    # The isolated supervisor owns the unreaped group leader and inherits the
-    # video lock. If the CLI returns first, neither can be released by the CLI.
+    # XNU can stall during group operations. On Linux, the worker also
+    # adopts agent helpers outside the signalled group. The controller's
+    # deadline bounds the CLI, not the inherited lock's lifetime.
     controller, worker = socketpair()
     completed = False
     try:
@@ -631,6 +639,10 @@ def _run_isolated_command(
                 return cast(int, value)
             if kind == "cleanup":
                 raise CommandCleanupError(cast(str, value))
+            if kind == "prerequisite":
+                from reel.channel import StagePrerequisiteError
+
+                raise StagePrerequisiteError(cast(str, value))
             if kind == "oserror":
                 raise OSError(*cast(tuple[int | None, str, str | None], value))
             if kind == "timeout":

@@ -2280,6 +2280,13 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
         try:
             namespace = command_pid_namespace()
             if pending.namespace != namespace.encode("ascii"):
+                if scratch.suffix == AGENT_SCRATCH_SUFFIX:
+                    raise ReelError(
+                        "The previous agent may still be running in a different PID namespace. "
+                        f"Kept {scratch.name} and {PENDING_COMMAND_FILE} in .staging. "
+                        "Check the original container or host and retry there after the agent stops. "
+                        "If it is unavailable, ask its administrator to verify shutdown before recovery."
+                    )
                 raise ReelError("The pending command belongs to a different PID namespace.")
             drained = command_group_is_drained(
                 pending.pid,
