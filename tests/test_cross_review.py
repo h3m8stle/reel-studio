@@ -2955,11 +2955,12 @@ print(json.dumps(reaped))
     # Files keep diagnostics readable even if a descendant holds an output FD.
     with TemporaryFile("w+") as stdout, TemporaryFile("w+") as stderr:
         owner = subprocess.Popen(command, cwd=channel, stdout=stdout, stderr=stderr, shell=False)
-        timed_out = False
+        watchdog = None
+        cleanup = ""
         try:
             owner.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        except subprocess.TimeoutExpired as error:
+            watchdog = error
         finally:
             # Let the live owner collect its children and flush the CLI result.
             stop.touch()
@@ -2968,12 +2969,18 @@ print(json.dumps(reaped))
                     owner.wait(timeout=6)
                 except subprocess.TimeoutExpired:
                     owner.kill()
-                    owner.wait(timeout=5)
+                    try:
+                        owner.wait(timeout=5)
+                    except subprocess.TimeoutExpired as error:
+                        cleanup = f" Final wait after kill timed out after {error.timeout} seconds."
         stdout.seek(0)
         stderr.seek(0)
         reply = stdout.read()
-        if timed_out:
-            pytest.fail(f"Reviewer owner timed out: {reply}\n{stderr.read()}")
+        if watchdog is not None:
+            raise pytest.fail.Exception(
+                f"Reviewer owner timed out after {watchdog.timeout} seconds.{cleanup}\n"
+                f"{reply}\n{stderr.read()}"
+            ) from watchdog
         assert owner.returncode == 0, f"{reply}\n{stderr.read()}"
     outcome, children = reply.splitlines()
     exit_code, output = json.loads(outcome)
