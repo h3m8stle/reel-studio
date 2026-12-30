@@ -2891,47 +2891,78 @@ case "$*" in
   *--model=maker*) echo "A script about rain." > script.md; exit 0 ;;
 esac
 echo "reviewing slowly"
-sleep 30 &
+"$FAKE_CODEX_PYTHON" -c '
+import os
+from pathlib import Path
+from time import monotonic, sleep
+
+stop = Path(os.environ["FAKE_CODEX_STOP"])
+deadline = monotonic() + 30
+while not stop.exists() and monotonic() < deadline:
+    sleep(0.01)
+stop.with_suffix(".survived").touch()
+' &
 echo $$ $! > "$FAKE_CODEX_PIDS"
 wait
 """
 
 
 def run_reviewer_timeout(channel):
-    # Only this disposable process adopts the fake reviewer's descendants.
-    # Reap before returning to pytest, even if the reviewer never published
-    # its PIDs. The PID file is evidence for assertions, not a wait list.
+    # The PID file is evidence for assertions only. The private owner adopts
+    # descendants before dispatch and stops survivors even without that file.
+    stop = channel / "stop-reviewer"
+    stop.unlink(missing_ok=True)
     command = tick_command("""
 import json
 import os
-import signal
 from ctypes import CDLL
+from pathlib import Path
+from time import monotonic, sleep
 from click.testing import CliRunner
 from reel import agents
 
 agents.AGENT_TIMEOUT_SECONDS = 1
+os.environ["FAKE_CODEX_PYTHON"] = sys.executable
+stop = Path("stop-reviewer").absolute()
+os.environ["FAKE_CODEX_STOP"] = str(stop)
 if sys.platform == "linux" and CDLL(None).prctl(36, 1, 0, 0, 0):
     raise RuntimeError("Cannot adopt reviewer children")
 reaped = []
 try:
     result = CliRunner().invoke(main, sys.argv[1:])
+    print(json.dumps([result.exit_code, result.output]), flush=True)
 finally:
+    stop.touch()
     if sys.platform == "linux":
-        signal.alarm(5)
-        try:
-            while True:
-                pid, _ = os.waitpid(-1, 0)
+        # __WNOTHREAD keeps optional observer children with their launchers.
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG | 0x20000000)
+            except ChildProcessError:
+                break
+            if pid:
                 reaped.append(pid)
-        except ChildProcessError:
-            pass
-        finally:
-            signal.alarm(0)
-print(json.dumps([result.exit_code, result.output, reaped]))
+            else:
+                sleep(0.01)
+        else:
+            raise RuntimeError("reviewer fixture cleanup exceeded five seconds")
+    if stop.with_suffix(".survived").exists():
+        raise RuntimeError("reviewer helper survived until fixture cleanup")
+print(json.dumps(reaped))
 """)
-    completed = subprocess.run(
-        command, cwd=channel, capture_output=True, text=True, check=True, timeout=20, shell=False
-    )
-    return json.loads(completed.stdout)
+    try:
+        completed = subprocess.run(
+            command, cwd=channel, capture_output=True, text=True, check=False, timeout=20, shell=False
+        )
+    except subprocess.TimeoutExpired as error:
+        pytest.fail(f"Reviewer owner timed out: {error.stdout!r} {error.stderr!r}")
+    finally:
+        stop.touch()
+    assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
+    outcome, children = completed.stdout.splitlines()
+    exit_code, output = json.loads(outcome)
+    return exit_code, output, json.loads(children)
 
 
 @pytest.mark.parametrize("max_retries", [1, 0])
@@ -2964,12 +2995,14 @@ def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
         assert leader not in reaped
     assert process_is_gone(leader)
     assert process_is_gone(child)
+    assert not (channel / "stop-reviewer.survived").exists(), output
     progress = VideoState.load(channel / "videos/rain").stages["check-script"]
     assert (progress.status, progress.failures) == ("failed", 1)
 
     if max_retries == 0:
-        waiting = runner.invoke(main, ["tick", "rain"])
-        assert "Waiting for gate 'script-review'" in waiting.output, waiting.output
+        exit_code, waiting, _ = run_reviewer_timeout(channel)
+        assert exit_code == 0, waiting
+        assert "Waiting for gate 'script-review'" in waiting, waiting
         assert cross_review(channel).escalation == "reviewer_failed"
 
 
