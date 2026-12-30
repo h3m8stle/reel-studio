@@ -866,7 +866,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from reel import stage_environment
 
-evidence = stage_environment._observe_procfs(int(sys.argv[3]), sys.argv[4], sys.argv[5])
+evidence = stage_environment._observe_procfs(int(sys.argv[3]), sys.argv[4], sys.argv[5], isolated=True)
 if evidence is not None:
     sys.stdout.buffer.write(evidence)
 """
@@ -988,7 +988,7 @@ def _run_procfs_observer(pgid: int, namespace: str, query: str, until: float) ->
         return None
 
 
-def _observe_procfs(pgid: int, namespace: str, query: str) -> bytes | None:
+def _observe_procfs(pgid: int, namespace: str, query: str, *, isolated: bool = False) -> bytes | None:
     # Only use the verified 64-bit Linux statfs/statx layouts.
     if sizeof(c_void_p) != 8 or os.uname().machine not in {"x86_64", "aarch64"}:
         return None
@@ -998,12 +998,12 @@ def _observe_procfs(pgid: int, namespace: str, query: str) -> bytes | None:
         return None
     root = os.open("/proc", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
-        return _read_procfs(root, pgid, namespace, query)
+        return _read_procfs(root, pgid, namespace, query, isolated=isolated)
     finally:
         os.close(root)
 
 
-def _read_procfs(root: int, pgid: int, namespace: str, query: str) -> bytes | None:
+def _read_procfs(root: int, pgid: int, namespace: str, query: str, *, isolated: bool) -> bytes | None:
     # Verify the root independently of the mountinfo file we are about to trust.
     libc = CDLL(None)
     filesystem = create_string_buffer(256)
@@ -1013,7 +1013,9 @@ def _read_procfs(root: int, pgid: int, namespace: str, query: str) -> bytes | No
         return None
     if Struct("@l").unpack_from(filesystem)[0] != 0x9FA0:
         return None
-    legacy_root = root if query == "killed" else None
+    # A sandbox can terminate the caller of openat2 instead of returning errno.
+    # Only the disposable observer may attempt it, never a lock-owner thread.
+    legacy_root = root if isolated and query == "killed" else None
     mount = _mount_id(libc, root, legacy_root=legacy_root)
 
     def verified_open(path: str, flags: int, parent: int) -> int:

@@ -2708,6 +2708,19 @@ calls = Path({str(calls)!r})
 count = len(calls.read_text().splitlines())
 assert os.environ["REEL_IN_STAGE"] == "1"
 if sys.argv[-2:] == ["login", "status"]:
+    if os.environ.get("TEST_CODEX_WAIT_FOR_OBSERVER"):
+        from time import monotonic, sleep
+        deadline = monotonic() + 3
+        while True:
+            ready = [
+                entry for entry in calls.parent.glob("executed-*")
+                if (calls.parent / entry.name.replace("executed-", "kill-requested-")).exists()
+            ]
+            if len(ready) > count:
+                break
+            if monotonic() >= deadline:
+                sys.exit(1)
+            sleep(0.01)
     if os.environ.get("TEST_CODEX_SIGNED_OUT_AT") == str(count):
         if marker := os.environ.get("TEST_CODEX_LOGIN_DENIED"):
             Path(marker).touch()
@@ -2992,11 +3005,13 @@ def test_stalled_login_observer_does_not_hold_video_lock(
     runner = CliRunner()
     start_video(tmp_path, runner)
     release = tmp_path / "release-observers"
+    if phase == "after-exec":
+        monkeypatch.setenv("TEST_CODEX_WAIT_FOR_OBSERVER", "1")
     delayed_exit = """\
-import sys, time
+import os, sys, time
 from pathlib import Path
 directory = Path(sys.argv[1])
-(directory / "executed").touch()
+(directory / f"executed-{os.getpid()}").touch()
 for _ in range(1500):
     if (directory / "release-observers").exists():
         break
@@ -3022,9 +3037,11 @@ def intercept(args, **kwargs):
         def before_exec():
             if phase == "late-registration":
                 for _ in range(1500):
-                    if (directory / "release-observers").exists():
+                    if (directory / "seal-contended").exists():
                         break
                     time.sleep(0.01)
+                else:
+                    os._exit(1)
             (directory / f"owned-{{os.getpid()}}").touch()
             os.close(registry.fileno())
             if phase != "after-exec":
@@ -3039,7 +3056,7 @@ def intercept(args, **kwargs):
         child = launch(args, **kwargs)
         if phase == "after-exec":
             # Model delayed kernel exit after SIGKILL without blocking a real process.
-            child.kill = lambda: (directory / "kill-requested").touch()
+            child.kill = lambda: (directory / f"kill-requested-{{child.pid}}").touch()
         return child
 subprocess.Popen = intercept
 """
@@ -3053,14 +3070,24 @@ subprocess.Popen = intercept
         assert result.exit_code == 0, result.output
         assert budget_codex.read_text().splitlines() == ["maker", "reviewer"]
         if phase == "after-exec":
-            assert (tmp_path / "executed").exists()
-            assert (tmp_path / "kill-requested").exists()
+            executed = list(tmp_path.glob("executed-*"))
+            assert len(executed) == 2
+            for entry in executed:
+                pid = int(entry.name.removeprefix("executed-"))
+                assert (tmp_path / f"kill-requested-{pid}").exists()
+                assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+        elif phase == "late-registration":
+            assert not list(tmp_path.glob("owned-*"))
         with (channel / "videos/rain/.staging/tick.lock").open("a") as lock:
             flock(lock, LOCK_EX | LOCK_NB)
     finally:
         release.touch()
-        reap_registered_processes(tmp_path, monotonic() + 5)
-    assert list(tmp_path.glob("owned-*"))
+        reaped = reap_registered_processes(tmp_path, monotonic() + 5)
+    registered = {int(path.name.removeprefix("owned-")) for path in tmp_path.glob("owned-*")}
+    assert registered
+    if phase == "late-registration":
+        assert (tmp_path / "seal-contended").exists()
+        assert reaped == registered
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux login subreaper")
@@ -3248,16 +3275,19 @@ def reap_registered_processes(tmp_path, deadline):
                 flock(registry, LOCK_EX | LOCK_NB)
                 break
             except BlockingIOError:
+                (tmp_path / "seal-contended").touch()
                 assert monotonic() < deadline, "fixture registration did not close"
                 sleep(0.01)
         (tmp_path / "closed").touch()
         pending = [int(path.name.removeprefix("owned-")) for path in tmp_path.glob("owned-*")]
+    reaped = set()
     while pending:
         remaining = []
         for pid in pending:
             if sys.platform == "linux":
                 try:
                     if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                        reaped.add(pid)
                         continue
                 except ChildProcessError:
                     pass
@@ -3270,6 +3300,7 @@ def reap_registered_processes(tmp_path, deadline):
         if pending:
             assert monotonic() < deadline, f"fixture processes still present: {pending}"
             sleep(0.01)
+    return reaped
 
 
 @contextmanager

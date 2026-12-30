@@ -481,62 +481,97 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux cleanup without close_range")
+@pytest.mark.parametrize("legacy", [False, True])
+def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, legacy):
+    from threading import Event
+
+    from reel import stage_environment
+
+    libc = stage_environment.CDLL(None)
+    monkeypatch.setattr(libc, "close_range", None, raising=False)
+    attempted = Event()
+    if legacy:
+        monkeypatch.setattr(libc, "statx", None, raising=False)
+
+        def unsafe_lookup(*args):
+            attempted.set()
+            return -1
+
+        monkeypatch.setattr(libc, "syscall", unsafe_lookup)
+    monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
+    check_command_timeout(channel, tmp_path, monkeypatch, uncertain=legacy)
+    assert not attempted.is_set(), "optional openat2 attempted in the lock owner"
+
+
+def install_legacy_lookup(stage_environment, case, marker):
+    # Only in the disposable observer. Model the syscall policy without
+    # changing any mounts or invoking the host's openat2 implementation.
+    import os
+    import sys
+    from pathlib import Path
+
+    libc = stage_environment.CDLL(None)
+    libc.statx = (lambda *args: 0) if case == "no-mask" else None
+
+    def lookup(number, root, path, how, size):
+        if number != 437 or b"/fdinfo/" not in path:
+            raise AssertionError("unexpected lookup")
+        Path(marker).touch()
+        if case == "fatal":
+            os._exit(1)
+        if case == "stalled":
+            from time import sleep
+
+            sleep(6)
+            return -1
+        if case == "foreign":
+            return os.open(Path(marker).parent, os.O_RDONLY | os.O_DIRECTORY)
+        if case == "unavailable":
+            return -1
+        if case == "same-device" and int.from_bytes(how[16:24], sys.byteorder) & 1:
+            return -1
+        return os.open(path, os.O_RDONLY, dir_fd=root)
+
+    libc.syscall = lookup
+    stage_environment.CDLL = lambda name: libc
+
+
+@pytest.mark.usefixtures("private_fd_table")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux isolated mount evidence")
 @pytest.mark.parametrize(
-    "mount_id", ["statx", "fdinfo", "no-mask", "unavailable", "foreign", "stalled", "same-device"]
+    "case", ["fdinfo", "no-mask", "unavailable", "fatal", "foreign", "stalled", "same-device"]
 )
-def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, mount_id):
+def test_command_timeout_with_isolated_legacy_lookup(channel, tmp_path, monkeypatch, case):
+    from inspect import getsource
+
+    from reel import stage_environment
+
+    marker = tmp_path / "lookup"
+    setup = getsource(install_legacy_lookup)
+    setup += f"\ninstall_legacy_lookup(stage_environment, {case!r}, {str(marker)!r})\n"
+    anchor = "from reel import stage_environment\n"
+    worker = stage_environment._GENERATION_WORKER.replace(anchor, anchor + setup)
+    monkeypatch.setattr(stage_environment, "_GENERATION_WORKER", worker)
+    check_command_timeout(channel, tmp_path, monkeypatch, uncertain=case not in {"fdinfo", "no-mask"})
+    assert marker.exists()
+
+
+def check_command_timeout(channel, tmp_path, monkeypatch, *, uncertain):
     from reel import stage_environment, video
 
     runner = CliRunner()
     start_video(tmp_path, runner)
     (channel / "packs/demo/write.sh").write_text('echo "started" > started\nexec sleep 30\n')
-    libc = stage_environment.CDLL(None)
-    monkeypatch.setattr(libc, "close_range", None, raising=False)
-    if mount_id == "no-mask":
-        # The kernel returns success but leaves STATX_MNT_ID unset.
-        monkeypatch.setattr(libc, "statx", lambda *args: 0, raising=False)
-    elif mount_id != "statx":
-        monkeypatch.setattr(libc, "statx", None, raising=False)
-    if mount_id in {"unavailable", "foreign", "stalled", "same-device"}:
-        from threading import Event
-
-        entered = Event()
-        release = Event()
-        real_syscall = libc.syscall
-
-        def fault_fdinfo(number, root, path, how, size):
-            if number != 437 or b"/fdinfo/" not in path:
-                return real_syscall(number, root, path, how, size)
-            entered.set()
-            if mount_id == "same-device":
-                # Simulate a same-device bind crossing. Without NO_XDEV this
-                # would return plausible fdinfo, so only that flag rejects it.
-                resolve = int.from_bytes(how[16:24], sys.byteorder)
-                if not resolve & 1:
-                    return os.open(path, os.O_RDONLY, dir_fd=root)
-            if mount_id == "foreign":
-                return os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-            if mount_id == "stalled":
-                release.wait(6)
-            return -1
-
-        monkeypatch.setattr(libc, "syscall", fault_fdinfo)
-    monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
     monkeypatch.setattr(video, "COMMAND_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(stage_environment, "COMMAND_CLEANUP_SECONDS", 1)
     started = monotonic()
-    try:
-        result = runner.invoke(main, ["tick", "rain"])
-    finally:
-        if mount_id == "stalled":
-            release.set()
+    result = runner.invoke(main, ["tick", "rain"])
     assert monotonic() - started < 4
     assert (channel / "packs/demo/started").exists()
     assert result.exit_code == 1
     assert "timed out" in result.output
     staging = channel / "videos/rain/.staging"
-    if mount_id in {"unavailable", "foreign", "stalled", "same-device"}:
-        assert entered.is_set()
+    if uncertain:
         assert "could not confirm" in result.output
         assert (staging / "pending-command").exists()
         assert list(staging.glob("command-*"))
