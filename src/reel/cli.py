@@ -325,7 +325,13 @@ def show_warning(message: str) -> None:
 @click.option("--retry-item", help="Retry an item, using stage[item].")
 def tick(video: str, retry_item: str | None) -> None:
     """Run the remaining stages of a video pipeline."""
-    waiting_gate = tick_video(find_channel(), video, show_warning, retry_item=retry_item)
+    waiting_gate = tick_video(
+        find_channel(),
+        video,
+        show_warning,
+        retry_item=retry_item,
+        progress_sink=lambda message: click.echo(message, err=True),
+    )
     if waiting_gate is None:
         click.echo(f"Video {video!r} is complete.")
     else:

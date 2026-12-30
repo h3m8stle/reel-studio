@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
@@ -1564,6 +1564,30 @@ def plan_item_attempt(
     return attempt.failures
 
 
+type ProgressSink = Callable[[str], None]
+
+
+def _report_progress(sink: ProgressSink, message: str) -> None:
+    # A closed text stream raises ValueError; neither error belongs to the stage.
+    with suppress(OSError, ValueError):
+        sink(message)
+
+
+@contextmanager
+def _report_execution(sink: ProgressSink | None, label: str) -> Iterator[None]:
+    if sink is None:
+        yield
+        return
+    _report_progress(sink, f"Starting {label}")
+    started = monotonic()
+    outcome = "Failed"
+    try:
+        yield
+        outcome = "Finished"
+    finally:
+        _report_progress(sink, f"{outcome} {label} ({monotonic() - started:.2f}s)")
+
+
 def run_foreach(
     root: Path,
     video: Path,
@@ -1579,6 +1603,7 @@ def run_foreach(
     *,
     retry: list[tuple[str, str]],
     earlier_gates: list[int],
+    progress_sink: ProgressSink | None,
     video_repair: VideoRepair | None = None,
 ) -> tuple[GateReview | None, dict[str, Collection]]:
     progress = state.stages[stage.id]
@@ -1674,7 +1699,7 @@ def run_foreach(
         # Earlier v2 records lack membership. Preserve their text conservatively.
         approved_items = set(members if members is not None else progress.items)
     ran_item = False
-    for item, work in plan.plans.items():
+    for position, (item, work) in enumerate(plan.plans.items(), 1):
         attempt = progress.items.setdefault(item, AttemptState())
         decision = plan_item_attempt(
             stage,
@@ -1720,23 +1745,24 @@ def run_foreach(
         guard = ArtifactGuard(video, stage.id)
         scoped_checks = replace(checks, scope=f"{stage.id}[{item}]:")
         try:
-            promoted = run_stage(
-                root,
-                pipeline.pack_dir,
-                stage,
-                promotion,
-                work.inputs,
-                guard=guard,
-                guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
-                state=state,
-                run_budget=video_repair.record if video_repair else None,
-                gate=rejected,
-                lock_fd=lock_fd,
-                checks=scoped_checks,
-                warn=warn,
-                defects=defects,
-            )
-            attempt.artifacts = promoted_hashes(stage, promoted)
+            with _report_execution(progress_sink, f"{stage.id}[{item}] {position}/{len(active)}"):
+                promoted = run_stage(
+                    root,
+                    pipeline.pack_dir,
+                    stage,
+                    promotion,
+                    work.inputs,
+                    guard=guard,
+                    guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
+                    state=state,
+                    run_budget=video_repair.record if video_repair else None,
+                    gate=rejected,
+                    lock_fd=lock_fd,
+                    checks=scoped_checks,
+                    warn=warn,
+                    defects=defects,
+                )
+                attempt.artifacts = promoted_hashes(stage, promoted)
         except CommandCleanupError as error:
             progress.status = "failed"
             _record_command_cleanup_failure(video, state, attempt, error)
@@ -2409,7 +2435,12 @@ def switch_video_g1(
 
 
 def tick_video(
-    root: Path, name: str, warn: Callable[[str], None], *, retry_item: str | None = None
+    root: Path,
+    name: str,
+    warn: Callable[[str], None],
+    *,
+    retry_item: str | None = None,
+    progress_sink: ProgressSink | None = None,
 ) -> str | None:
     video = find_video(root, name)
     with lock_video(video) as lock_fd:
@@ -2459,6 +2490,7 @@ def tick_video(
             checks,
             warn,
             retry_item=selection,
+            progress_sink=progress_sink,
         )
 
 
@@ -2933,6 +2965,8 @@ def run_pipeline(
     checks: StageChecks,
     warn: Callable[[str], None],
     retry_item: tuple[str, str] | None = None,
+    *,
+    progress_sink: ProgressSink | None,
 ) -> str | None:
     # Consume a retry only when its item is authorized to run.
     retry = [retry_item] if retry_item is not None else []
@@ -2940,7 +2974,17 @@ def run_pipeline(
     while True:
         try:
             outcome = run_pipeline_pass(
-                root, video, pipeline, state, video_params, max_retries, lock_fd, checks, warn, retry=retry
+                root,
+                video,
+                pipeline,
+                state,
+                video_params,
+                max_retries,
+                lock_fd,
+                checks,
+                warn,
+                retry=retry,
+                progress_sink=progress_sink,
             )
         except VideoRepairStoppedError as error:
             if retry:
@@ -3119,6 +3163,7 @@ def run_pipeline_pass(
     warn: Callable[[str], None],
     *,
     retry: list[tuple[str, str]],
+    progress_sink: ProgressSink | None,
 ) -> str | None | RoundStarted:
     paths = stage_input_paths(video, pipeline)
     collections: dict[str, Collection] = {}
@@ -3150,6 +3195,7 @@ def run_pipeline_pass(
                 warn,
                 retry=retry,
                 earlier_gates=approved_gates,
+                progress_sink=progress_sink,
                 video_repair=video_repair,
             )
             if review is not None and review.status == "waiting":
@@ -3354,27 +3400,30 @@ def run_pipeline_pass(
             state.save(video)
             gate = state.gates.get(stage.gate) if stage.gate is not None else None
             try:
-                promoted = run_stage(
-                    root,
-                    pipeline.pack_dir,
-                    stage,
-                    promotion,
-                    inputs,
-                    guard=guard,
-                    guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
-                    state=state,
-                    run_budget=video_repair.record if video_repair else record,
-                    gate=gate,
-                    lock_fd=lock_fd,
-                    checks=checks,
-                    warn=warn,
-                    review_record=recorded_review(state, stage),
-                    defects=defects,
-                    review_task=review_task,
-                    before_promotion=(lambda: verify_earlier_gates(video, pipeline, state, approved_gates))
-                    if inputs.collections
-                    else None,
-                )
+                with _report_execution(progress_sink, stage.id):
+                    promoted = run_stage(
+                        root,
+                        pipeline.pack_dir,
+                        stage,
+                        promotion,
+                        inputs,
+                        guard=guard,
+                        guarded=lambda: guarded_artifacts(pipeline, video, recorded_items(state)),
+                        state=state,
+                        run_budget=video_repair.record if video_repair else record,
+                        gate=gate,
+                        lock_fd=lock_fd,
+                        checks=checks,
+                        warn=warn,
+                        review_record=recorded_review(state, stage),
+                        defects=defects,
+                        review_task=review_task,
+                        before_promotion=(
+                            (lambda: verify_earlier_gates(video, pipeline, state, approved_gates))
+                            if inputs.collections
+                            else None
+                        ),
+                    )
             except CommandCleanupError as error:
                 _record_command_cleanup_failure(video, state, progress, error)
                 raise
@@ -3453,6 +3502,7 @@ def run_pipeline_pass(
                     maker,
                     record,
                     cached_inputs=inputs.paths if action == "skip" else None,
+                    progress_sink=progress_sink,
                 )
             ):
                 return ROUND_STARTED
@@ -3664,6 +3714,7 @@ def start_round(
     record: CrossReviewState,
     *,
     cached_inputs: dict[str, Path] | None,
+    progress_sink: ProgressSink | None,
 ) -> bool:
     """Act on a current review: send blocking defects back to the maker or settle the gate.
 
@@ -3719,6 +3770,9 @@ def start_round(
         attempt.failures = 0
         attempt.error = None
     state.save(video)
+    if progress_sink is not None:
+        labels = sorted(name if item is None else f"{name}[{item}]" for name, item in targets)
+        _report_progress(progress_sink, f"{reviewer.id} requested repair for {', '.join(labels)}")
     return True
 
 
