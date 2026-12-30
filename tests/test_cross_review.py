@@ -2897,18 +2897,27 @@ wait
 """
 
 
+@pytest.fixture
+def reviewer_pids(tmp_path, reap_orphans):
+    pids = tmp_path / "pids"
+    yield pids
+    # Run before restoring the subreaper flag, even if an assertion failed
+    # before the test could check and reap the reviewer processes itself.
+    if sys.platform == "linux" and pids.exists():
+        reap_fixture_processes([int(pid) for pid in pids.read_text().split()], monotonic() + 5)
+
+
 @pytest.mark.parametrize("max_retries", [1, 0])
 def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
-    channel, tmp_path, monkeypatch, review_pack, max_retries, private_fd_table_available, reap_orphans
+    channel, tmp_path, monkeypatch, review_pack, max_retries, private_fd_table_available, reviewer_pids
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     codex = bin_dir / "codex"
     codex.write_text(FAKE_CODEX)
     codex.chmod(0o755)
-    pids = tmp_path / "pids"
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    monkeypatch.setenv("FAKE_CODEX_PIDS", str(pids))
+    monkeypatch.setenv("FAKE_CODEX_PIDS", str(reviewer_pids))
     monkeypatch.setattr(agents, "AGENT_TIMEOUT_SECONDS", 1)
     set_max_retries(channel, max_retries)
     runner = CliRunner()
@@ -2918,7 +2927,7 @@ def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
     result = runner.invoke(main, ["tick", "rain"])
     assert monotonic() - started < 20
     assert result.exit_code == 1, result.output
-    leader, child = map(int, pids.read_text().split())
+    leader, child = map(int, reviewer_pids.read_text().split())
     if sys.platform == "linux" and not private_fd_table_available:
         assert_retained_dispatch(channel, result.output, "check-script", "timed out after 1 seconds", 2)
         reap_stopped_fixture(leader)
@@ -2931,6 +2940,7 @@ def test_a_timed_out_agent_run_is_killed_and_counts_as_a_failure(
         reap_stopped_fixture(child)
     else:
         assert process_is_gone(child)
+    reviewer_pids.unlink()
     progress = VideoState.load(channel / "videos/rain").stages["check-script"]
     assert (progress.status, progress.failures) == ("failed", 1)
 
@@ -3346,6 +3356,10 @@ def reap_registered_processes(tmp_path, deadline):
                 sleep(0.01)
         (tmp_path / "closed").touch()
         pending = [int(path.name.removeprefix("owned-")) for path in tmp_path.glob("owned-*")]
+    return reap_fixture_processes(pending, deadline)
+
+
+def reap_fixture_processes(pending, deadline):
     reaped = set()
     while pending:
         remaining = []
