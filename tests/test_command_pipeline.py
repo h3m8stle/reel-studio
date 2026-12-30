@@ -481,7 +481,8 @@ cat "$REEL_BRIEF" > "$REEL_STAGING/script.md"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux cleanup without close_range")
-def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mount_id", ["statx", "fdinfo", "no-mask", "unavailable", "foreign", "stalled"])
+def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch, mount_id):
     from reel import stage_environment, video
 
     runner = CliRunner()
@@ -489,17 +490,50 @@ def test_command_timeout_without_close_range(channel, tmp_path, monkeypatch):
     (channel / "packs/demo/write.sh").write_text('echo "started" > started\nexec sleep 30\n')
     libc = stage_environment.CDLL(None)
     monkeypatch.setattr(libc, "close_range", None, raising=False)
+    if mount_id == "no-mask":
+        # The kernel returns success but leaves STATX_MNT_ID unset.
+        monkeypatch.setattr(libc, "statx", lambda *args: 0, raising=False)
+    elif mount_id != "statx":
+        monkeypatch.setattr(libc, "statx", None, raising=False)
+    if mount_id in {"unavailable", "foreign", "stalled"}:
+        from threading import Event
+
+        original_open = os.open
+        entered = Event()
+        release = Event()
+
+        def fault_fdinfo(path, *args, **kwargs):
+            if path == "fdinfo":
+                entered.set()
+                if mount_id == "foreign":
+                    return original_open(tmp_path, *args, **kwargs)
+                if mount_id == "stalled":
+                    release.wait(6)
+                raise PermissionError("unavailable fdinfo")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", fault_fdinfo)
     monkeypatch.setattr(stage_environment, "CDLL", lambda name: libc)
     monkeypatch.setattr(video, "COMMAND_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(stage_environment, "COMMAND_CLEANUP_SECONDS", 1)
     started = monotonic()
-    result = runner.invoke(main, ["tick", "rain"])
+    try:
+        result = runner.invoke(main, ["tick", "rain"])
+    finally:
+        if mount_id == "stalled":
+            release.set()
     assert monotonic() - started < 4
     assert (channel / "packs/demo/started").exists()
     assert result.exit_code == 1
     assert "timed out" in result.output
-    assert "could not confirm" not in result.output
     staging = channel / "videos/rain/.staging"
+    if mount_id in {"unavailable", "foreign", "stalled"}:
+        assert entered.is_set()
+        assert "could not confirm" in result.output
+        assert (staging / "pending-command").exists()
+        assert list(staging.glob("command-*"))
+        return
+    assert "could not confirm" not in result.output
     assert not (staging / "pending-command").exists()
     assert not list(staging.glob("command-*"))
 

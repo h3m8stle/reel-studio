@@ -130,8 +130,13 @@ try:
             # subreaper, even helpers that changed groups are adopted here.
             from ctypes import CDLL, get_errno
             if CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
-                raise OSError(get_errno(), "Cannot adopt login descendants")
-        reply = stage_environment._supervise(request, lock_fd, controller)
+                # No bootstrap has been launched: report a prerequisite error,
+                # not a missing reply (which would imply uncertain cleanup).
+                reply = "oserror", (get_errno(), "Cannot adopt login descendants", None)
+            else:
+                reply = stage_environment._supervise(request, lock_fd, controller)
+        else:
+            reply = stage_environment._supervise(request, lock_fd, controller)
 except KeyboardInterrupt:
     reply = "interrupt", 0
 finally:
@@ -139,9 +144,13 @@ finally:
         # The controller can time out and leave, but this worker still owns
         # the video lock until all descendants have exited. Never signal an
         # adopted helper by PID or assume that it stayed in the login group.
+        # Linux __WNOTHREAD excludes observer children of the daemon launcher.
+        # The main thread owns the login bootstrap and its adopted descendants.
+        # An observer stuck inside Popen before exec must not delay the reply.
+        wait_own_children = 0x20000000
         while True:
             try:
-                os.waitpid(-1, 0)
+                os.waitpid(-1, wait_own_children)
             except ChildProcessError:
                 break
             except KeyboardInterrupt:
@@ -239,7 +248,7 @@ def run_command_process(
 
 @contextmanager
 def _track_command(
-    scratch: Path, deadline: float
+    scratch: Path, deadline: float, *, login: bool
 ) -> Iterator[tuple[Callable[[int, str], None], Callable[[], None]]]:
     journal = scratch.parent / PENDING_COMMAND_FILE
     draft = scratch / journal.name
@@ -259,6 +268,8 @@ def _track_command(
         elif generation := _command_generation(pid, namespace, deadline):
             record += b" " + generation.encode()
         record += b"\n"
+        if login and sys.platform == "linux":
+            record += f"login {os.getpid()}\n".encode("ascii")
         # Do not send the target request until its complete identity is visible.
         publish(record)
         identity = record
@@ -309,7 +320,7 @@ def _run_command(
             supervisor,
             bootstrap,
             TemporaryFile() as start_error,
-            _track_command(scratch, deadline) as (record_pid, record_signal),
+            _track_command(scratch, deadline, login=login) as (record_pid, record_signal),
             ExitStack() as interrupts,
         ):
             agent = scratch.suffix == AGENT_SCRATCH_SUFFIX
@@ -798,21 +809,47 @@ class CommandGeneration:
 _BOOT_ID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
-def _mount_id(libc: CDLL, fd: int) -> int:
+def _mount_id(libc: CDLL, fd: int, *, legacy_root: int | None = None) -> int:
     # Linux statx(AT_EMPTY_PATH) identifies the actual open file, even if
     # a covering mount disappears before the next mountinfo observation.
     statx = getattr(libc, "statx", None)
-    if statx is None:
-        raise OSError("statx unavailable")
-    result = create_string_buffer(256)
-    at_empty_path, statx_mnt_id = 0x1000, 0x1000
-    if statx(fd, b"", at_empty_path, statx_mnt_id, result) != 0:
-        raise OSError("Cannot identify procfs mount")
-    # include/uapi/linux/stat.h: stx_mask at 0, stx_mnt_id at 0x90.
-    mask, mount = Struct("=I140xQ").unpack_from(result)
-    if not mask & statx_mnt_id:
+    if statx is not None:
+        result = create_string_buffer(256)
+        at_empty_path, statx_mnt_id = 0x1000, 0x1000
+        if statx(fd, b"", at_empty_path, statx_mnt_id, result) == 0:
+            # include/uapi/linux/stat.h: stx_mask at 0, stx_mnt_id at 0x90.
+            mask, mount = Struct("=I140xQ").unpack_from(result)
+            if mask & statx_mnt_id:
+                return int(mount)
+    if legacy_root is None:
         raise OSError("Mount identity unavailable")
-    return int(mount)
+
+    # Linux 3.15+ exposes the open descriptor's mount ID in fdinfo. Use
+    # this only for bounded post-kill scans on older kernels. Pin the
+    # reader and fdinfo directory under the already verified procfs root;
+    # the mountinfo checks also reject mounts covering numeric PID paths.
+    device = os.fstat(legacy_root).st_dev
+    target = os.fstat(fd)
+    if target.st_dev != device:
+        raise OSError("Evidence is not on this procfs")
+    with ExitStack() as stack:
+        parent = legacy_root
+        for name, flags in ((str(os.getpid()), os.O_DIRECTORY), ("fdinfo", os.O_DIRECTORY), (str(fd), 0)):
+            parent = os.open(name, flags | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            stack.callback(os.close, parent)
+            if os.fstat(parent).st_dev != device:
+                raise OSError("Invalid procfs fdinfo source")
+        data = os.read(parent, 4096)
+    ids = re.findall(rb"^mnt_id:[ \t]*([1-9][0-9]*)$", data, re.MULTILINE)
+    inodes = re.findall(rb"^ino:[ \t]*([0-9]+)$", data, re.MULTILINE)
+    if (
+        len(data) == 4096
+        or not data.endswith(b"\n")
+        or len(ids) != 1
+        or (inodes and inodes != [str(target.st_ino).encode()])
+    ):
+        raise OSError("Invalid procfs descriptor identity")
+    return int(ids[0])
 
 
 _GENERATION_WORKER = """\
@@ -961,12 +998,13 @@ def _read_procfs(root: int, pgid: int, namespace: str, query: str) -> bytes | No
         return None
     if Struct("@l").unpack_from(filesystem)[0] != 0x9FA0:
         return None
-    mount = _mount_id(libc, root)
+    legacy_root = root if query == "killed" else None
+    mount = _mount_id(libc, root, legacy_root=legacy_root)
 
     def verified_open(path: str, flags: int, parent: int) -> int:
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
-            if _mount_id(libc, fd) != mount:
+            if _mount_id(libc, fd, legacy_root=legacy_root) != mount:
                 raise OSError("Evidence is on another mount")
             return fd
         except BaseException:

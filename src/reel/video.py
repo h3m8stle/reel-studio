@@ -2186,11 +2186,20 @@ class _PendingCommand:
     signalled: bool
     generation: CommandGeneration | None
     darwin_id: int | None = None
+    login_supervisor: int | None = None
 
     def busy_message(self, video: Path) -> str:
         message = f"Video {video.name!r} is already running"
         if self.pid is None:
             return f"{message}: preparing an agent."
+        if self.login_supervisor is not None:
+            return (
+                f"{message}: login supervisor {self.login_supervisor} may be waiting for a helper "
+                f"from the previous agent process group {self.pid}. "
+                "Inspect the process tree: verify the supervisor and look for children whose "
+                "PPID matches it, including helpers in other groups. Wait for them to exit, "
+                "then retry. Do not signal a recorded PID or process group."
+            )
         if self.scratch.suffix == AGENT_SCRATCH_SUFFIX:
             guidance = (
                 " If only zombies remain, have their parent reap them or restore access to /proc/stat."
@@ -2199,8 +2208,8 @@ class _PendingCommand:
             )
             return (
                 f"{message}: agent process group {self.pid} may still be active. "
-                "Wait for tick to finish. If it was interrupted, verify the group belongs to "
-                f"the previous agent and stop it if still running.{guidance} Then retry."
+                "Check the process tree and wait for the previous agent to stop. "
+                f"Do not signal a recorded process group.{guidance} Then retry."
             )
         return f"{message}: a previous command is still stopping."
 
@@ -2222,6 +2231,12 @@ def _pending_command(staging: Path) -> _PendingCommand | None:
     pid, _, rest = identity.partition(b" ")
     namespace, _, rest = rest.partition(b" ")
     name, separator, token = rest.partition(b" ")
+    login_supervisor = None
+    if name.endswith(b".agent") and namespace != b"-":
+        login = fullmatch(rb"login ([1-9][0-9]{0,9})\n(killed\n)?", signal_record)
+        if login and 1 < int(login[1]) <= 2**31 - 1:
+            login_supervisor = int(login[1])
+            signal_record = login[2] or b""
     darwin_id = None
     try:
         if namespace == b"-" and name.endswith(b".agent") and fullmatch(rb"darwin:[1-9][0-9]{0,19}", token):
@@ -2250,6 +2265,7 @@ def _pending_command(staging: Path) -> _PendingCommand | None:
         signal_record == b"killed\n",
         generation,
         darwin_id,
+        login_supervisor,
     )
 
 

@@ -2983,6 +2983,91 @@ def test_blocked_post_kill_observation_retains_agent_scratch(dispatched_agent, t
     assert not work.parent.exists()
 
 
+@pytest.mark.usefixtures("private_fd_table")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux observer pre-exec stall")
+def test_stalled_login_observer_does_not_hold_video_lock(
+    channel, tmp_path, review_pack, budget_codex, monkeypatch, reap_orphans
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    release = tmp_path / "release-observers"
+    setup = f"""
+from pathlib import Path
+import subprocess
+import time
+directory = Path({str(tmp_path)!r})
+launch = subprocess.Popen
+def before_exec():
+    (directory / f"observer-{{os.getpid()}}").touch()
+    for _ in range(1500):
+        if (directory / "release-observers").exists():
+            break
+        time.sleep(0.01)
+    os._exit(1)
+def intercept(args, **kwargs):
+    if stage_environment._GENERATION_WORKER in args:
+        kwargs["preexec_fn"] = before_exec
+    return launch(args, **kwargs)
+subprocess.Popen = intercept
+"""
+    anchor = "from reel import stage_environment\n"
+    worker = stage_environment._SUPERVISOR_WORKER.replace(anchor, anchor + setup)
+    monkeypatch.setattr(stage_environment, "_SUPERVISOR_WORKER", worker)
+    monkeypatch.setattr(agents, "LOGIN_TIMEOUT_SECONDS", 3)
+    monkeypatch.setattr(stage_environment, "COMMAND_CLEANUP_SECONDS", 1)
+    try:
+        result = runner.invoke(main, ["tick", "rain"])
+        assert result.exit_code == 0, result.output
+        assert budget_codex.read_text().splitlines() == ["maker", "reviewer"]
+        assert list(tmp_path.glob("observer-*"))
+        with (channel / "videos/rain/.staging/tick.lock").open("a") as lock:
+            flock(lock, LOCK_EX | LOCK_NB)
+    finally:
+        release.touch()
+        deadline = monotonic() + 5
+        for path in tmp_path.glob("observer-*"):
+            pid = int(path.name.removeprefix("observer-"))
+            while monotonic() < deadline:
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                        break
+                except ChildProcessError:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                sleep(0.01)
+            else:
+                pytest.fail("stalled login observer did not exit")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux login subreaper")
+def test_denied_login_subreaper_refunds_before_dispatch(
+    channel, tmp_path, review_pack, budget_codex, monkeypatch
+):
+    runner = CliRunner()
+    set_max_retries(channel, 0)
+    start_video(tmp_path, runner)
+    anchor = "from ctypes import CDLL, get_errno\n"
+    denial = """
+            from types import SimpleNamespace
+            CDLL = lambda *args, **kwargs: SimpleNamespace(prctl=lambda *args: -1)
+            get_errno = lambda: 1
+"""
+    with monkeypatch.context() as patch:
+        worker = stage_environment._SUPERVISOR_WORKER.replace(anchor, anchor + denial)
+        patch.setattr(stage_environment, "_SUPERVISOR_WORKER", worker)
+        result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 1
+    assert "Cannot adopt login descendants" in result.output, result.output
+    assert not budget_codex.read_text()
+    assert VideoState.load(channel / "videos/rain").stages["write"].failures == 0
+    assert cross_review(channel).runs == 0
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert cross_review(channel).runs == 2
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux login subreaper")
 @pytest.mark.parametrize("dispatched_agent", ["separate-group"], indirect=True)
 @pytest.mark.parametrize("interrupt", [False, True])
@@ -2993,6 +3078,8 @@ def test_login_cancellation_retains_scratch_for_other_group(dispatched_agent, tm
     if interrupt:
         tick.send_signal(signal.SIGINT)
     assert tick.wait(timeout=10) == 1
+    diagnostic = (tmp_path / "tick.stderr").read_text()
+    assert ("was interrupted" if interrupt else "timed out after 3 seconds") in diagnostic, diagnostic
     with pytest.raises(BlockingIOError):
         flock(alive, LOCK_EX | LOCK_NB)
     assert (work / "script.md").read_text() == "partial\n"
@@ -3000,10 +3087,24 @@ def test_login_cancellation_retains_scratch_for_other_group(dispatched_agent, tm
     busy = runner.invoke(main, ["tick", "rain"])
     assert busy.exit_code == 1, busy.output
     assert "already running" in busy.output
+    supervisor = int(Path(f"/proc/{helper}/stat").read_text().rpartition(") ")[2].split()[1])
+    assert f"login supervisor {supervisor}" in busy.output
+    assert "PPID" in busy.output
+    assert "retry" in busy.output
+    assert "stop it" not in busy.output
     assert not adapter.calls
     assert work.is_dir()
     (tmp_path / "stop-child").touch()
     wait_for_exit(helper)
+    deadline = monotonic() + 5
+    with (work.parents[1] / "tick.lock").open("a") as lock:
+        while True:
+            try:
+                flock(lock, LOCK_EX | LOCK_NB)
+                break
+            except BlockingIOError:
+                assert monotonic() < deadline, "login supervisor still holds the lock"
+                sleep(0.01)
     recovered = runner.invoke(main, ["tick", "rain"])
     assert recovered.exit_code == 0, recovered.output
     assert not work.parent.exists()
