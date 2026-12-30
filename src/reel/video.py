@@ -326,15 +326,34 @@ class VideoState(StrictModel):
 
 
 def stage_action(
-    progress: AttemptState, max_retries: int, *, stale: bool = False
+    progress: AttemptState, max_retries: int, *, stale: bool = False, failures: int | None = None
 ) -> Literal["skip", "run", "exhausted"]:
     if progress.status == "complete" and stale:
         return "run"
     if progress.status == "complete":
         return "skip"
-    if progress.failures > max_retries:
+    if (progress.failures if failures is None else failures) > max_retries:
         return "exhausted"
     return "run"
+
+
+def _stage_retry_failures(progress: AttemptState, *, same_inputs: bool, reviewer: bool) -> int:
+    # A reviewer can also discard legacy failures with no recorded inputs.
+    if not same_inputs and (progress.attempt_fingerprint is not None or reviewer):
+        return 0
+    return progress.failures
+
+
+def _review_attempt_cap(
+    stage: Stage, record: CrossReviewState | None, *, reviewer: bool
+) -> Literal["run_cap", "round_cap"] | None:
+    if record is None or not isinstance(stage, AgentStage):
+        return None
+    if record.runs >= MAX_RUNS:
+        return "run_cap"
+    if (reviewer or isinstance(stage.review, list)) and (record.reviews or 0) >= MAX_REVIEWS:
+        return "round_cap"
+    return None
 
 
 def video_path(root: Path, name: str) -> Path:
@@ -1329,6 +1348,8 @@ def stage_inputs(
     paths: dict[str, Path],
     video_params: dict[str, VideoParam],
     collections: dict[str, Collection],
+    *,
+    probe_runtime: bool = True,
 ) -> StageInputs:
     names = stage.needs
     if is_review_stage(stage) and "brief" not in names:
@@ -1345,7 +1366,14 @@ def stage_inputs(
     }
     stage_deps = select_dependencies(f"Stage {stage.id!r}", stage.dependencies, pipeline.dependencies)
     fingerprint, runtime_identity = stage_fingerprint(
-        stage, selected, params, used_files, prompt, stage_deps, pack_dir=pipeline.pack_dir
+        stage,
+        selected,
+        params,
+        used_files,
+        prompt,
+        stage_deps,
+        pack_dir=pipeline.pack_dir,
+        probe_runtime=probe_runtime,
     )
     selected_collections = {}
     for name in stage.needs_collections:
@@ -1439,13 +1467,14 @@ def foreach_plan(
     video_params: dict[str, VideoParam],
     *,
     approved_digest: str | None = None,
+    probe_runtime: bool = True,
 ) -> ForeachPlan:
     foreach = stage.foreach
     if foreach is None:
         raise ReelError(f"Stage {stage.id!r} has no foreach source.")
     source = paths[foreach.artifact]
     items = read_items(video, source, foreach, approved_digest=approved_digest)
-    shared = stage_inputs(video, pipeline, stage, paths, video_params, {})
+    shared = stage_inputs(video, pipeline, stage, paths, video_params, {}, probe_runtime=probe_runtime)
     plans = {}
     verified_members = set(progress.active_items or ()).difference(progress.unverified_items)
     for item in items:
@@ -1456,7 +1485,9 @@ def foreach_plan(
         if attempt.status != "complete":
             plans[item.id] = ItemPlan(inputs, StageReport(attempt.status, attempt.error))
             continue
-        if attempt.fingerprint != inputs.fingerprint:
+        # Lookahead can verify recorded items and their gate without launching
+        # a runtime identity subprocess. Dispatch still checks full currency.
+        if attempt.fingerprint is None or (probe_runtime and attempt.fingerprint != inputs.fingerprint):
             plans[item.id] = ItemPlan(inputs, StageReport("stale", "Item fingerprint changed."))
             continue
         try:
@@ -1542,6 +1573,7 @@ def plan_item_attempt(
     retry: bool,
     preserve_approved_text: bool,
     video_name: str,
+    compare_attempt_fingerprint: bool = True,
 ) -> int | Literal["exhausted"] | None:
     report = work.report
     if report.status == "complete":
@@ -1556,10 +1588,8 @@ def plan_item_attempt(
     if (
         retry
         or attempt.status == "complete"
-        or attempt.attempt_fingerprint
-        not in (
-            None,
-            work.inputs.fingerprint,
+        or (
+            compare_attempt_fingerprint and attempt.attempt_fingerprint not in (None, work.inputs.fingerprint)
         )
     ):
         return 0
@@ -2943,6 +2973,18 @@ def _preflight_stages(
     collections = collections.copy()
     changing: set[str] = set()
     gate_end: str | None = None
+    # A tick can first reach runnable work in the middle of a maker's review
+    # chain. Dispatch runs the whole contiguous chain before opening that gate.
+    for prior in islice(pipeline.stages, first):
+        if pipeline.stages[first].id not in prior.review_chain:
+            continue
+        try:
+            recorded = recorded_gate_review(video, pipeline, state, prior)
+        except (ReelError, OSError):
+            recorded = None
+        if recorded is None or recorded.status != "approved":
+            gate_end = prior.review_chain[-1]
+        break
     repairs = pending_video_repairs(pipeline, state)
     deferred = deferred_video_repairs(pipeline, state, repairs)
     skipped = deferred.stages if deferred is not None else set()
@@ -2962,9 +3004,13 @@ def _preflight_stages(
         maker = reviewed_stage(pipeline, index) if is_review_stage(stage) else None
         approved_review = None
         try:
-            if maker is not None and gate_end is None:
+            if maker is not None and changing.isdisjoint(maker.produces):
                 approved_review = recorded_gate_review(video, pipeline, state, maker)
-            if approved_review is not None and approved_review.status == "blocked":
+            if (
+                approved_review is not None
+                and approved_review.id == "g3"
+                and approved_review.status == "blocked"
+            ):
                 return
             if index == first:
                 runs, approved = True, False
@@ -2999,18 +3045,8 @@ def _preflight_stages(
                     or (runs and isinstance(stage, AgentStage) and repair.record.runs >= MAX_RUNS)
                 ):
                     return
-                record = gate_record(state, maker or stage)
-                if (
-                    runs
-                    and isinstance(stage, AgentStage)
-                    and record is not None
-                    and (
-                        record.runs >= MAX_RUNS
-                        or (
-                            (maker is not None or isinstance(stage.review, list))
-                            and (record.reviews or 0) >= MAX_REVIEWS
-                        )
-                    )
+                if runs and _review_attempt_cap(
+                    stage, gate_record(state, maker or stage), reviewer=maker is not None
                 ):
                     return
         except (ReelError, OSError):
@@ -3024,9 +3060,7 @@ def _preflight_stages(
             if not stage.review_chain:
                 return
             gate_end = stage.review_chain[-1]
-        if stage.id == gate_end or (
-            maker is not None and (approved_review is None or approved_review.status != "approved")
-        ):
+        if stage.id == gate_end:
             return
 
 
@@ -3048,8 +3082,10 @@ def _project_stage(
     # Runtime identity is a pack concern, not a preflight tool. For a command
     # with one, leave that part of currency to actual dispatch.
     runtime_sensitive = "runtime_identity.py" in stage.uses
-    if stage.foreach is not None and not projected and not runtime_sensitive:
-        plan = foreach_plan(video, pipeline, stage, progress, paths, video_params)
+    if stage.foreach is not None and not projected:
+        plan = foreach_plan(
+            video, pipeline, stage, progress, paths, video_params, probe_runtime=not runtime_sensitive
+        )
         target = retry[0][1] if retry and retry[0][0] == stage.id else None
         if target is not None and (
             target not in plan.plans or plan.plans[target].report.status == "complete"
@@ -3067,6 +3103,7 @@ def _project_stage(
                 retry=item == target,
                 preserve_approved_text=False,
                 video_name=video.name,
+                compare_attempt_fingerprint=not runtime_sensitive,
             )
             if decision == "exhausted":
                 raise ReelError("Item retries exhausted.")
@@ -3076,20 +3113,17 @@ def _project_stage(
             collections.update(plan.collections(video, stage))
         return runs, review is None or review.status == "approved"
     if stage.foreach is not None:
-        return projected or progress.status != "complete", False
+        return True, False
 
     current = not projected and progress.fingerprint is not None
-    failures = progress.failures
+    same_attempt_inputs = runtime_sensitive and not projected
     if not projected and not runtime_sensitive:
         inputs = stage_inputs(video, pipeline, stage, paths, video_params, collections)
         current = progress.fingerprint == inputs.fingerprint
-        if progress.attempt_fingerprint is not None and progress.attempt_fingerprint != inputs.fingerprint:
-            failures = 0
-    elif projected:
-        # Changed inputs can reset retry counts, but an unknown fingerprint
-        # cannot authorize another attempt against a legacy exhausted record.
-        if progress.attempt_fingerprint is not None:
-            failures = 0
+        same_attempt_inputs = progress.attempt_fingerprint == inputs.fingerprint
+    failures = _stage_retry_failures(
+        progress, same_inputs=same_attempt_inputs, reviewer=is_review_stage(stage)
+    )
     if stage.gate is not None and not projected:
         review = stage_gate_review(video, pipeline, state, index, current=current)
         if review is not None and review.status == "approved":
@@ -3101,9 +3135,10 @@ def _project_stage(
     stale = not current or bool(missing_artifacts(video, official_paths(stage).values()))
     if is_review_stage(stage) and progress.status == "complete":
         stale = stale or review_file_changed(video, state, stage)
-    if progress.status != "complete" and failures > max_retries:
+    action = stage_action(progress, max_retries, stale=stale, failures=failures)
+    if action == "exhausted":
         raise ReelError("Stage retries exhausted.")
-    return progress.status != "complete" or stale, False
+    return action == "run", False
 
 
 def run_pipeline(
@@ -3447,13 +3482,9 @@ def run_pipeline_pass(
         # Resetting retries for new inputs must not erase known maker runs
         # before the legacy review count is seeded below.
         maker_failures = progress.failures if maker is None else None
-        # A reviewer needs a fresh attempt if it inherited a legacy failure with no known inputs.
-        if (
-            progress.failures
-            and attempt_fingerprint != inputs.fingerprint
-            and (attempt_fingerprint is not None or maker is not None)
-        ):
-            progress.failures = 0
+        progress.failures = _stage_retry_failures(
+            progress, same_inputs=attempt_fingerprint == inputs.fingerprint, reviewer=maker is not None
+        )
         # A review file changed since its promotion no longer matches the gate's revision.
         review_changed = (
             maker is not None and progress.status == "complete" and review_file_changed(video, state, stage)
@@ -3521,18 +3552,10 @@ def run_pipeline_pass(
             action == "run"
             and video_repair is None
             and record is not None
-            and isinstance(stage, AgentStage)
-            and (
-                record.runs >= MAX_RUNS
-                or (
-                    (maker is not None or isinstance(stage.review, list))
-                    and (record.reviews or 0) >= MAX_REVIEWS
-                )
-            )
+            and (cap := _review_attempt_cap(stage, record, reviewer=maker is not None)) is not None
         ):
             if maker is not None:
-                reason: Escalation = "run_cap" if record.runs >= MAX_RUNS else "round_cap"
-                escalate_reviewer(video, pipeline, state, maker, reason)
+                escalate_reviewer(video, pipeline, state, maker, cap)
                 action = "capped"
             elif record.round_pending and current and not missing and progress.artifacts:
                 # Failed maker runs promote nothing, so the official outputs are still

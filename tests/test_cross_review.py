@@ -465,6 +465,26 @@ def omp_review(channel, review_pack, tmp_path, monkeypatch, adapter):
     return runner
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_omp_preflight_distinguishes_a_missing_cli_from_unknown_sign_in(omp_review, tmp_path, installed):
+    if installed:
+        install_omp(tmp_path, "print('{\"defects\":[]}')")
+
+    tick = omp_review.invoke(main, ["tick", "rain"])
+
+    if installed:
+        assert tick.exit_code == 0, tick.output
+        assert tick.stderr.splitlines() == [
+            "Warning: OMP login could not be verified without running a review. "
+            "Check your sign-in with omp login."
+        ]
+        assert "Waiting for gate 'script-review'" in tick.output
+    else:
+        assert tick.exit_code == 1, tick.output
+        assert "Warning: OMP CLI is unavailable. Install omp and run omp login." in tick.stderr
+        assert "Stage 'check-script' failed: OMP CLI is unavailable." in tick.output
+
+
 def install_omp(tmp_path, response):
     cli = tmp_path / "omp"
     cli.write_text(
