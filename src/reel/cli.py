@@ -224,6 +224,8 @@ def status(video: str) -> None:
     """Show a video's stage progress and review gates."""
     report = video_status(find_channel(), video)
     click.echo(f"G1 revision: {report.g1_revision or 'unrecorded'}")
+    if report.boundary_review_notice is not None:
+        click.echo(report.boundary_review_notice)
     for stage, progress in report.stages.items():
         detail = f" — {progress.detail}" if progress.detail else ""
         click.echo(f"{stage}: {progress.status}{detail}")

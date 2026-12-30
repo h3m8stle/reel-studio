@@ -52,9 +52,17 @@ reel g1 switch AFFECTED_VIDEO TARGET --return-to GATE --review REVIEW_ID
 ```
 
 Reel lists all videos that existed and had not been handed off, even if their
-G3 was already approved. Pending and held videos cannot receive another approval
-or handoff. Running stages can finish. Clearing a video keeps its pin and valid
-artifacts. A hold requires a recorded G1 pin and a gate that can be reopened.
+G3 was already approved. `reel status VIDEO` reports the boundary review ID and
+whether the video is `pending` or `held`, without changing files. The line goes
+away after you clear the video with `continue` or resolve the hold with the
+explicit G1 switch above. Both statuses make `reel tick VIDEO` warn on stderr
+before the first stage. Tick still runs to the next gate as usual; a boundary
+review does not itself make stages stale. Pending and held videos still cannot
+receive another approval or handoff. If the review record cannot be read, both
+commands report an error.
+
+Clearing a video keeps its pin and valid artifacts. A hold requires a recorded
+G1 pin and a gate that can be reopened.
 Use `--return-to g2` when the script needs changes or `--return-to g3` when
 only the final needs changes. The switch saves the decision
 and opens the selected gate for fresh approval. A batch saves each decision

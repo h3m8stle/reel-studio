@@ -2,6 +2,7 @@ from hashlib import sha256
 from json import dumps, loads
 from pathlib import Path
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -59,6 +60,86 @@ def refuse(runner, message, *args):
 
 def read_state(channel, video):
     return loads((channel / "videos" / video / "state.json").read_bytes())
+
+
+def channel_snapshot(channel):
+    return {
+        path.relative_to(channel): (path.stat().st_mtime_ns, None if path.is_dir() else path.read_bytes())
+        for path in channel.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("decision", ["pending", "held"])
+def test_status_and_tick_report_boundary_review(channel, tmp_path, monkeypatch, decision):
+    use_final_gate(channel)
+    runner = CliRunner()
+    new_video(runner, tmp_path, "rain")
+    invoke(runner, "tick", "rain")
+    invoke(runner, "approve", "rain", "voice-review", gate_revision(runner, "rain", "voice-review"))
+    baseline = read_active_g1_revision(channel)
+    target, review_id, _ = tighten(channel, runner, baseline=baseline)
+    if decision == "held":
+        invoke(runner, "g1", "review", "hold", review_id, "rain")
+
+    notice = f"G1 boundary review {review_id}: {decision}. Run reel g1 review."
+    before = channel_snapshot(channel)
+    status = runner.invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert channel_snapshot(channel) == before
+    assert status.stdout.splitlines().count(notice) == 1
+    assert "voice-review (voice): approved" in status.stdout
+
+    dispatch = video_module.run_command_process
+
+    def observe_dispatch(*args, **kwargs):
+        click.echo("Stage dispatched", err=True)
+        return dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(video_module, "run_command_process", observe_dispatch)
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    assert tick.stderr.splitlines() == [f"Warning: {notice}", "Stage dispatched"]
+    assert "Waiting for gate 'g3'" in tick.stdout
+    assert (channel / "videos/rain/artifacts/finish/final.mp4").read_bytes() == b"final\n"
+    assert read_state(channel, "rain")["g1_revision"] == baseline
+
+    revision = gate_revision(runner, "rain", "g3")
+    refuse(runner, "G1 boundary review", "approve", "rain", "g3", revision)
+    refuse(runner, "G1 boundary review", "handoff", "rain")
+    if decision == "held":
+        invoke(runner, "g1", "switch", "rain", target, "--return-to", "g3", "--review", review_id)
+        assert read_state(channel, "rain")["g1_revision"] == target
+    else:
+        invoke(runner, "g1", "review", "continue", review_id, "rain")
+        assert read_state(channel, "rain")["g1_revision"] == baseline
+
+    status = runner.invoke(main, ["status", "rain"])
+    assert status.exit_code == 0, status.output
+    assert "boundary review" not in status.output
+    tick = runner.invoke(main, ["tick", "rain"])
+    assert tick.exit_code == 0, tick.output
+    assert "boundary review" not in tick.output
+    assert "Waiting for gate 'g3'" in tick.stdout
+
+
+@pytest.mark.parametrize("damage", ["invalid-record", "not-a-file"])
+@pytest.mark.parametrize("command", ["status", "tick"])
+def test_commands_fail_when_boundary_review_cannot_be_read(channel, tmp_path, damage, command):
+    use_final_gate(channel)
+    runner = CliRunner()
+    new_video(runner, tmp_path, "rain")
+    target, _, _ = tighten(channel, runner, baseline=read_active_g1_revision(channel))
+    active = channel / "g1/active"
+    if damage == "invalid-record":
+        active.write_text(dumps({"revision": target, "boundary_review": {"id": "wrong"}}))
+    else:
+        active.unlink()
+        active.mkdir()
+
+    result = runner.invoke(main, [command, "rain"])
+    assert result.exit_code == 1, result.output
+    assert "active g1 revision" in result.stderr.lower()
+    assert not (channel / "videos/rain/artifacts").exists()
 
 
 def remove_video_id(channel, name="rain"):
