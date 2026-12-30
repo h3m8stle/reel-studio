@@ -10,6 +10,7 @@ from errno import EMFILE, ENFILE, ENOENT
 from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryFile
 from time import monotonic, sleep
 
 import pytest
@@ -2951,16 +2952,30 @@ finally:
         raise RuntimeError("reviewer helper survived until fixture cleanup")
 print(json.dumps(reaped))
 """)
-    try:
-        completed = subprocess.run(
-            command, cwd=channel, capture_output=True, text=True, check=False, timeout=20, shell=False
-        )
-    except subprocess.TimeoutExpired as error:
-        pytest.fail(f"Reviewer owner timed out: {error.stdout!r} {error.stderr!r}")
-    finally:
-        stop.touch()
-    assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
-    outcome, children = completed.stdout.splitlines()
+    # Files keep diagnostics readable even if a descendant holds an output FD.
+    with TemporaryFile("w+") as stdout, TemporaryFile("w+") as stderr:
+        owner = subprocess.Popen(command, cwd=channel, stdout=stdout, stderr=stderr, shell=False)
+        timed_out = False
+        try:
+            owner.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            # Let the live owner collect its children and flush the CLI result.
+            stop.touch()
+            if owner.poll() is None:
+                try:
+                    owner.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    owner.kill()
+                    owner.wait(timeout=5)
+        stdout.seek(0)
+        stderr.seek(0)
+        reply = stdout.read()
+        if timed_out:
+            pytest.fail(f"Reviewer owner timed out: {reply}\n{stderr.read()}")
+        assert owner.returncode == 0, f"{reply}\n{stderr.read()}"
+    outcome, children = reply.splitlines()
     exit_code, output = json.loads(outcome)
     return exit_code, output, json.loads(children)
 
