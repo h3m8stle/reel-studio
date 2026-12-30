@@ -57,6 +57,7 @@ def stage_fingerprint(
     *,
     pack_dir: Path,
     recorded_files: Mapping[str, str] | None = None,
+    probe_runtime: bool = True,
 ) -> tuple[str, bytes | None]:
     """Return the fingerprint and the exact installed probe output it binds."""
     brief = inputs.get("brief")
@@ -73,7 +74,7 @@ def stage_fingerprint(
         dependencies[stage.prompt] = sha256(prompt.encode("utf-8")).hexdigest()
     runtime = None
     # Only run an installed probe, never channel code, during status or gate inspection.
-    if isinstance(stage, CommandStage) and "runtime_identity.py" in used_files:
+    if probe_runtime and isinstance(stage, CommandStage) and "runtime_identity.py" in used_files:
         probe = Path(__file__).parent / "packs" / pack_dir.name / "runtime_identity.py"
         if probe.is_file():
             runtime = _runtime_identity(pack_dir, probe, brief)

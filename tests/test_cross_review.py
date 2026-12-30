@@ -169,6 +169,49 @@ def shown_revision(runner):
     return next(line.removeprefix("Revision: ") for line in lines if line.startswith("Revision: "))
 
 
+def test_tick_preflights_reviewer_once_without_debiting_the_review_cycle(
+    channel, tmp_path, review_pack, adapter, monkeypatch
+):
+    reviewer = {**reviewer_stage(), "agent": "claude"}
+    after_gate = {
+        **maker_stage(),
+        "id": "after-gate",
+        "agent": "agy",
+        "gate": None,
+        "review": None,
+        "needs": ["script"],
+        "produces": {"later": {"path": "later.md"}},
+    }
+    write_pack(channel, [maker_stage(), reviewer, after_gate])
+
+    class ReviewerAdapter:
+        run = staticmethod(adapter.run)
+
+        def check_login(self, _work):
+            assert not adapter.calls
+            raise agents.StagePrerequisiteError("Test subscription unavailable. Run claude auth login.")
+
+    monkeypatch.setitem(AGENT_ADAPTERS, "claude", ReviewerAdapter())
+
+    def unexpected_probe(*_args, **_kwargs):
+        pytest.fail("Probed beyond the cross-review gate")
+
+    monkeypatch.setattr(agents, "run", unexpected_probe)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    tick = runner.invoke(main, ["tick", "rain"])
+
+    assert tick.exit_code == 0, tick.output
+    assert tick.stderr.splitlines() == ["Warning: Test subscription unavailable. Run claude auth login."]
+    assert "Waiting for gate 'script-review'" in tick.output
+    assert adapter.calls == ["maker", "reviewer"]
+    state = VideoState.load(channel / "videos/rain")
+    review = state.gates["script-review"].cross_review
+    assert review is not None
+    assert (review.runs, review.reviews) == (2, 1)
+
+
 def test_reviewer_runs_before_the_gate_on_copies_of_its_inputs(channel, tmp_path, review_pack, adapter):
     runner = CliRunner()
     start_video(tmp_path, runner)
@@ -420,6 +463,26 @@ def omp_review(channel, review_pack, tmp_path, monkeypatch, adapter):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "not-for-review")
     return runner
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_omp_preflight_distinguishes_a_missing_cli_from_unknown_sign_in(omp_review, tmp_path, installed):
+    if installed:
+        install_omp(tmp_path, "print('{\"defects\":[]}')")
+
+    tick = omp_review.invoke(main, ["tick", "rain"])
+
+    if installed:
+        assert tick.exit_code == 0, tick.output
+        assert tick.stderr.splitlines() == [
+            "Warning: OMP login could not be verified without running a review. "
+            "Check your sign-in with omp login."
+        ]
+        assert "Waiting for gate 'script-review'" in tick.output
+    else:
+        assert tick.exit_code == 1, tick.output
+        assert "Warning: OMP CLI is unavailable. Install omp and run omp login." in tick.stderr
+        assert "Stage 'check-script' failed: OMP CLI is unavailable." in tick.output
 
 
 def install_omp(tmp_path, response):
@@ -2705,7 +2768,7 @@ count = len(calls.read_text().splitlines())
 assert os.environ["REEL_IN_STAGE"] == "1"
 if sys.argv[-2:] == ["login", "status"]:
     if os.environ.get("TEST_CODEX_SIGNED_OUT_AT") == str(count):
-        if marker := os.environ.get("TEST_CODEX_LOGIN_DENIED"):
+        if ".staging" in Path.cwd().parts and (marker := os.environ.get("TEST_CODEX_LOGIN_DENIED")):
             Path(marker).touch()
         sys.exit(1)
     print("Logged in using ChatGPT")
