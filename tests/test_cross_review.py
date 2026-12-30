@@ -3753,19 +3753,109 @@ def test_interrupted_agent_retains_scratch_for_other_group(
     assert cross_review(channel).runs == 3
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux session recovery")
+@pytest.mark.parametrize("signal_record", [b"", b"killed\n"], ids=["lost", "signalled"])
+def test_missing_agent_group_requires_session_evidence(
+    tmp_path, channel, review_pack, adapter, monkeypatch, signal_record
+):
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+
+    # Interrupt at the adapter boundary after the gate charge is persisted.
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(adapter, "run", interrupt)
+        assert "Aborted!" in runner.invoke(main, ["tick", "rain"]).output
+    assert cross_review(channel).runs == 1
+    staging = video / ".staging"
+    scratch = staging / "write-previous.agent"
+    scratch.mkdir()
+    partial = scratch / "partial"
+    partial.touch()
+    namespace = stage_environment.command_pid_namespace()
+    session = 12345
+    journal = staging / "pending-command"
+    record = f"{session} {namespace} {scratch.name}\n".encode() + signal_record
+    journal.write_bytes(record)
+
+    def missing_group(pgid, signum):
+        assert (pgid, signum) == (session, 0)
+        raise ProcessLookupError
+
+    # Simulate only the process table, not the result of the session scan.
+    # The helper is in a different group (23456) in the original session.
+    table = tmp_path / "processes"
+    table.mkdir()
+    helper = table / "23456"
+    helper.mkdir()
+    (helper / "stat").write_text(f"23456 (helper) S 1 23456 {session} " + "0 " * 13 + "1\n")
+
+    def session_evidence(pgid, observed_namespace, query):
+        assert (pgid, observed_namespace) == (session, namespace)
+        assert query == "session"
+        counters = iter(range(6)) if changing else iter([7, 7])
+
+        def verified_open(name, flags, parent):
+            if name == "stat":
+                (table / name).write_text(f"processes {next(counters)}\n")
+            return os.open(name, flags, dir_fd=parent)
+
+        with monkeypatch.context() as view:
+            view.setattr(os, "getsid", lambda pid: session if pid == 23456 else None)
+            root = os.open(table, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                drained = stage_environment._linux_drained(
+                    pgid,
+                    root,
+                    verified_open,
+                    lambda name, fd: (helper / name).read_bytes(),
+                    group_killed=False,
+                )
+            finally:
+                os.close(root)
+        return b"drained" if drained else None
+
+    monkeypatch.setattr(os, "killpg", missing_group)
+    monkeypatch.setattr(stage_environment, "killpg", missing_group)
+    monkeypatch.setattr(stage_environment, "_linux_evidence", session_evidence)
+    for changing in (False, True):
+        if changing:
+            helper.rename(table / "exited")
+        busy = runner.invoke(main, ["tick", "rain"])
+        assert busy.exit_code == 1, busy.output
+        assert "already running" in busy.output
+        assert journal.read_bytes() == record
+        assert partial.exists()
+        assert not adapter.calls
+        assert cross_review(channel).runs == 1
+    changing = False
+    resumed = runner.invoke(main, ["tick", "rain"])
+    assert resumed.exit_code == 0, resumed.output
+    assert not journal.exists()
+    assert not scratch.exists()
+    assert adapter.calls == ["maker", "reviewer"]
+    assert cross_review(channel).runs == 3
+    assert runner.invoke(main, ["tick", "rain"]).exit_code == 0
+    assert adapter.calls == ["maker", "reviewer"]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux PID namespaces")
+@pytest.mark.parametrize("drained", [False, True])
 def test_agent_namespace_change_retains_scratch_and_guides_retry(
-    channel, tmp_path, review_pack, adapter, monkeypatch
+    channel, tmp_path, review_pack, adapter, monkeypatch, drained
 ):
     runner = CliRunner()
     start_video(tmp_path, runner)
     staging = channel / "videos/rain/.staging"
-    scratch = staging / "write-previous.agent"
+    scratch = staging / f"write-{'a' * 32}.agent"
     scratch.mkdir(parents=True)
     partial = scratch / "partial"
     partial.touch()
     journal = staging / "pending-command"
-    record = f"{os.getpid()} 1:1 {scratch.name}\n".encode()
+    record = f"{'drained' if drained else os.getpid()} 1:1 {scratch.name}\n".encode()
     journal.write_bytes(record)
     with monkeypatch.context() as changed:
         changed.setattr(video_module, "command_pid_namespace", lambda: "2:2")
@@ -3783,6 +3873,13 @@ def test_agent_namespace_change_retains_scratch_and_guides_retry(
     assert journal.read_bytes() == record
     assert partial.exists()
     assert not adapter.calls
+    if drained:
+        monkeypatch.setattr(video_module, "command_pid_namespace", lambda: "1:1")
+        recovered = runner.invoke(main, ["tick", "rain"])
+        assert recovered.exit_code == 0, recovered.output
+        assert not scratch.exists()
+        assert not journal.exists()
+        assert adapter.calls == ["maker", "reviewer"]
 
 
 @pytest.mark.parametrize("dispatched_agent", ["lost-supervisor"], indirect=True)
@@ -3864,9 +3961,16 @@ os.fdopen = stable_counter
         worker = stage_environment._GENERATION_WORKER.replace(anchor, anchor + setup)
         monkeypatch.setattr(stage_environment, "_GENERATION_WORKER", worker)
     elif sys.platform == "linux":
-        # With no isolated observer, explicit reaping makes the group disappear.
+        # Reaping the original group alone cannot exclude sibling groups.
         for pid in (leader, child):
             assert os.waitpid(pid, os.WNOHANG)[0] == pid
+        uncertain = runner.invoke(main, ["tick", "rain"])
+        assert uncertain.exit_code == 1
+        assert "already running" in uncertain.output
+        assert work.is_dir()
+        assert not adapter.calls
+        assert cross_review(channel).runs == 1
+        return
     recovered = runner.invoke(main, ["tick", "rain"])
     assert recovered.exit_code == 0, recovered.output
     assert not work.parent.exists()

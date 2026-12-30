@@ -2191,7 +2191,7 @@ class _PendingCommand:
     def busy_message(self, video: Path) -> str:
         message = f"Video {video.name!r} is already running"
         if self.pid is None:
-            return f"{message}: preparing an agent."
+            return f"{message}: preparing or cleaning up an agent."
         if self.login_supervisor is not None:
             return (
                 f"{message}: login supervisor {self.login_supervisor} may be waiting for a helper "
@@ -2207,8 +2207,9 @@ class _PendingCommand:
                 else ""
             )
             return (
-                f"{message}: agent process group {self.pid} may still be active. "
-                "Check the process tree and wait for the previous agent to stop. "
+                f"{message}: the previous agent process group {self.pid} or its helpers may still be active. "
+                "Check the supervisor and the process tree, including other groups in the same session. "
+                "Wait for the agent and its helpers to stop. "
                 f"Do not signal a recorded process group.{guidance} Then retry."
             )
         return f"{message}: a previous command is still stopping."
@@ -2224,9 +2225,13 @@ def _pending_command(staging: Path) -> _PendingCommand | None:
         if not S_ISREG(fstat(stream.fileno()).st_mode):
             raise ReelError("Pending command recovery record must be a regular file.")
         record = stream.read(513)
-    if preparing := fullmatch(rb"preparing ([a-z0-9][a-z0-9_-]{0,31}-[0-9a-f]{32}\.agent)\n", record):
-        scratch = staging / preparing[1].decode("ascii")
-        return _PendingCommand(None, b"", scratch, False, None)
+    inactive = fullmatch(
+        rb"(?:preparing|drained ([0-9]+:[0-9]+)) ([a-z0-9][a-z0-9_-]{0,31}-[0-9a-f]{32}\.agent)\n",
+        record,
+    )
+    if inactive:
+        scratch = staging / inactive[2].decode("ascii")
+        return _PendingCommand(None, inactive[1] or b"", scratch, False, None)
     identity, newline, signal_record = record.partition(b"\n")
     pid, _, rest = identity.partition(b" ")
     namespace, _, rest = rest.partition(b" ")
@@ -2276,7 +2281,7 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
     scratch = pending.scratch
     if scratch.is_symlink():
         raise ReelError("Pending command staging must not use a symbolic link.")
-    if pending.pid is not None:
+    if pending.pid is not None or pending.namespace:
         try:
             namespace = command_pid_namespace()
             if pending.namespace != namespace.encode("ascii"):
@@ -2288,7 +2293,7 @@ def _recover_pending_command(video: Path, staging: Path) -> None:
                         "If it is unavailable, ask its administrator to verify shutdown before recovery."
                     )
                 raise ReelError("The pending command belongs to a different PID namespace.")
-            drained = command_group_is_drained(
+            drained = pending.pid is None or command_group_is_drained(
                 pending.pid,
                 signalled=pending.signalled,
                 generation=pending.generation,

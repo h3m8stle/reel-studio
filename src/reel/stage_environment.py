@@ -121,6 +121,7 @@ if mode == "probe":
 request_fd, outcome_fd, lock_fd = map(int, args)
 os.set_inheritable(outcome_fd, False)
 reap_descendants = False
+reply = None
 try:
     # Only the trusted parent has the other end of this socket.
     with socket(fileno=request_fd) as controller:
@@ -137,8 +138,9 @@ try:
                 phase = "login" if login else "agent"
                 reply = "prerequisite", f"Cannot adopt {phase} descendants: {os.strerror(get_errno())}"
             else:
+                namespace = stage_environment.command_pid_namespace()
                 reap_descendants = True
-                reply = stage_environment._supervise(request, lock_fd, controller)
+                reply = stage_environment._supervise(request, lock_fd, controller, namespace)
                 # Do not change the normal agent-exit contract. Cancellation,
                 # timeout and loss of the controller require a full drain.
                 if not login and reply[0] in ("exit", "completed-interrupt"):
@@ -149,6 +151,9 @@ except KeyboardInterrupt:
     reply = "interrupt", 0
 finally:
     if reap_descendants:
+        # Cancellation is already settled. A controller deadline racing the
+        # final reap must not interrupt publication of the drain proof.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         # The controller can time out and leave, but this worker still owns
         # the video lock until all descendants have exited. Never signal an
         # adopted helper by PID or assume that it stayed in the target group.
@@ -161,8 +166,11 @@ finally:
                 os.waitpid(-1, wait_own_children)
             except ChildProcessError:
                 break
-            except KeyboardInterrupt:
-                continue
+        # Only this subreaper can attest to all its descendants exiting.
+        # Publish while still holding the inherited lock. An absent worker
+        # leaves the original identity for conservative session recovery.
+        if reply is not None and reply[0] in ("cleanup", "interrupt", "timeout"):
+            stage_environment._record_agent_drain(request[3], namespace)
 with os.fdopen(outcome_fd, "w", encoding="ascii") as stream:
     json.dump(reply, stream)
 """
@@ -204,6 +212,12 @@ def _defer_interrupts(*, agent: bool = False) -> Iterator[Callable[[], bool]]:
 
 def prepare_agent_scratch(scratch: Path) -> None:
     write_atomically(scratch.parent / PENDING_COMMAND_FILE, f"preparing {scratch.name}\n".encode("ascii"))
+
+
+def _record_agent_drain(directory: str, namespace: str) -> None:
+    scratch = Path(directory)
+    record = f"drained {namespace} {scratch.name}\n".encode("ascii")
+    write_atomically(scratch.parent / PENDING_COMMAND_FILE, record)
 
 
 def run_command_process(
@@ -510,7 +524,9 @@ def _worker_args(mode: str, *args: str) -> list[str]:
     ]
 
 
-def _supervise(request: _SupervisorRequest, lock_fd: int, controller: socket) -> _SupervisorReply:
+def _supervise(
+    request: _SupervisorRequest, lock_fd: int, controller: socket, namespace: str = "-"
+) -> _SupervisorReply:
     global COMMAND_CLEANUP_SECONDS
     native, executable, cwd, scratch, timeout, deadline, COMMAND_CLEANUP_SECONDS, login = request
     try:
@@ -523,7 +539,7 @@ def _supervise(request: _SupervisorRequest, lock_fd: int, controller: socket) ->
             lock_fd,
             timeout,
             deadline,
-            namespace=command_pid_namespace(),
+            namespace=namespace,
             stdin=0,
             stderr=2,
             login=login,
@@ -1074,8 +1090,8 @@ def _read_procfs(root: int, pgid: int, namespace: str, query: str) -> bytes | No
         namespaces = directory("ns", reader)
         if link("pid", namespaces) != f"pid:[{namespace.partition(':')[2]}]":
             return None
-        if query in ("zombies", "killed"):
-            if _linux_zombie_session(pgid, root, verified_open, read, killed=query == "killed"):
+        if query in ("session", "killed"):
+            if _linux_drained(pgid, root, verified_open, read, group_killed=query == "killed"):
                 if _require_visible_procfs(reader_open, generation=False) == str(mount):
                     return b"drained"
             return None
@@ -1113,13 +1129,19 @@ def command_group_is_drained(
     darwin_id: int | None = None,
 ) -> bool:
     """Passively confirm that a command group has no live members."""
+    if sys.platform == "linux" and agent:
+        # Neither ESRCH for the original group nor a recorded group kill
+        # excludes another group in the same session. A newer session leader
+        # proves reuse; otherwise require a stable scan of the whole session.
+        if generation is not None and _linux_session_replaced(pgid, generation):
+            return True
+        return _linux_evidence(pgid, namespace, "session") == b"drained"
     if sys.platform != "darwin":
         if _command_group_is_drained(pgid, signalled=signalled, generation=generation):
             return True
-        if sys.platform != "linux" or not (agent or signalled):
-            return False
-        query = "killed" if signalled else "zombies"
-        return _linux_evidence(pgid, namespace, query) == b"drained"
+        return (
+            sys.platform == "linux" and signalled and _linux_evidence(pgid, namespace, "killed") == b"drained"
+        )
     # Recovery cannot safely signal a recorded PGID, and the passive native
     # query can also block in proc_find. Do not wait on its teardown.
     process = subprocess.Popen(
@@ -1157,18 +1179,19 @@ def _command_group_is_drained(
         if sys.platform == "linux" and not signalled:
             return False
     if sys.platform == "linux":
-        # A scan can miss a fork. Linux retains the PID allocation while any
-        # old group/session member remains (kernel/pid.c, __change_pid).
-        # Nonleader exec preserves leader start_boottime (fs/exec.c, de_thread).
-        if generation is None:
-            return False
-        current = _command_generation(pgid, generation.namespace)
-        return (
-            current is not None
-            and current.boot == generation.boot
-            and current.start_ticks > generation.start_ticks
-        )
+        return generation is not None and _linux_session_replaced(pgid, generation)
     return not _group_has_live_processes(pgid)
+
+
+def _linux_session_replaced(pgid: int, generation: CommandGeneration) -> bool:
+    # Linux retains the PID allocation while any old session member remains.
+    # Nonleader exec preserves leader start_boottime (fs/exec.c, de_thread).
+    current = _command_generation(pgid, generation.namespace)
+    return (
+        current is not None
+        and current.boot == generation.boot
+        and current.start_ticks > generation.start_ticks
+    )
 
 
 def _group_has_live_processes(pgid: int) -> bool:
@@ -1259,13 +1282,13 @@ def _require_visible_procfs(
     raise OSError("Command supervision requires unrestricted /proc in the current PID namespace.")
 
 
-def _linux_zombie_session(
+def _linux_drained(
     pgid: int,
     root: int,
     verified_open: Callable[[str, int, int], int],
     read: Callable[[str, int], bytes],
     *,
-    killed: bool,
+    group_killed: bool,
 ) -> bool:
     # A fork can escape a passive scan. Require a fork-free interval on the
     # same pinned procfs as the PID directories. Missing counters, overmounts
@@ -1278,11 +1301,10 @@ def _linux_zombie_session(
         raise OSError("Cannot verify the kernel fork count.")
 
     session = str(pgid).encode()
-    identity = os.getpgid if killed else os.getsid
+    identity = os.getpgid if group_killed else os.getsid
     for _ in range(3):
         # A successful Linux group kill serializes with fork publication.
-        before = None if killed else forks()
-        zombie = False
+        before = None if group_killed else forks()
         os.lseek(root, 0, os.SEEK_SET)
         with os.scandir(root) as entries:
             for entry in entries:
@@ -1302,11 +1324,10 @@ def _linux_zombie_session(
                 # another group in the same session can still join this one.
                 if len(fields) < 18 or fields[3] != session or fields[0] != b"Z" or fields[17] != b"1":
                     return False
-                zombie |= fields[2] == session
-        if killed:
+        # A stable empty session is as conclusive as one containing only
+        # single-threaded zombies, even if the original leader was reaped.
+        if group_killed or before == forks():
             return True
-        if before == forks():
-            return zombie
     return False
 
 
