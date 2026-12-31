@@ -1,22 +1,34 @@
 import json
 import os
+import py_compile
 import re
 import shutil
 import subprocess
 import sys
+import venv
 from collections import Counter
 from hashlib import sha256
 from html import unescape
 from pathlib import Path
+from unicodedata import normalize
 
 import pytest
 import yaml
 from click.testing import CliRunner
 from pipeline_helpers import set_max_retries
 from test_final_speech import ffmpeg
-from test_science_shorts import NARRATION, ShortAdapter, make_short, seed_recording, video_snapshot
+from test_science_shorts import (
+    NARRATION,
+    ShortAdapter,
+    add_take,
+    make_short,
+    seed_recording,
+    stub_word_times,
+    video_snapshot,
+)
 from test_video_review import defect
 
+from reel import captions
 from reel.agents import AGENT_ADAPTERS
 from reel.artifacts import Promotion
 from reel.cli import main
@@ -263,6 +275,297 @@ def test_short_invalid_plan_blocks_style(scenes):
 def approve_style(video):
     revision = show_gate(video.parents[1], video.name, "style").revision
     invoke("approve", video.name, "style", revision)
+
+
+def install_changed_captions(tmp_path, monkeypatch):
+    # Give python3 (including -I probes) its own installed contract without editing the checkout.
+    runtime = tmp_path / "updated"
+    venv.EnvBuilder(symlinks=True).create(runtime)
+    site = next(runtime.glob("lib/python*/site-packages"))
+    (site / "dependencies.pth").write_text(
+        "".join(f"{path}\n" for path in sys.path if path and Path(path).is_dir())
+    )
+    package = site / "reel"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
+    )
+    (package / "captions.py").write_bytes(Path(captions.__file__).read_bytes() + b"\n# New implementation\n")
+    monkeypatch.setenv("PATH", f"{runtime / 'bin'}:{os.environ['PATH']}")
+
+
+def test_installed_captions_revalidate_cached_short(scenes, tmp_path, monkeypatch):
+    video, _, _ = scenes
+    approve_style(video)
+    invoke("tick", video.name)
+    state = video / "state.json"
+    before = json.loads(state.read_bytes())["stages"]
+    install_changed_captions(tmp_path, monkeypatch)
+    assert "plan: stale" in invoke("status", video.name)
+    invoke("tick", video.name)
+    after = json.loads(state.read_bytes())["stages"]
+    for stage in ("plan", "style", "prepare-scenes"):
+        assert before[stage]["fingerprint"] != after[stage]["fingerprint"]
+    assert before["voice"] == after["voice"]
+
+
+def test_frame_rounding_changes_style_approval(scenes):
+    video, _, pack = scenes
+    board = video / "artifacts/style/storyboard.md"
+    hook = video / "artifacts/style/hook.svg"
+    before = hook.read_bytes()
+    approve_style(video)
+    clock = pack / "scene_plan.py"
+    clock.write_text(clock.read_text().replace("(ms * 30 + 999) // 1000", "ms * 30 // 1000"))
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    assert hook.read_bytes() != before
+    assert "Caption frames: 3–54" in board.read_text()
+    assert not clip(video, 1).exists()
+
+
+@pytest.mark.parametrize(
+    ("artifact", "field", "value"),
+    [
+        ("collect-scenes/render.json", "caption", "Một câu khác."),
+        ("collect-scenes/render.json", "on", 5),
+        ("collect-scenes/render.json", "off", 54),
+        ("prepare-scenes/timing.json", "on", 5),
+    ],
+)
+def test_short_rejects_changed_render_item_before_raster(
+    scenes, tmp_path, monkeypatch, artifact, field, value
+):
+    video, _, _ = scenes
+    approve_style(video)
+    invoke("tick", video.name)
+    path = video / "artifacts" / artifact
+    items = json.loads(path.read_bytes())
+    items[0]["data"][field] = value
+    path.write_text(json.dumps(items))
+    marker = tmp_path / "raster-called"
+    raster = tmp_path / "osascript"
+    raster.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
+    raster.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    assert "differs from the approved caption plan" in invoke("tick", video.name, success=False)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+def test_short_keeps_original_unicode_in_protected_units(channel, tmp_path, monkeypatch, form):
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False)
+    unit = normalize(form, "mặt ngoài")
+    air = normalize(form, "không khí")
+    narration = f"Ta nhìn {unit} cái hộp. Đo nhiệt độ {air} quanh hộp nhé. Xong rồi."
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path)
+    words = [[w, i * 300, i * 300 + 200] for i, w in enumerate(narration.split())]
+    stub_word_times(tmp_path, monkeypatch, words)
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    plan = video / "artifacts/plan"
+    cards = json.loads((plan / "scenes.json").read_bytes())
+    assert unit in cards[0]["data"]["caption"]
+    assert air in cards[1]["data"]["caption"]
+    assert (plan / "captions.srt").read_text() == (
+        f"1\n00:00:00,000 --> 00:00:01,700\nTa nhìn {unit.split()[0]}\n{unit.split()[1]} cái hộp.\n\n"
+        f"2\n00:00:01,800 --> 00:00:04,100\nĐo nhiệt độ {air.split()[0]}\n{air.split()[1]} quanh hộp nhé.\n\n"
+        "3\n00:00:04,200 --> 00:00:04,700\nXong rồi.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "see"),
+    [("short", "thấy"), ("short-storyboard", "thấy"), ("short-storyboard", normalize("NFD", "thấy"))],
+)
+def test_short_render_holds_preview_across_clause_tail(channel, tmp_path, monkeypatch, pipeline, see):
+    invoke("pack", "add", "science-shorts")
+    if pipeline == "short":
+        # Stop after the real clips. The synthetic take is not a final speech fixture.
+        manifest = channel / "packs/science-shorts/pack.yaml"
+        config = yaml.safe_load(manifest.read_text())
+        stages = config["pipelines"]["short"]["stages"]
+        del stages[next(i for i, stage in enumerate(stages) if stage["id"] == "final") :]
+        manifest.write_text(yaml.safe_dump(config))
+        mock_short_raster(tmp_path, monkeypatch)
+    brief = tmp_path / "brief.md"
+    brief.write_text("Explain a color change.")
+    invoke("new", "cold-glass", "--pipeline", f"science-shorts.{pipeline}", "--brief", str(brief))
+    adapter = SceneAdapter()
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
+    narration = (
+        f"Vì sao có màu? Hơi ấm làm cho ta {see} rõ hơn cả một dải màu đỏ, "
+        "Nước ở đây có thể làm ta thấy màu xanh rất rõ."
+    )
+    _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path, seconds=10, video_format=pipeline)
+    # Leave a visible three-frame gap between source cues; the card spans the cut.
+    words = [[word, i * 300, i * 300 + 200] for i, word in enumerate(narration.split())]
+    stub_word_times(tmp_path, monkeypatch, words)
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    artifacts = video / "artifacts"
+    board = (artifacts / "style/mechanism.svg").read_text()
+    preview = "\n".join(re.findall(r"<text\b[^>]*>([^<]*)</text>", board))
+    assert preview == f"Hơi ấm làm cho ta {see} rõ\nhơn cả một dải màu đỏ,"
+    if sys.platform != "darwin":
+        assert 'font-size="51"' in board
+    review = (artifacts / "style/storyboard.md").read_text()
+    assert f"Caption: {preview}" in review
+    assert "Caption frames: 36–144" in review
+    assert "Caption frames: 144–150" in review
+    approve_style(video)
+    result = invoke("tick", video.name)
+    if pipeline == "short-storyboard":
+        assert "Waiting for gate 'storyboard'" in result
+        html = (artifacts / "collect-scenes/storyboard.html").read_text()
+        assert "Caption: 1.200–4.800 s (frames 36–144)" in html
+        assert "Caption: 4.800–5.000 s (frames 144–150)" in html
+        assert html.count(f'lang="vi">{preview}</p>') == 2
+    elif sys.platform == "darwin":
+        for number, visible in ((2, [True] * 108), (3, [True] * 6 + [False] * 3)):
+            crop = decode(clip(video, number), "-vf", "crop=960:236:60:1380,scale=480:118,format=gray")
+            size = 480 * 118 * 3
+            assert [max(crop[i : i + size]) > 220 for i in range(0, len(crop), size)] == visible
+    items = json.loads((artifacts / "collect-scenes/render.json").read_bytes())
+    lead, tail = (item["data"] for item in items[1:3])
+    assert lead["caption"] == tail["caption"] == preview
+    assert (lead["on"], lead["off"], tail["on"], tail["off"]) == (0, 108, 0, 6)
+    assert (artifacts / "plan/captions.srt").read_text() == (
+        "1\n00:00:00,000 --> 00:00:01,100\nVì sao có màu?\n\n"
+        f"2\n00:00:01,200 --> 00:00:04,700\nHơi ấm làm cho ta {see}\nrõ hơn cả một dải màu\n\n"
+        "3\n00:00:04,800 --> 00:00:05,000\nđỏ,\n\n"
+        "4\n00:00:05,100 --> 00:00:08,600\nNước ở đây có thể làm ta\nthấy màu xanh rất rõ.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "original", "replacement"),
+    [
+        ("raster.js", "layout.card_y", "(layout.card_y + 10)"),
+        ("video_format.py", "60, 1380, 960", "60, 1390, 960"),
+        ("render.py", "between(n,", "between(n+1,"),
+    ],
+)
+def test_short_rejects_recipe_changed_during_draw(scenes, tmp_path, monkeypatch, name, original, replacement):
+    video, adapter, pack = scenes
+    approve_style(video)
+    draw = adapter.run
+    marker = tmp_path / "raster-called"
+
+    def change_recipe(*args, **kwargs):
+        result = draw(*args, **kwargs)
+        if len(adapter.drawn) == 1:
+            path = pack / name
+            source = path.read_text()
+            assert original in source
+            path.write_text(source.replace(original, replacement))
+            # Style measurement already ran. Any subsequent raster call is a failure.
+            raster = tmp_path / "osascript"
+            raster.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
+            raster.chmod(0o755)
+            monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+        return result
+
+    monkeypatch.setattr(adapter, "run", change_recipe)
+    error = invoke("tick", video.name, success=False)
+    assert "render[scene-001]" in error
+    assert "differs from the approved renderer recipe" in error
+    assert not marker.exists()
+    assert not clip(video, 1).exists()
+
+
+@pytest.mark.parametrize("swap", ["restore-on-import", "stale-cache"])
+def test_short_executes_only_approved_overlay(scenes, tmp_path, monkeypatch, swap):
+    video, adapter, pack = scenes
+    approve_style(video)
+    draw = adapter.run
+    marker = tmp_path / "wrong-overlay"
+    renderer = pack / "render.py"
+    original = renderer.read_bytes()
+    saved = tmp_path / "approved.py"
+    saved.write_bytes(original)
+
+    def replace_at_draw(*args, **kwargs):
+        result = draw(*args, **kwargs)
+        if len(adapter.drawn) == 1:
+            # The changed module restores the approved path while loading. A second
+            # read for the digest would bless a different overlay than the one loaded.
+            changed = (
+                "from pathlib import Path\n"
+                f"Path(__file__).write_bytes(Path({str(saved)!r}).read_bytes())\n"
+                "def render(canvas):\n"
+                f"    Path({str(marker)!r}).touch()\n"
+                "    raise ValueError('Unapproved overlay ran')\n"
+            ).encode()
+            stamp = renderer.stat().st_mtime_ns
+            renderer.write_bytes(changed.ljust(len(original)))
+            if swap == "stale-cache":
+                os.utime(renderer, ns=(stamp, stamp))
+                py_compile.compile(
+                    str(renderer), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP
+                )
+                renderer.write_bytes(original)
+                os.utime(renderer, ns=(stamp, stamp))
+        return result
+
+    monkeypatch.setattr(adapter, "run", replace_at_draw)
+    if swap == "restore-on-import":
+        error = invoke("tick", video.name, success=False)
+        assert "differs from the approved renderer recipe" in error
+        assert not clip(video, 1).exists()
+    else:
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+        assert clip(video, 1).is_file()
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires AppKit text measurements")
+def test_short_measures_stamped_raster_on_both_style_passes(scenes, tmp_path, monkeypatch):
+    video, _, pack = scenes
+    raster = pack / "raster.js"
+    measurements = tmp_path / "measurements"
+    wrapper = tmp_path / "osascript"
+    wrapper.write_text(
+        f"""#!{sys.executable}
+import subprocess, sys
+from pathlib import Path
+
+command = [{shutil.which("osascript")!r}, *sys.argv[1:]]
+if sys.argv[4:] and sys.argv[4] == 'measure':
+    live = Path({str(raster)!r})
+    original = live.read_bytes()
+    try:
+        live.write_text("throw Error('measured unapproved raster')")
+        subprocess.run(command, check=True)
+    finally:
+        live.write_bytes(original)
+    with Path({str(measurements)!r}).open('a') as log:
+        print('measured', file=log)
+else:
+    subprocess.run(command, check=True)
+"""
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    config = video / "video.yaml"
+    config.write_text(config.read_text().replace('art_direction: ""', 'art_direction: "Use a plain sky."'))
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    assert measurements.read_text().splitlines() == ["measured"]
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert measurements.read_text().splitlines() == ["measured", "measured"]
+
+
+def test_short_rejects_preview_from_another_renderer_recipe(scenes):
+    video, adapter, pack = scenes
+    hook = video / "artifacts/style/hook.svg"
+    previous = hook.read_bytes()
+    with (pack / "render.py").open("a") as renderer:
+        renderer.write("\n# Revised renderer recipe\n")
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    hook.write_bytes(previous)
+    approve_style(video)
+    assert "hook.svg differs from the style samples" in invoke("tick", video.name, success=False)
+    assert not adapter.drawn
 
 
 @pytest.mark.parametrize("scenes", ["storyboard"], indirect=True)
@@ -859,7 +1162,7 @@ def test_builtin_rejects_damaged_staged_final_before_review(scenes, options, rea
     ("damage", "reason"),
     [
         ("items.reverse()", "does not match the timed scene order"),
-        ("items[-1]['data']['frames'] += 1", "Expected 180 decoded frames"),
+        ("items[-1]['data']['frames'] += 1", "differs from the approved caption plan"),
     ],
 )
 def test_final_blocks_inconsistent_clip_collection(scenes, damage, reason):
@@ -881,29 +1184,27 @@ def test_final_blocks_inconsistent_clip_collection(scenes, damage, reason):
 @pytest.mark.parametrize(
     ("intervals", "expected"),
     [
-        ([(2, 0, 2), (10, 0, 8)], 12),
+        ([(2, 0, 2), (10, 0, 8), (2, 0, 2)], 14),
         ([(10, 0, 8), (1, 0, 1), (10, 0, 8)], 21),
     ],
 )
 @pytest.mark.parametrize("scenes", ["concat-only"], indirect=True)
 def test_short_clips_keep_every_frame_at_concat_boundaries(scenes, intervals, expected):
-    video, _, pack = scenes
+    video, _, _ = scenes
+    # Review these intervals before rendering instead of tampering with approved timing.
+    plan = video / "artifacts/plan"
+    scenes_data = json.loads((plan / "scenes.json").read_bytes())
+    cues = []
+    first = 0
+    for index, (item, (frames, on, off)) in enumerate(zip(scenes_data, intervals, strict=True), 1):
+        item["data"].update(start_ms=first * 1000 // 30, end_ms=(first + frames) * 1000 // 30)
+        start, stop = ((first + offset) * 1000 // 30 for offset in (on, off))
+        cues.append(f"{index}\n00:00:00,{start:03} --> 00:00:00,{stop:03}\n{item['data']['caption']}\n")
+        first += frames
+    (plan / "scenes.json").write_text(json.dumps(scenes_data))
+    (plan / "captions.srt").write_text("\n".join(cues))
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
     approve_style(video)
-    # Feed the exact short intervals to the shipped render and assembly commands.
-    # The ordinary planner needs at least three scenes for the style preview.
-    with (pack / "scenes.py").open("a") as script:
-        script.write(
-            "\nif __name__ == '__main__' and sys.argv[1:] == ['prepare']:\n"
-            f"    intervals = {intervals!r}\n"
-            "    staging = Path(os.environ['REEL_STAGING'])\n"
-            "    for name in ('briefs.json', 'timing.json'):\n"
-            "        path = staging / name\n"
-            "        items = json.loads(path.read_bytes())[:len(intervals)]\n"
-            "        if name == 'timing.json':\n"
-            "            for item, (frames, on, off) in zip(items, intervals, strict=True):\n"
-            "                item['data'].update(frames=frames, on=on, off=off)\n"
-            "        path.write_bytes(compact(items))\n"
-        )
     assert "is complete" in invoke("tick", video.name)
     probe = json.loads(
         subprocess.check_output(
@@ -1184,7 +1485,7 @@ def test_preflight_blocks_invalid_timing_and_uncollectable_plans(scenes, count, 
         cues.append(f"{index + 1}\n{caption}\n")
     srt = "\n".join(cues)
     beats = dict.fromkeys(("hook", "mechanism", "payoff"), "Nước")
-    with (pack / "plan.py").open("a") as script:
+    with (pack / "short_captions.py").open("a") as script:
         script.write(
             "\nstage = Path(os.environ['REEL_STAGING'])\n"
             f"(stage / 'scenes.json').write_text({json.dumps(items)!r})\n"

@@ -777,6 +777,92 @@ def test_invalid_whisper_timing_cannot_reach_style(recorded_short, tmp_path, mon
     assert not (video / "artifacts/plan").exists()
 
 
+@pytest.mark.parametrize(
+    ("narration", "affected"),
+    [
+        # Neither of the two full cards is one of the three sampled scenes.
+        (
+            "Bắt đầu đo. Ta ghi màu và đo độ ẩm ở nơi có lớp không "
+            "khí này rồi so sánh với số đo ban đầu. Ghi giờ. Đọc số. Đổi chỗ. Đo lại. So sánh.",
+            "scene-002 through scene-003",
+        ),
+        # Each adjacent pair fits on its own, but keeping both units would join three cards.
+        (
+            "Ta sẽ đo xem lớp không khí đó có chạm vào mặt ngoài vỏ hộp hay chưa.",
+            "scene-001 through scene-003",
+        ),
+        # Within the total budget, but neither side of the protected unit is a legal cut.
+        ("Ta đang đo xem lớp không khí ở đó có ôm mặt ngoài ly?", "scene-001 through scene-003"),
+    ],
+)
+def test_short_blocks_oversized_protected_cards_before_style(
+    channel, short_video, tmp_path, monkeypatch, narration, affected
+):
+    runner, adapter, video, _ = seed_recording(
+        channel, *short_video, tmp_path, monkeypatch, f"{narration} [C1]"
+    )
+    add_take(video, tmp_path, seconds=14)
+    stub_whisper(tmp_path, monkeypatch, narration)
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 1, result.output
+    assert f"{affected}: caption cannot fit" in result.output
+    assert not (video / "artifacts/plan").exists()
+    assert not (video / "artifacts/style").exists()
+    assert not any(stage == "illustrate" for stage, _ in adapter.calls)
+
+
+@pytest.mark.parametrize("air", ["khí", "khi\u0301"], ids=["nfc", "decomposed-i"])
+def test_short_keeps_a_chain_that_fits_without_rewriting_source(
+    channel, short_video, tmp_path, monkeypatch, air
+):
+    narration = f"Ta sẽ đo xem lớp không {air} ở đó có ôm mặt ngoài ly?"
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path)
+    stub_whisper(tmp_path, monkeypatch, narration)
+    result = runner.invoke(main, ["tick", video.name])
+    assert "Waiting for gate 'style'" in result.output
+    plan = video / "artifacts/plan"
+    assert (plan / "captions.srt").read_bytes() == (
+        "1\n00:00:00,000 --> 00:00:01,780\nTa sẽ đo xem lớp không\n\n"
+        f"2\n00:00:01,800 --> 00:00:03,580\n{air} ở đó có ôm mặt\n\n"
+        "3\n00:00:03,600 --> 00:00:04,180\nngoài ly?\n"
+    ).encode()
+    cards = json.loads((plan / "scenes.json").read_bytes())
+    assert [scene["data"]["caption"] for scene in cards] == [
+        f"Ta sẽ đo xem lớp không {air}\nở đó có ôm mặt ngoài ly?"
+    ] * 3
+    style = video / "artifacts/style"
+    storyboard = (style / "storyboard.md").read_text()
+    assert re.findall(r"Caption frames: (.*)", storyboard) == ["0–54", "54–108", "108–126"]
+    hook = (style / "hook.svg").read_text()
+    assert f"Ta sẽ đo xem lớp không {air}</text>" in hook
+    if sys.platform != "darwin":
+        assert 'font-size="49"' in hook
+
+
+def test_short_preserves_caption_phrases(channel, short_video, tmp_path, monkeypatch):
+    narration = (
+        "Ánh sáng chiếu mặt ngoài vỏ hộp nhựa. "
+        "Ta soi qua lớp vải và nhìn rõ màu ở sát mặt ngoài, "
+        "rồi so sánh hai tấm vải dưới ánh đèn trong phòng. "
+        "Đo nhiệt độ không khí quanh hộp nhé."
+    )
+    runner, _, video, _ = seed_recording(channel, *short_video, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path, seconds=14)
+    stub_whisper(tmp_path, monkeypatch, narration)
+    result = runner.invoke(main, ["tick", video.name])
+    assert "Waiting for gate 'style'" in result.output
+    plan = video / "artifacts/plan"
+    cues = (plan / "captions.srt").read_text().strip().split("\n\n")
+    assert caption_text(cues) == narration
+    assert cues[2] == "3\n00:00:06,000 --> 00:00:06,280\nngoài,"
+    cards = [scene["data"]["caption"] for scene in json.loads((plan / "scenes.json").read_bytes())]
+    assert "mặt ngoài" in cards[0]
+    assert "mặt ngoài," in cards[1]
+    assert "ngoài," not in cards
+    assert "không khí" in cards[-1]
+
+
 def test_short_plan_needs_timing_anchors_and_preserves_approved_words(recorded_short, tmp_path, monkeypatch):
     runner, _, video, _ = recorded_short
     take = add_take(video, tmp_path)
