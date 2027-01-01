@@ -8,6 +8,7 @@ from click.testing import CliRunner
 from reel import video as video_module
 from reel.agents import AGENT_ADAPTERS
 from reel.cli import main
+from reel.stage_environment import CommandCleanupError
 
 SCENES = "- {id: intro, data: {text: intro}}\n- {id: end, data: {text: end}}\n"
 
@@ -121,6 +122,19 @@ def media_scenes(channel, tmp_path, monkeypatch):
 
 def tick(*args):
     return CliRunner().invoke(main, ["tick", "rain", *args])
+
+
+def test_agent_cleanup_failure_identifies_the_item(agent_scenes):
+    _, _, adapter = agent_scenes
+
+    def stalled(video, run):
+        raise CommandCleanupError("could not confirm group shutdown")
+
+    adapter.tamper = stalled
+    result = tick()
+    assert result.exit_code == 1
+    assert "draft[intro]" in result.output
+    assert "could not confirm group shutdown" in result.output
 
 
 def test_agent_stage_gets_its_item_and_collections_in_the_prompt(agent_scenes):

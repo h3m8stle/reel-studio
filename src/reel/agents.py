@@ -1,21 +1,22 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from json import JSONDecodeError, dumps, loads
-from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, environ, fdopen, fstat, killpg
+from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, close, environ, fdopen, fstat
 from os import open as open_fd
 from pathlib import Path
-from signal import SIGINT, SIGKILL
 from stat import S_ISREG
-from subprocess import DEVNULL, PIPE, STDOUT, CompletedProcess, Popen, TimeoutExpired, run
+from subprocess import DEVNULL, STDOUT, CompletedProcess, TimeoutExpired
+from tempfile import TemporaryFile
 from typing import Protocol, TextIO
 
 from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
 from reel.fingerprint import VideoParam
 from reel.integrity import ArtifactCopy, FileCopy
 from reel.pipeline import BLOCKED_FILENAME, REVIEW_FILENAME, AgentStage
-from reel.stage_environment import IN_STAGE_ENV
+from reel.stage_environment import IN_STAGE_ENV, CommandCleanupError, run_command_process
 
 BLOCKED_LIMIT = 4096
+LOGIN_TIMEOUT_SECONDS = 10
 # How long one agent run may take before it is killed and counted as a failed
 # attempt (ADR-0017). A module constant: a channel setting would change the
 # channel file format, which needs the owner's approval.
@@ -40,38 +41,29 @@ def run_agent_process(
     *,
     stderr: int = STDOUT,
 ) -> int:
-    """Run an agent CLI with a time limit and return its exit status.
-
-    The agent runs in its own process group so that a timeout kills every
-    process it started; a leftover child would otherwise keep the video lock.
-    An interrupt is passed on to the whole group, as the terminal would.
-    """
+    """Supervise the agent group without blocking on a slow stdin reader."""
     try:
         prompt_bytes = prompt.encode("utf-8")
     except UnicodeEncodeError as error:
         raise ReelError("Agent prompt must be UTF-8.") from error
     log.flush()
-    process = Popen(
-        command,
-        cwd=work,
-        env=env,
-        stdin=PIPE,
-        stdout=log,
-        stderr=stderr,
-        pass_fds=(lock_fd,),
-        start_new_session=True,
-        shell=False,
-    )
-    try:
-        process.communicate(prompt_bytes, timeout=AGENT_TIMEOUT_SECONDS)
-    except TimeoutExpired as error:
-        killpg(process.pid, SIGKILL)
-        process.wait()
-        raise AgentTimeoutError(f"Agent run timed out after {AGENT_TIMEOUT_SECONDS} seconds.") from error
-    except KeyboardInterrupt:
-        killpg(process.pid, SIGINT)
-        raise
-    return process.returncode
+    with TemporaryFile() as source:
+        source.write(prompt_bytes)
+        source.seek(0)
+        try:
+            return run_command_process(
+                command,
+                cwd=work,
+                env=env,
+                log=log,
+                lock_fd=lock_fd,
+                timeout=AGENT_TIMEOUT_SECONDS,
+                scratch=work.parent,
+                stdin=source.fileno(),
+                stderr=stderr,
+            )
+        except TimeoutExpired as error:
+            raise AgentTimeoutError(f"Agent run timed out after {AGENT_TIMEOUT_SECONDS} seconds.") from error
 
 
 class AgentAdapter(Protocol):
@@ -88,22 +80,25 @@ class AgentAdapter(Protocol):
 
 
 def login_status(
-    name: str, command: list[str], work: Path, env: dict[str, str], *, install: str, retry: str
+    name: str, command: list[str], work: Path, env: dict[str, str], lock_fd: int, *, install: str, retry: str
 ) -> CompletedProcess[str]:
     try:
-        return run(
-            command,
-            cwd=work,
-            env=env,
-            stdin=DEVNULL,
-            stdout=PIPE,
-            stderr=STDOUT,
-            text=True,
-            errors="replace",
-            timeout=10,
-            check=False,
-            shell=False,
-        )
+        with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
+            status = run_command_process(
+                command,
+                cwd=work,
+                env=env,
+                log=output,
+                lock_fd=lock_fd,
+                timeout=LOGIN_TIMEOUT_SECONDS,
+                scratch=work.parent,
+                login=True,
+            )
+            output.seek(0)
+            return CompletedProcess(command, status, output.read())
+    except CommandCleanupError:
+        # Uncertain ownership must retain scratch and the inherited lock.
+        raise
     except FileNotFoundError as error:
         raise StagePrerequisiteError(f"{name} CLI is unavailable. {install}") from error
     except OSError as error:
@@ -134,6 +129,7 @@ class CodexAdapter:
             [*codex, "login", "status"],
             work,
             env,
+            lock_fd,
             install="Install codex and run codex login.",
             retry="Run codex login status.",
         )
@@ -192,6 +188,7 @@ class ClaudeAdapter:
             [*claude, "auth", "status", "--json"],
             work,
             env,
+            lock_fd,
             install="Install claude and run claude auth login --claudeai.",
             retry="Run claude auth status.",
         )
@@ -248,6 +245,7 @@ class AntigravityAdapter:
             [*agy, "login", "--status"],
             work,
             env,
+            lock_fd,
             install="Install agy and run agy login.",
             retry="Run agy login --status.",
         )

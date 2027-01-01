@@ -69,6 +69,17 @@ def agent_pack(channel):
     return pack
 
 
+def test_long_agent_stage_id_fits_staging(tmp_path, agent_pack, fake_adapter):
+    declaration = agent_pack / "pack.yaml"
+    stage_id = "a" * 241
+    declaration.write_text(declaration.read_text().replace("id: write", f"id: {stage_id}"))
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert (agent_pack.parents[1] / "videos/rain/artifacts" / stage_id / "script.md").is_file()
+
+
 @pytest.fixture
 def fake_adapter(monkeypatch):
     adapter = FakeAdapter()
@@ -496,9 +507,20 @@ def test_g1_snapshot_reader_rejects_revision_with_path_components(channel):
         read_approved_positioning(channel, "../positioning")
 
 
-@pytest.mark.parametrize("login", ["chatgpt", "api-key", "permission-error"])
+@pytest.mark.parametrize(
+    "login",
+    [
+        "chatgpt",
+        "api-key",
+        "permission-error",
+        *[
+            pytest.param(case, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs"))
+            for case in ("hidepid", "missing-stat", "no-close-range")
+        ],
+    ],
+)
 def test_codex_adapter_requires_chatgpt_and_guards_subprocess(
-    channel, tmp_path, agent_pack, monkeypatch, login
+    channel, tmp_path, agent_pack, monkeypatch, login, private_fd_table_available
 ):
     runner = CliRunner()
     set_max_retries(channel, 0)
@@ -542,17 +564,51 @@ Path("script.md").write_text("Codex adapter wrote this.\\n")
     monkeypatch.setenv("CODEX_API_KEY", "test-only")
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
     monkeypatch.setenv("REEL_TEST_CHATGPT_LOGIN", "no" if login == "api-key" else "yes")
+    restricted = login in {"hidepid", "missing-stat", "no-close-range"}
+    if restricted:
+        from reel import agents, stage_environment
+
+        monkeypatch.setattr(agents, "LOGIN_TIMEOUT_SECONDS", 2)
+        if login == "no-close-range":
+            setup = "stage_environment.CDLL = lambda name: object()\n"
+            monkeypatch.setattr(stage_environment, "CDLL", lambda name: object())
+        else:
+            # Restrict the isolated observer itself, not just the CLI's view.
+            fault = f"""
+import os
+from pathlib import Path
+Path({str(tmp_path / "observer-ran")!r}).touch()
+original_open = os.open
+def restricted_open(path, flags, *args, **kwargs):
+    if {login!r} == "hidepid" and path == "mountinfo":
+        raise PermissionError("restricted procfs")
+    if {login!r} == "missing-stat" and path == "stat" and os.readlink(
+        f"/proc/self/fd/{{kwargs['dir_fd']}}"
+    ) == "/proc":
+        raise FileNotFoundError("no global counters")
+    return original_open(path, flags, *args, **kwargs)
+os.open = restricted_open
+"""
+            anchor = "from reel import stage_environment\n"
+            worker = stage_environment._GENERATION_WORKER.replace(anchor, anchor + fault)
+            monkeypatch.setattr(stage_environment, "_GENERATION_WORKER", worker)
+            setup = f"stage_environment._GENERATION_WORKER = {worker!r}\n"
+        anchor = "from reel import stage_environment\n"
+        supervisor = stage_environment._SUPERVISOR_WORKER.replace(anchor, anchor + setup)
+        monkeypatch.setattr(stage_environment, "_SUPERVISOR_WORKER", supervisor)
 
     def deny_launch(*args, **kwargs):
         raise PermissionError("test permission failure")
 
     with monkeypatch.context() as patch:
         if login == "permission-error":
-            patch.setattr("reel.agents.run", deny_launch)
+            patch.setattr("reel.agents.run_command_process", deny_launch)
         result = runner.invoke(main, ["tick", "rain"])
     official = storage / "rain/artifacts/write/script.md"
-    if login == "chatgpt":
+    if login == "chatgpt" or restricted:
         assert result.exit_code == 0, result.output
+        if login in {"hidepid", "missing-stat"} and private_fd_table_available:
+            assert (tmp_path / "observer-ran").exists()
         assert official.read_text() == "Codex adapter wrote this.\n"
     else:
         assert result.exit_code == 1, result.output
