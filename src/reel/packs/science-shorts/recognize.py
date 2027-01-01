@@ -22,6 +22,9 @@ FILES = {
 }
 
 RATE = 16_000
+FRAME = RATE // 50  # Match Whisper's 20 ms timestamp grid.
+CONTEXT = 5 * RATE // 2
+type WordEvidence = tuple[str, int, int, float]
 
 if TYPE_CHECKING:
     # The optional runtime is not installed in Reel's environment.
@@ -64,39 +67,74 @@ class UnverifiableSegmentError(ValueError):
     """The model's word evidence did not account for the segment text."""
 
 
-def _pause_cuts(audio: Samples) -> list[int]:
-    """Cut near a five-second grid, only in the middle of a pause."""
+def _window_plan(audio: Samples) -> tuple[list[int], list[tuple[int, int]]]:
+    """Return contiguous window boundaries and isolated activity beside their cuts."""
+    targets = range(5 * RATE, len(audio) - CONTEXT, 5 * RATE)
+    if not targets:
+        return [0, len(audio)], []
+
+    samples = iter(audio)
+    quiet_energy = FRAME * 10 ** (-50 / 10)
+    quiet_peak = 10 ** (-42 / 10)
+    # Frame ranges of quiet runs, with cumulative active frames at their start.
+    pauses: list[tuple[int, int, int]] = []
+    quiet_start = active = 0
+    frames = len(audio) // FRAME
+    for index in range(frames):
+        energy = peak = 0.0
+        for sample in islice(samples, FRAME):
+            power = float(sample) ** 2
+            energy += power
+            if power > peak:
+                peak = power
+        if energy > quiet_energy or peak > quiet_peak:
+            if index - quiet_start >= 4:
+                pauses.append((quiet_start, index, active))
+            quiet_start = index + 1
+            active += 1
+    if frames - quiet_start >= 4:
+        pauses.append((quiet_start, frames, active))
+
     cuts = [0]
-    targets = range(5 * RATE, len(audio) - RATE * 5 // 2, 5 * RATE)
-    if targets:
-        frame = RATE // 50  # 20 ms
-        quiet_energy = frame * 10 ** (-35 / 10)
-        samples = iter(audio)
-        pauses: list[int] = []
-        start = 0
-        end = 0
-        for end in range(frame, len(audio) + 1, frame):
-            if sum(float(sample) ** 2 for sample in islice(samples, frame)) > quiet_energy:
-                if end - frame - start >= 5 * frame:
-                    pauses.append((start + end - frame) // 2)
-                start = end
-        if end - start >= 5 * frame:
-            pauses.append((start + end) // 2)
-        for target in targets:
-            cut = min(
-                (p for p in pauses if p > cuts[-1] and abs(p - target) <= RATE * 5 // 2),
-                key=lambda p: abs(p - target),
-                default=None,
-            )
-            if cut is not None:
-                cuts.append(cut)
+    islands: list[tuple[int, int]] = []
+    active_at_cut = 0
+    candidates = [
+        ((start + end) // 2 * FRAME, i, before)
+        for i, (start, end, before) in enumerate(pauses)
+        if end - start >= 9  # At least 180 ms undisturbed.
+    ]
+    for target in targets:
+        selected = min(
+            (
+                (cut, i, before)
+                for cut, i, before in candidates
+                if cut - cuts[-1] >= CONTEXT
+                and len(audio) - cut >= CONTEXT
+                and abs(cut - target) <= CONTEXT
+                # Require 300 ms of activity on each side, not edge silence.
+                and before - active_at_cut >= 15
+                and active - before >= 15
+            ),
+            key=lambda entry: abs(entry[0] - target),
+            default=None,
+        )
+        if selected is None:
+            continue
+        cut, i, active_at_cut = selected
+        cuts.append(cut)
+        start, end, _ = pauses[i]
+        # A brief island between two quiet runs might itself be a soft word.
+        if i > 0 and 8 <= start - pauses[i - 1][1] <= 25:
+            islands.append((pauses[i - 1][1] * 20, start * 20))
+        if i + 1 < len(pauses) and 8 <= pauses[i + 1][0] - end <= 25:
+            islands.append((end * 20, pauses[i + 1][0] * 20))
     cuts.append(len(audio))
-    return cuts
+    return cuts, islands
 
 
 def _words(
-    model: WhisperModel, audio: BinaryIO | Samples, offset: float
-) -> Iterator[tuple[str, int, int, float]]:
+    model: WhisperModel, audio: BinaryIO | Samples, offset: float, *, window_seconds: float | None = None
+) -> Iterator[WordEvidence]:
     segments, _ = model.transcribe(
         audio,
         language="vi",
@@ -114,18 +152,66 @@ def _words(
             raise UnverifiableSegmentError(
                 f"Unverifiable Whisper segment {segment.id} at {offset + segment.start:.3f}s."
             )
-        yield from (
-            (
+        for word in words:
+            if window_seconds is not None and not 0 <= word.start < word.end <= window_seconds:
+                raise UnverifiableSegmentError(
+                    f"Whisper word {word.word.strip()!r} has times outside its window at {offset:.3f}s."
+                )
+            yield (
                 word.word.strip(),
                 round((offset + word.start) * 1000),
                 round((offset + word.end) * 1000),
                 word.probability,
             )
-            for word in words
-        )
+
+
+def _require_native_evidence(native: Iterator[WordEvidence], windowed: list[WordEvidence]) -> None:
+    """Unsplit words must survive in order and overlap their windowed counterparts."""
+    cursor = previous_end = 0
+    for index, (text, start, end, probability) in enumerate(native, 1):
+        if not (previous_end <= start < end and 0.50 <= probability <= 1):
+            raise UnverifiableSegmentError(
+                f"Uncertain whole-audio word {index}: {text!r} at {start / 1000:.3f}s."
+            )
+        previous_end = end
+        key = text.rstrip(".,?!:;…").lower()
+        while cursor < len(windowed) and windowed[cursor][1] < end:
+            candidate, _, right, _ = windowed[cursor]
+            cursor += 1
+            if right > start and key == candidate.rstrip(".,?!:;…").lower():
+                break
+        else:
+            raise UnverifiableSegmentError(
+                f"Windowed recognition did not retain whole-audio word {index}: "
+                f"{text!r} at {start / 1000:.3f}s."
+            )
+    if not cursor:
+        raise UnverifiableSegmentError("No whole-audio word evidence to corroborate Short recognition.")
+
+
+def _short_words(model: WhisperModel, audio: Samples) -> list[WordEvidence]:
+    cuts, islands = _window_plan(audio)
+    if len(cuts) == 2:
+        return list(_words(model, audio, 0.0))
+    # Nonoverlapping slices cover the entire audio. Use all their words, never
+    # splice in the whole-audio decode or consult the approved script.
+    rows = [
+        row
+        for begin, end in pairwise(cuts)
+        for row in _words(model, audio[begin:end], begin / RATE, window_seconds=(end - begin) / RATE)
+    ]
+    for start, end in islands:
+        midpoint = (start + end) // 2
+        if not any(left <= midpoint < right for _, left, right, _ in rows):
+            raise UnverifiableSegmentError(f"Unaccounted audio at {start / 1000:.3f}s beside a Short pause.")
+    _require_native_evidence(_words(model, audio, 0.0), rows)
+    return rows
 
 
 def _recognize() -> int:
+    args = sys.argv[1:]
+    if args not in ([], ["--check"], ["--short"]):
+        raise ValueError(f"Unknown recognizer arguments {args!r}; expected --check, --short, or no flags.")
     os.environ["HF_HUB_OFFLINE"] = "1"
     root = Path(os.environ.get("REEL_WHISPER_HOME", ""))
     if not root.is_absolute():
@@ -147,26 +233,18 @@ def _recognize() -> int:
 
     if version("faster-whisper") != "1.2.1" or version("av") != "16.1.0":
         raise ValueError("Prepare faster-whisper==1.2.1 with av==16.1.0 in the pack runtime.")
-    if sys.argv[1:] == ["--check"]:
+    if args == ["--check"]:
         print(f"Verified Turbo checkpoint {REVISION} and runtime versions.")
         return 0
     if not TYPE_CHECKING:
         from faster_whisper import WhisperModel
 
     model = WhisperModel(str(checkpoint), device="cpu", compute_type="int8", local_files_only=True)
-    if sys.argv[1:] == ["--short"]:
+    if args == ["--short"]:
         if not TYPE_CHECKING:
             from faster_whisper.audio import decode_audio
 
-        audio = decode_audio(sys.stdin.buffer, sampling_rate=RATE)
-        cuts = _pause_cuts(audio)
-        # Feed every sample to the model exactly once; keep all words, in window
-        # order, with times rebased to the presentation. Never consult G2 here.
-        rows = [
-            row
-            for begin, end in pairwise(cuts)
-            for row in _words(model, audio if len(cuts) == 2 else audio[begin:end], begin / RATE)
-        ]
+        rows = _short_words(model, decode_audio(sys.stdin.buffer, sampling_rate=RATE))
     else:
         rows = list(_words(model, sys.stdin.buffer, 0.0))
     print(json.dumps(rows, allow_nan=False))
