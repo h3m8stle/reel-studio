@@ -553,6 +553,13 @@ def _review_blocks(status: BoundaryStatus) -> bool:
     return status in {"pending", "held"}
 
 
+def _boundary_review_notice(root: Path, state: VideoState) -> str | None:
+    review = _active_boundary_review(root)
+    if review is not None and _review_blocks(status := _review_status(review, state)):
+        return f"G1 boundary review {review.id}: {status}. Run reel g1 review."
+    return None
+
+
 def _require_boundary_clear(root: Path, name: str, state: VideoState) -> None:
     review = _active_boundary_review(root)
     if review is not None and _review_blocks(_review_status(review, state)):
@@ -1294,6 +1301,7 @@ class VideoStatus:
     # A tick was changing the state, so only recorded progress is shown and no gates.
     deferred: bool = False
     g1_revision: G1Revision | None = None
+    boundary_review_notice: str | None = None
 
 
 def stage_input_paths(video: Path, pipeline: ResolvedPipeline) -> dict[str, Path]:
@@ -2098,13 +2106,12 @@ def deferred_status(state: VideoState) -> VideoStatus:
 STATUS_ATTEMPTS = 3
 
 
-def video_status(root: Path, name: str) -> VideoStatus:
-    video = find_video(root, name)
+def _inspect_video_status(root: Path, video: Path) -> tuple[VideoStatus, VideoState]:
     for _ in range(STATUS_ATTEMPTS):
         identity = state_identity(video)
         state = VideoState.load(video)
         if state.schema_version == 2 and tick_active(video):
-            return deferred_status(state)
+            return deferred_status(state), state
         try:
             with shared_packs_lock(root):
                 settings = VideoSettings.read(video / "video.yaml")
@@ -2113,9 +2120,9 @@ def video_status(root: Path, name: str) -> VideoStatus:
         except (ReelError, OSError) as error:
             status = VideoStatus(recorded_reports(state), error=str(error), g1_revision=state.g1_revision)
         if state.schema_version != 2:
-            return status
+            return status, state
         if tick_active(video):
-            return deferred_status(VideoState.load(video))
+            break
         if identity != state_identity(video):
             # Another command saved the state while it was inspected; look again.
             continue
@@ -2132,12 +2139,19 @@ def video_status(root: Path, name: str) -> VideoStatus:
             status.stages[stage] = StageReport(
                 "blocked", f"{detail.rstrip('.')}. {interrupted}" if detail else interrupted
             )
-        return status
-    return deferred_status(VideoState.load(video))
+        return status, state
+    state = VideoState.load(video)
+    return deferred_status(state), state
+
+
+def video_status(root: Path, name: str) -> VideoStatus:
+    status, state = _inspect_video_status(root, find_video(root, name))
+    notice = _boundary_review_notice(root, state)
+    return replace(status, boundary_review_notice=notice) if notice is not None else status
 
 
 def show_gate(root: Path, name: str, gate: str | None) -> GateReview:
-    status = video_status(root, name)
+    status, _ = _inspect_video_status(root, find_video(root, name))
     if status.deferred:
         raise ReelError(f"Video {name!r} is being ticked; run reel gate show again when the tick ends.")
     if status.error:
@@ -2448,6 +2462,8 @@ def tick_video(
             for gate in retired_rejections:
                 gate.rejection_pending = False
             state.save(video)
+        if notice := _boundary_review_notice(root, state):
+            warn(notice)
         return run_pipeline(
             root,
             video,
