@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import sysconfig
 import wave
 from hashlib import sha256
@@ -55,7 +56,9 @@ def runtime(tmp_path: Path) -> tuple[Path, Path]:
     venv = tmp_path / "runtime"
     EnvBuilder().create(venv)
     site = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": str(venv)}))
-    (site / "faster_whisper.py").write_text(RUNTIME)
+    whisper = site / "faster_whisper"
+    whisper.mkdir()
+    (whisper / "__init__.py").write_text(RUNTIME)
     for name, version in [("faster_whisper", "1.2.1"), ("av", "16.1.0")]:
         info = site / f"{name}-{version}.dist-info"
         info.mkdir()
@@ -77,6 +80,70 @@ def recognize(pack: Path, sample: int) -> CompletedProcess[bytes]:
         shell=False,
         timeout=5,
     )
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg required")
+def test_short_final_recovers_a_foreign_word_in_a_separate_audio_window(
+    runtime: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real check must see both decoded phrases in absolute playback order."""
+    monkeypatch.syspath_prepend(str(PACK))
+    pack, site = runtime
+    check = shutil.copyfile(PACK / "final_speech.py", pack / "final_speech.py")
+    verify_final = run_path(str(check))["verify_final"]
+    whisper = site / "faster_whisper"
+    (whisper / "audio.py").write_text(
+        """\
+from array import array
+from subprocess import run
+
+def decode_audio(audio, *, sampling_rate):
+    pcm = run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-ac', '1', '-ar', str(sampling_rate),
+               '-f', 'f32le', 'pipe:1'], input=audio.read(), capture_output=True, check=True).stdout
+    return array('f', pcm)
+"""
+    )
+    with (whisper / "__init__.py").open("a") as stub:
+        stub.write(
+            """\
+
+from .audio import decode_audio
+
+class WhisperModel:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def transcribe(self, audio, **kwargs):
+        if hasattr(audio, 'read'):
+            audio = decode_audio(audio, sampling_rate=16000)
+        # Over long context the model loses the second phrase. In short context
+        # infer its word from the actual post-AAC signal, not the expected text.
+        audible = next(i for i, sample in enumerate(audio) if abs(sample) >= 0.05)
+        second = audio[audible:audible+16000]
+        hz = sum(a < 0 <= b for a, b in zip(second, second[1:]))
+        word = SimpleNamespace(word=' rain' if hz > 660 else ' mưa',
+                               start=audible/16000, end=(audible+16000)/16000, probability=0.9)
+        return iter([SimpleNamespace(id=1, start=word.start, words=[word], text=word.word)]), None
+"""
+        )
+    monkeypatch.setenv("REEL_WHISPER_HOME", str(pack))
+    monkeypatch.setenv("REEL_STAGING", str(tmp_path))
+    script = tmp_path / "script.md"
+    script.write_text("## Narration\nmưa (rain). [C1]\n\n## Sources\n- [C1] Synthetic fixture.\n")
+    final = tmp_path / "final.mp4"
+    run(
+        [
+            *"ffmpeg -v error -f lavfi -i color=s=32x32:r=30:d=8.5 -f lavfi -i".split(),
+            "aevalsrc=0.25*(between(t\\,0.5\\,4.3)*sin(2*PI*440*t)"
+            "+between(t\\,5.5\\,8)*sin(2*PI*880*t)):s=48000:d=8.5",
+            *"-af loudnorm=I=-12:TP=-2 -ar 48000 -c:v mpeg4 -c:a aac".split(),
+            str(final),
+        ],
+        check=True,
+        shell=False,
+    )
+
+    verify_final(final, script)
 
 
 def test_offline_runner_forwards_uncertain_and_boundary_probabilities(runtime: tuple[Path, Path]) -> None:
