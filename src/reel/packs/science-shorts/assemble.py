@@ -100,7 +100,9 @@ def assemble(profile: VideoFormat) -> None:
         )
         verify_frames(directory, frames, profile)
         final = directory / "final.mp4"
-        verify_final(final, Path(inputs["script"]), max_seconds=profile.decoder_seconds)
+        verify_final(
+            final, Path(inputs["script"]), max_seconds=profile.decoder_seconds, short=profile.name == "Short"
+        )
         final.replace(staging / "final.mp4")
 
 

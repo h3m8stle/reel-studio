@@ -150,14 +150,14 @@ def verify_words(script: str, raw: str, duration_ms: int) -> list[Heard]:
     return cues
 
 
-def recognize(wav: Path) -> str:
+def recognize(wav: Path, *, short: bool) -> str:
     root = Path(os.environ.get("REEL_WHISPER_HOME", ""))
     python = root / "runtime/bin/python"
     if not root.is_absolute() or not python.is_file():
         raise RuntimeError("Set REEL_WHISPER_HOME to the pinned local Whisper installation.")
     with wav.open("rb") as audio:
         result = run(
-            [str(python), "-I", "-B", "--", "recognize.py"],
+            [str(python), "-I", "-B", "--", "recognize.py", *(["--short"] if short else [])],
             cwd=Path(__file__).parent,
             shell=False,
             stdin=audio,
@@ -231,6 +231,7 @@ def verify_final(
     script: Path,
     *,
     max_seconds: int = VideoFormat.decoder_seconds,
+    short: bool = True,
     evidence: tuple[Path, Path] | None = None,
     assembly: tuple[Path, Path] | None = None,
 ) -> None:
@@ -240,7 +241,7 @@ def verify_final(
         # The maker's staged final is checked before promotion; recheck picture
         # coverage in case the official final changed before evidence extraction.
         duration_ms = decode_final(private, wav, max_seconds=max_seconds, check_picture=evidence is not None)
-        cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav), duration_ms)
+        cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav, short=short), duration_ms)
         if evidence is not None:
             from reel.video_evidence import SceneSpan, extract_evidence
 
@@ -273,6 +274,7 @@ if __name__ == "__main__":
             Path(inputs[profile.final_key]),
             Path(inputs["script"]),
             max_seconds=profile.decoder_seconds,
+            short=profile.name == "Short",
             evidence=(Path(inputs["subtitles"]), Path(os.environ["REEL_STAGING"], "evidence")),
             assembly=(Path(inputs["timing"]), Path(json.loads(os.environ["REEL_COLLECTIONS"])["clip"]))
             if "timing" in inputs
