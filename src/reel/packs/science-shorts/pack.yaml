@@ -48,8 +48,9 @@ pipelines:
       - &short-plan
         id: plan
         executor: command
-        command: [python3, -B, plan.py]
-        uses: [plan.py, transcribe.py, script_text.py, voice.py, video_format.py]
+        command: [python3, -B, short_captions.py]
+        uses: [plan.py, short_captions.py, science_shorts_runtime_identity.py, scene_plan.py, transcribe.py,
+               script_text.py, voice.py, video_format.py]
         needs: [script, voice]
         params: [recording_sha256]
         produces:
@@ -73,7 +74,9 @@ pipelines:
         id: style
         executor: command
         command: [python3, -B, storyboard.py, style]
-        uses: [storyboard.py, scenes.py, style.py, scene_plan.py, voice.py, video_format.py, raster.js]
+        uses: [storyboard.py, scenes.py, style.py, scene_plan.py, short_captions.py, voice.py,
+               video_format.py, science_shorts_runtime_identity.py, raster.js, render.py, short_render.py,
+               plan.py, script_text.py]
         params: [recording_sha256, art_direction]
         needs: [art, beats, voice, subtitles, scene-list, alignment, script, storyboard-intent]
         gate: style
@@ -86,7 +89,9 @@ pipelines:
         id: prepare-scenes
         executor: command
         command: [python3, -B, storyboard.py, prepare]
-        uses: [storyboard.py, scenes.py, style.py, scene_plan.py, voice.py, video_format.py, raster.js]
+        uses: [storyboard.py, scenes.py, style.py, scene_plan.py, short_captions.py, voice.py,
+               video_format.py, science_shorts_runtime_identity.py, raster.js, render.py, short_render.py,
+               plan.py, script_text.py]
         params: [recording_sha256, art_direction]
         needs: [hook, mechanism, payoff, art, beats, voice, subtitles, scene-list,
                 alignment, script, storyboard-intent, storyboard]
@@ -118,8 +123,9 @@ pipelines:
       - &short-render
         id: render
         executor: command
-        command: [python3, -B, render.py]
-        uses: [render.py, raster.js, scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
+        command: [python3, -B, short_render.py]
+        uses: [short_render.py, render.py, raster.js, scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
+        needs: [hook, timing]
         foreach: {artifact: render-list, format: json}
         produces:
           clip: {path: clip.mp4, media: true}

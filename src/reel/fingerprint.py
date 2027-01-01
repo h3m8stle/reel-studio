@@ -73,12 +73,16 @@ def stage_fingerprint(
         dependencies[stage.prompt] = sha256(prompt.encode("utf-8")).hexdigest()
     runtime = None
     # Only run an installed probe, never channel code, during status or gate inspection.
-    if isinstance(stage, CommandStage) and "runtime_identity.py" in used_files:
-        probe = Path(__file__).parent / "packs" / pack_dir.name / "runtime_identity.py"
-        if probe.is_file():
-            runtime = _runtime_identity(pack_dir, probe, brief)
-            runtime_digest = sha256(runtime).hexdigest()
-            dependencies[probe.name] = digest_payload([dependencies[probe.name], runtime_digest])
+    if isinstance(stage, CommandStage):
+        # Pack-prefixed probes avoid module collisions between standalone Python packs.
+        for name in ("runtime_identity.py", f"{pack_dir.name.replace('-', '_')}_runtime_identity.py"):
+            if name not in used_files:
+                continue
+            probe = Path(__file__).parent / "packs" / pack_dir.name / name
+            if probe.is_file():
+                runtime = _runtime_identity(pack_dir, probe, brief)
+                dependencies[name] = digest_payload([dependencies[name], sha256(runtime).hexdigest()])
+                break
 
     # Distinguish an artifact directory from a file containing its hash inventory.
     artifacts = {}

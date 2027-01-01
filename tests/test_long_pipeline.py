@@ -16,6 +16,7 @@ from test_short_scenes import (
     assert_invalid_plan_blocks_style,
     assert_rendered_style_captions,
     decode,
+    install_changed_captions,
     invoke,
 )
 from test_video_review import defect
@@ -214,6 +215,25 @@ def mock_long_raster(tmp_path, monkeypatch):
         )
         raster.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+
+def test_long_stays_current_across_short_caption_updates(long_video, tmp_path, monkeypatch):
+    video, _ = long_video
+    pin_test_recording(video, tmp_path, 180)
+    speech_runtime(tmp_path, monkeypatch)
+    mock_long_raster(tmp_path, monkeypatch)
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    before = invoke("status", video.name)
+    install_changed_captions(tmp_path, monkeypatch)
+    for name in (
+        "short_captions.py",
+        "science_shorts_runtime_identity.py",
+        "short_render.py",
+        "storyboard.py",
+    ):
+        with (video.parents[1] / "packs/science-shorts" / name).open("a") as script:
+            script.write("\n# New Short implementation\n")
+    assert invoke("status", video.name) == before
 
 
 def test_long_invalid_plan_blocks_style(long_video, tmp_path, monkeypatch):

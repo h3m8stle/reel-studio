@@ -207,6 +207,18 @@ Under `videos/cold-glass/artifacts/`:
   `0.5 mL` as `không phẩy năm mi li lít`. Check the recording and transcript
   if the planner cannot match a complete quantity in context. It does not
   convert units or guess missing values.
+- For Shorts, `plan/captions.srt` keeps the original words and cue times.
+  The cards in `plan/scenes.json` can wrap differently and stay on screen
+  across a drawing change to keep a phrase like `mặt ngoài` together.
+  Cards target 24 characters per row and allow up to 26 to keep a phrase
+  intact. Accents count the same whether composed or decomposed; the
+  original spelling stays in the export. If two rows cannot hold the required
+  whole cues, planning stops and names the affected scenes. Review the
+  phrasing and recording rather than editing the SRT to force a fit.
+  The storyboard lists absolute scene and caption frames at 30 fps, with
+  the last frame excluded. Check the full storyboard for awkward breaks
+  and the final video for pacing. If the installed caption code changes,
+  tick again to revalidate the plan and preview before rendering.
 - Check the ordered beats in `plan/scenes.json`. Codex draws three samples
   from the script and `plan/beats.json` without receiving the recording.
   Open `style/hook.svg`, `style/mechanism.svg` and `style/payoff.svg` in a

@@ -5,10 +5,14 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import chdir
+from hashlib import sha256
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from typing import TypedDict
 
-from scene_plan import unique_object
+from scene_plan import Scene, sample_scenes, timeline, unique_object
 from scenes import LIST_BYTES, compact
 from style import render
 from video_format import video_format
@@ -90,7 +94,54 @@ def _time(ms: int) -> str:
     return f"{minutes:02}:{seconds:02}.{millis:03}"
 
 
-def _storyboard(inputs: dict[str, str]) -> tuple[bytes, dict[str, Intent], str]:
+def _caption_inputs(inputs: dict[str, str], scratch: Path) -> list[Scene]:
+    from plan import timestamp
+    from short_captions import check_runtime, scene_cues, short_track
+    from short_render import renderer_recipe
+
+    from reel.captions import CaptionRevisionInputs
+
+    check_runtime()
+    raw = Path(inputs["scene-list"]).read_bytes()
+    source = Path(inputs["subtitles"]).read_bytes()
+    track = short_track(raw, source)
+    # Keep the shared scene reader's one-cue-per-drawing contract. Only this private
+    # projection spans the pauses inside a held phrase; the exported SRT is untouched.
+    cues = []
+    for index, (scene, cue) in enumerate(zip(json.loads(raw), scene_cues(track), strict=True), 1):
+        start = max(scene["data"]["start_ms"], cue.start_ms)
+        end = min(scene["data"]["end_ms"], cue.end_ms)
+        interval = f"{timestamp(start)} --> {timestamp(end)}"
+        cues.append(f"{index}\n{interval}\n" + "\n".join(cue.lines) + "\n")
+    visual = "\n".join(cues).encode()
+    items = timeline(raw, visual)
+    timing = compact(items)
+    canvas = video_format([]).layout
+    raster = Path("raster.js").read_bytes()
+    recipe = renderer_recipe(canvas, raster, Path("render.py").read_bytes())
+    (scratch / "raster.js").write_bytes(raster)
+    revision = CaptionRevisionInputs(
+        layout=sha256(compact(canvas) + timing).hexdigest(),
+        speech=json.loads(os.environ["REEL_PARAMS"])["recording_sha256"],
+        renderer=sha256(recipe).hexdigest(),
+    )
+    presentation = track.present("stable", inputs=revision)
+    # style.py hashes these same snapshots into every SVG on both passes.
+    for name, content in {
+        "scene-list": raw,
+        "source-subtitles": source,
+        "subtitles": visual,
+        "caption-timing": timing,
+        "caption-recipe": presentation.revision.encode(),
+        "renderer-recipe": recipe,
+    }.items():
+        path = scratch / name
+        path.write_bytes(content)
+        inputs[name] = str(path)
+    return items
+
+
+def _storyboard(inputs: dict[str, str], items: list[Scene]) -> tuple[bytes, dict[str, Intent], str]:
     plan = json.loads(Path(inputs["scene-list"]).read_bytes(), object_pairs_hook=unique_object)
     intents = _read_intent(Path(inputs["storyboard-intent"]))
     if intents.keys() != {scene["id"] for scene in plan}:
@@ -103,12 +154,17 @@ def _storyboard(inputs: dict[str, str]) -> tuple[bytes, dict[str, Intent], str]:
     lines = ["# Short storyboard", ""]
     if common:
         lines.extend(("General art direction:", common, ""))
-    for scene in plan:
+    lines.extend(("Frame ranges at 30 fps include the first frame and exclude the last.", ""))
+    first = 0
+    for scene, item in zip(plan, items, strict=True):
         identifier, data = scene["id"], scene["data"]
+        timing = item["data"]
         intent = intents[identifier]
         lines.extend(
             (
                 f"## {identifier} · {_time(data['start_ms'])}–{_time(data['end_ms'])}",
+                f"Scene frames: {first}–{first + timing['frames']}",
+                f"Caption frames: {first + timing['on']}–{first + timing['off']}",
                 f"Caption: {data['caption']}",
                 f"Depiction: {intent['depiction']}",
                 f"Focus: {intent['focus'] or '—'}",
@@ -116,20 +172,58 @@ def _storyboard(inputs: dict[str, str]) -> tuple[bytes, dict[str, Intent], str]:
                 "",
             )
         )
+        first += timing["frames"]
     return "\n".join(lines).encode(), intents, common
 
 
-def _prepare(inputs: dict[str, str], staging: Path) -> None:
+def _portable_sizes(items: list[Scene]) -> dict[str, int]:
+    if sys.platform == "darwin":
+        return {}  # AppKit measures the actual glyphs.
+    from short_captions import display_length
+
+    sizes = {}
+    for role, number in sample_scenes(len(items)).items():
+        lines = items[number - 1]["data"]["caption"].split("\n")
+        width = max(map(display_length, lines))
+        if width != max(map(len, lines)):
+            sizes[role] = min(68, 1280 // width)
+    return sizes
+
+
+def _sized_board(board: Path, size: int) -> bytes:
+    return re.sub(rb'font-size="\d+"', f'font-size="{size}"'.encode(), board.read_bytes())
+
+
+def _prepare(inputs: dict[str, str], staging: Path, items: list[Scene], scratch: Path) -> None:
     approved = Path(inputs.pop("storyboard"))
-    # Keep the exact same preparation and SVG reproduction as the other scene pipeline.
+    sizes = _portable_sizes(items)
+    if sizes:
+        # Compare the complete corrected preview before handing the shared preparation
+        # command its unmodified boards. Never rewrite an owner-supplied SVG.
+        samples = sample_scenes(len(items))
+        sources = {key: value for key, value in inputs.items() if key not in samples}
+        os.environ["REEL_INPUTS"] = json.dumps(sources)
+        os.environ["REEL_STAGING"] = str(scratch)
+        with chdir(scratch):
+            render(video_format([]).layout)
+        os.environ["REEL_STAGING"] = str(staging)
+        for role, size in sizes.items():
+            board = scratch / f"{role}.svg"
+            if Path(inputs[role]).read_bytes() != _sized_board(board, size):
+                raise ValueError(f"{role}.svg differs from the style samples. Review style again.")
+            inputs[role] = str(board)
+    # The shared preparation command launches style.py in its own working directory.
+    # Keep both passes beside the stamped raster, without changing the Long commands.
+    for name in ("scenes.py", "style.py", "scene_plan.py", "video_format.py", "voice.py"):
+        copyfile(name, scratch / name)
     subprocess.run(
         [sys.executable, "-B", "scenes.py", "prepare"],
-        cwd=Path.cwd(),
+        cwd=scratch,
         env={**os.environ, "REEL_INPUTS": json.dumps(inputs)},
         shell=False,
         check=True,
     )
-    preview, intents, common = _storyboard(inputs)
+    preview, intents, common = _storyboard(inputs, items)
     if approved.read_bytes() != preview:
         raise ValueError("Storyboard differs from the style preview. Regenerate it and review style again.")
     path = staging / "briefs.json"
@@ -151,13 +245,21 @@ if __name__ == "__main__":
             sys.exit(0)
         sources = json.loads(os.environ["REEL_INPUTS"])
         output = Path(os.environ["REEL_STAGING"])
-        if sys.argv[1:] == ["style"]:
-            render(video_format([]).layout)
-            (output / "storyboard.md").write_bytes(_storyboard(sources)[0])
-        elif sys.argv[1:] == ["prepare"]:
-            _prepare(sources, output)
-        else:
-            raise ValueError("Expected style or prepare.")
+        with TemporaryDirectory(dir=output) as directory:
+            scratch = Path(directory)
+            items = _caption_inputs(sources, scratch)
+            if sys.argv[1:] == ["style"]:
+                os.environ["REEL_INPUTS"] = json.dumps(sources)
+                with chdir(scratch):
+                    render(video_format([]).layout)
+                for role, size in _portable_sizes(items).items():
+                    board = output / f"{role}.svg"
+                    board.write_bytes(_sized_board(board, size))
+                (output / "storyboard.md").write_bytes(_storyboard(sources, items)[0])
+            elif sys.argv[1:] == ["prepare"]:
+                _prepare(sources, output, items, scratch)
+            else:
+                raise ValueError("Expected style or prepare.")
     except (KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.CalledProcessError) as error:
         print(f"Cannot prepare storyboard: {error}", file=sys.stderr)
         sys.exit(
