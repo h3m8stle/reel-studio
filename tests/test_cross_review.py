@@ -723,7 +723,16 @@ def test_blocking_defects_rerun_the_maker_until_the_review_is_clear(channel, tmp
 
     result = runner.invoke(main, ["tick", "rain"])
     assert result.exit_code == 0, result.output
-    assert "Waiting for gate 'script-review'" in result.output
+    assert result.stdout == "Waiting for gate 'script-review'. Run reel gate show to review it.\n"
+    assert [line for line in result.stderr.splitlines() if not line.startswith("Finished ")] == [
+        "Starting write",
+        "Starting check-script",
+        "check-script requested repair for write",
+        "Starting write",
+        "Starting check-script",
+    ]
+    assert MAKER_REASONING not in result.stderr
+    assert "Fix factual-error." not in result.stderr
     assert adapter.calls == ["maker", "reviewer", "maker", "reviewer"]
     assert "blocking defects" not in adapter.maker_prompts[0]
     rerun_prompt = adapter.maker_prompts[1]
@@ -747,6 +756,8 @@ def test_blocking_defects_rerun_the_maker_until_the_review_is_clear(channel, tmp
 
     again = runner.invoke(main, ["tick", "rain"])
     assert again.exit_code == 0, again.output
+    assert again.stdout == result.stdout
+    assert again.stderr == ""
     assert len(adapter.calls) == 4
     approved = runner.invoke(main, ["approve", "rain", "script-review", shown_revision(runner)])
     assert approved.exit_code == 0, approved.output

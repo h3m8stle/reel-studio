@@ -463,7 +463,20 @@ def test_video_review_repairs_only_targeted_scene_and_handoff_resumes(
         assert count.read_text().splitlines() == ["one", "two"]
         return
     assert tick.exit_code == 0, tick.output
-    assert "Waiting for gate 'g3'" in tick.output
+    assert tick.stdout == "Waiting for gate 'g3'. Run reel gate show to review it.\n"
+    assert [line for line in tick.stderr.splitlines() if not line.startswith("Finished ")] == [
+        "Starting scenes",
+        "Starting scene[one] 1/2",
+        "Starting scene[two] 2/2",
+        "Starting final",
+        "Starting extract",
+        "Starting check-script",
+        "check-script requested repair for scene[two]",
+        "Starting scene[two] 2/2",
+        "Starting final",
+        "Starting extract",
+        "Starting check-script",
+    ]
     assert count.read_text().splitlines() == ["one", "two", "two"]
     assert len(adapter.calls) == 2
     shown = runner.invoke(main, ["gate", "show", "rain", "g3"])

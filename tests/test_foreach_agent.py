@@ -1,6 +1,9 @@
+import io
 import json
+import re
 from pathlib import Path
 
+import click.utils
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -123,6 +126,69 @@ def tick(*args):
     return CliRunner().invoke(main, ["tick", "rain", *args])
 
 
+def test_tick_reports_stage_and_item_progress_without_changing_stdout(agent_scenes):
+    pack, _, _ = agent_scenes
+    result = tick()
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "Video 'rain' is complete.\n"
+    assert re.sub(r"\(\d+\.\d{2}s\)", "(elapsed)", result.stderr).splitlines() == [
+        "Starting write",
+        "Finished write (elapsed)",
+        "Starting draft[intro] 1/2",
+        "Finished draft[intro] 1/2 (elapsed)",
+        "Starting draft[end] 2/2",
+        "Finished draft[end] 2/2 (elapsed)",
+        "Starting assemble",
+        "Finished assemble (elapsed)",
+    ]
+
+    unchanged = tick()
+    assert unchanged.exit_code == 0, unchanged.output
+    assert unchanged.stdout == result.stdout
+    assert unchanged.stderr == ""
+
+    (pack / "scenes.yaml").write_text(SCENES.replace("text: end", "text: finale"))
+    changed = tick()
+    assert changed.exit_code == 0, changed.output
+    assert [line for line in changed.stderr.splitlines() if line.startswith("Starting ")] == [
+        "Starting write",
+        "Starting draft[end] 2/2",
+        "Starting assemble",
+    ]
+
+
+class BrokenPipe(io.StringIO):
+    def flush(self):
+        raise BrokenPipeError("lost stderr reader")
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["broken-pipe", "closed-stderr"])
+def test_tick_keeps_promoted_results_when_progress_stderr_fails(agent_scenes, monkeypatch, closed):
+    _, video, adapter = agent_scenes
+    stderr = io.StringIO() if closed else BrokenPipe()
+    if closed:
+        stderr.close()
+    writes = []
+
+    def failing_stderr():
+        writes.append(True)
+        return stderr
+
+    with monkeypatch.context() as patch:
+        patch.setattr(click.utils, "_default_text_stderr", failing_stderr)
+        result = tick()
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "Video 'rain' is complete.\n"
+    assert len(writes) == 8
+    assert (video / "artifacts/assemble/final.md").read_text() == "draft intro | draft end\n"
+
+    unchanged = tick()
+    assert unchanged.exit_code == 0, unchanged.output
+    assert unchanged.stderr == ""
+    assert [run["model"] for run in adapter.runs] == ["draft", "draft", "assemble"]
+
+
 def test_agent_stage_gets_its_item_and_collections_in_the_prompt(agent_scenes):
     _, video, adapter = agent_scenes
     result = tick()
@@ -173,6 +239,7 @@ def test_agent_foreach_run_restores_a_tampered_source_artifact(agent_scenes):
     adapter.tamper = rewrite_source
     result = tick()
     assert result.exit_code == 1
+    assert re.search(r"^Failed draft\[intro\] 1/2 \(\d+\.\d{2}s\)$", result.stderr, re.MULTILINE)
     assert "draft[intro]: failed" in result.output
     assert "changed official artifacts: artifacts/write/scenes.yaml" in result.output
     assert source.read_text() == SCENES
