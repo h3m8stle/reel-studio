@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import py_compile
@@ -78,7 +79,7 @@ def invoke(*args, success=True):
     return result.output
 
 
-def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short"):
+def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short", narration=NARRATION):
     ffmpeg(tmp_path, "-f", "lavfi", "-i", "sine=f=440:d=6:r=48000", "take.wav")
     wav = tmp_path / "take.wav"
     digest = sha256(wav.read_bytes()).hexdigest()
@@ -86,12 +87,15 @@ def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short"):
     (video / "video.yaml").write_text(
         f'pipeline: science-shorts.{pipeline}\nparams:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
     )
-    words = [[word, 105 + i * 301, 300 + i * 301] for i, word in enumerate(NARRATION.split())]
+    words = [[word, 105 + i * 301, 300 + i * 301] for i, word in enumerate(narration.split())]
     runtime = tmp_path / "runtime/bin/python"
     runtime.parent.mkdir(parents=True)
     runtime.write_text(
         f"""#!{sys.executable}
 import array, json, sys, wave
+from pathlib import Path
+if Path(__file__).with_name("plan-complete").exists() and sys.argv[-1] != 'recognize.py':
+    sys.exit("Unexpected repeat transcription")
 words = {words!r}
 if sys.argv[-1] == 'recognize.py':
     with wave.open(sys.stdin.buffer, 'rb') as stream:
@@ -218,6 +222,153 @@ def mock_short_raster(tmp_path, monkeypatch):
         )
         raster.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+
+def select_captions(video, style):
+    settings = video / "video.yaml"
+    config = yaml.safe_load(settings.read_text())
+    config["params"]["caption_style"] = style
+    settings.write_text(yaml.safe_dump(config))
+
+
+@pytest.mark.parametrize("style", ["unknown", "kinetic"])
+def test_caption_style_failure_preserves_preview_and_plan(scenes, style):
+    video, _, _ = scenes
+    artifacts = video / "artifacts"
+    hook = artifacts / "style/hook.svg"
+    before = hook.read_bytes()
+    if style == "kinetic":
+        # A replacement has a speech interval but no exact match for the accent.
+        path = artifacts / "plan/alignment.json"
+        evidence = json.loads(path.read_bytes())
+        evidence["heard_ms"][6][0] = "khác"
+        evidence["estimated_words"] = [7]
+        path.write_text(json.dumps(evidence))
+    select_captions(video, style)
+    error = invoke("tick", video.name, success=False)
+    assert ("Unknown caption style" if style == "unknown" else "kinetic requires verified timing") in error
+    assert hook.read_bytes() == before
+    assert not clip(video, 1).exists()
+
+
+@pytest.mark.parametrize("missing", ["Chúng", "nước"])
+def test_kinetic_needs_only_the_selected_phrase(channel, tmp_path, monkeypatch, missing):
+    if missing == "Chúng" and sys.platform != "darwin":
+        pytest.skip("Requires AppKit to draw the successful preview")
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False)
+    narration = "Vì sao ướt? Chúng đến từ hơi nước trong không khí. Nước đọng lại."
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path)
+    rows = [[w, i * 300, i * 300 + 200] for i, w in enumerate(narration.split()) if w != missing]
+    # Overlapping recognized words need not end in start order.
+    next(row for row in rows if row[0] == "hơi")[2] = 2370
+    stub_word_times(tmp_path, monkeypatch, rows)
+    select_captions(video, "kinetic")
+    style = video / "artifacts/style"
+    if missing == "nước":
+        error = invoke("tick", video.name, success=False)
+        assert "kinetic requires verified timing" in error
+        assert "hơi nước" in error
+        assert not style.exists()
+    else:
+        assert "Waiting for gate 'style'" in invoke("tick", video.name)
+        text = " ".join((style / "storyboard.md").read_text().split())
+        assert "Chúng đến từ hơi nước trong không khí." in text
+        board = (style / "mechanism.svg").read_text()
+        assert 'data-first="54" data-stop="56" data-emphasis="hơi nước"' in board
+        assert 'data-stop="72" data-emphasis="hơi nước"' in board
+        assert 'data-emphasis="không khí"' not in board
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
+def test_short_storyboard_loops_approved_kinetic_plates(channel, tmp_path, monkeypatch):
+    runner, _ = make_short(channel, tmp_path, monkeypatch, legacy=False, video_format="short-storyboard")
+    adapter = SceneAdapter()
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{NARRATION} [C1]")
+    voiced_take(video, tmp_path, monkeypatch, pipeline="short-storyboard")
+    select_captions(video, "kinetic")
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    approve_style(video)
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    artifacts = video / "artifacts"
+    page = (artifacts / "collect-scenes/storyboard.html").read_text()
+    for role in ("hook", "mechanism", "payoff"):
+        sample = (artifacts / f"style/{role}.svg").read_text()
+        images = re.findall(r"<image .*?</image>", sample)
+        assert images
+        assert all(image in page for image in images)
+    for scene in json.loads((artifacts / "plan/scenes.json").read_bytes()):
+        assert adapter.draw_items[scene["id"]]["caption"] == scene["data"]["caption"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
+def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch):
+    invoke("pack", "add", "science-shorts")
+    brief = tmp_path / "brief.md"
+    brief.write_text("Why is the glass wet?")
+    invoke("new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief))
+    adapter = SceneAdapter()
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
+    narration = "Vì sao mặt ngoài ướt? Hơi lạnh trong không khí kia. Nước tạo ra những giọt nhỏ xíu."
+    _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    voiced_take(video, tmp_path, monkeypatch, narration=narration)
+    artifacts = video / "artifacts"
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    final = artifacts / "final/final.mp4"
+
+    def sources():
+        return [
+            sha256((artifacts / path).read_bytes()).hexdigest()
+            for path in ("voice/voice.wav", "plan/captions.srt", "plan/alignment.json")
+        ] + [show_gate(channel, video.name, "g2").revision]
+
+    def audio():
+        return subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", str(final), "-map", "0:a", "-c", "copy", "-f", "adts", "-"],
+            cwd=tmp_path,
+            shell=False,
+        )
+
+    original, sound = sources(), audio()
+    state = json.loads((video / "state.json").read_bytes())
+    # The final speech check still runs; the planner must never transcribe a second time.
+    (tmp_path / "runtime/bin/plan-complete").touch()
+    select_captions(video, "kinetic")
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert sources() == original
+    assert audio() == sound
+    updated = json.loads((video / "state.json").read_bytes())
+    assert updated["gates"]["g2"] == state["gates"]["g2"]
+    for stage in ("voice", "plan", "illustrate"):
+        assert updated["stages"][stage] == state["stages"][stage]
+    # Sample the actual SVG image states and compare them to decoded final caption pixels.
+    for role, phrase, onset, offset in (
+        ("hook", "mặt ngoài", 22, 37),
+        ("mechanism", "không khí", 76, 91),
+        ("payoff", "giọt nhỏ", 139, 154),
+    ):
+        board = (artifacts / f"style/{role}.svg").read_text()
+        images = [dict(re.findall(r'([\w-]+)="([^"]*)"', tag)) for tag in re.findall(r"<image [^>]+>", board)]
+        for n in (onset - 1, onset, onset + 7, offset):
+            (image,) = [i for i in images if int(i["data-first"]) <= n < int(i["data-stop"])]
+            assert image["data-emphasis"] == (phrase if onset <= n < offset else "")
+            png = tmp_path / f"{role}-{n}.png"
+            png.write_bytes(base64.b64decode(image["href"].split(",")[1]))
+            reference = decode(png, "-vf", "crop=880:180:40:28,scale=440:90")
+            actual = decode(
+                final, "-vf", f"select=eq(n\\,{n}),crop=880:180:100:1408,scale=440:90", "-frames:v", "1"
+            )
+            assert sum(abs(a - b) for a, b in zip(reference, actual, strict=True)) / len(reference) < 6
+            gold = sum(
+                r > 195 and g > 140 and b < 135
+                for r, g, b in zip(actual[::3], actual[1::3], actual[2::3], strict=True)
+            )
+            assert (gold > 80) == (onset <= n < offset)
 
 
 def assert_invalid_plan_blocks_style(video):

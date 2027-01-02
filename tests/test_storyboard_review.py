@@ -111,7 +111,7 @@ def configure_storyboard_diagnostics(channel):
     for output in board["produces"].values():
         output["media"] = True
     board["produces"]["report"] = {"path": "report.txt", "media": True, "diagnostic": True}
-    collector = manifest.parent / "storyboard_preview.py"
+    collector = manifest.parent / board["command"][-1]
     with collector.open("a") as script:
         script.write('\n(staging / "report.txt").write_text("checked")\n')
     # Unlike the bundled foreach renderer, a direct consumer accepts media.
@@ -192,7 +192,7 @@ def test_new_storyboard_producer_regenerates_without_rejecting_stale_pair(channe
     invoke("tick", video.name)
     report = video / "artifacts/collect-scenes/report.txt"
     report.write_text("edited")
-    collector = channel / "packs/science-shorts/storyboard_preview.py"
+    collector = channel / "packs/science-shorts/short_preview.py"
     with collector.open("a") as script:
         script.write('\n(staging / "report.txt").write_text("new producer")\n')
     shown = invoke("gate", "show", video.name, "storyboard")

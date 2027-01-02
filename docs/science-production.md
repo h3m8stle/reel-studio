@@ -185,6 +185,19 @@ params:
   art_direction: ""
 ```
 
+For `short` and `short-storyboard`, add `caption_style: kinetic` under this
+video's `params` to preview restrained, speech-timed emphasis. Omit it or set
+`caption_style: plain` for the original still captions. Changing only this
+setting keeps G2, the recording, the transcription plan and SRT. Review the
+new style before rendering. The normal checks on the finished audio still run.
+
+Open the three kinetic SVGs in a browser to watch each sample loop at its
+scene timing. The final uses the same caption images and frame intervals from
+`style/presentation.json`. A phrase may stay quiet; an accent needs measured
+speech for every word it covers. If timing is missing, inspect
+`plan/alignment.json` and the take. Reel won't estimate an accent or silently
+switch styles. Like final rendering, kinetic preview requires macOS AppKit.
+
 Run `reel tick cold-glass`, then `reel gate show cold-glass style`. Fix missing
 files or a wrong runtime before retrying: command failures use the retry budget.
 The gate shows the ordered storyboard and lists three style stills. On macOS,
@@ -338,8 +351,9 @@ open videos/cold-glass/artifacts/collect-scenes/storyboard.html
 Open the local HTML file in a browser (`open` on macOS). It shows every scene
 in render order, with its ID, artwork, caption and absolute scene and caption
 ranges from the 30 fps render timeline. Inspect whether the drawings explain
-the right ideas in order. This is a still preview, not the final caption
-typesetting, sound or playback. The revision binds both the preview and the
+the right ideas in order. With `kinetic`, each Short illustration loops its
+checked captions. Other styles show stills with text alongside. There is no
+audio or continuous playback. The revision binds both the preview and the
 render list; changes to scene order, timing, captions or artwork require new
 approval before rendering.
 
