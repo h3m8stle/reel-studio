@@ -1,15 +1,19 @@
 """Check the Short's pinned model and fingerprint the runtime used to run it."""
 
 import csv
+import ctypes
 import json
+import os
 import sys
 import sysconfig
+from contextlib import redirect_stdout
 from hashlib import file_digest, sha256
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.metadata import Distribution, distribution
 from pathlib import Path
 from runpy import run_path
+from stat import S_ISREG
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -121,11 +125,76 @@ def runtime_digest() -> str:
     return sha256(identity).hexdigest()
 
 
-if __name__ == "__main__":
-    sys.argv[1:] = ["--check"]
+def _dyld_images() -> tuple[str, ...]:
+    dyld = ctypes.CDLL(None)
+    count = dyld._dyld_image_count
+    count.argtypes = []
+    count.restype = ctypes.c_uint32
+    name = dyld._dyld_get_image_name
+    name.argtypes = [ctypes.c_uint32]
+    name.restype = ctypes.c_char_p
+    images = tuple(name(i) for i in range(count()))
+    if not images or not all(images):
+        raise ValueError("Incomplete dyld image inventory.")
+    return tuple(os.fsdecode(image) for image in images)
+
+
+def _image_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def native_digest(started_ns: int) -> str | None:
+    # Short rendering is supported on macOS. Other loaders are not guessed.
+    if sys.platform != "darwin":
+        return None
+    try:
+        images = _dyld_images()
+        files = {}
+        for image in images:
+            path = Path(image)
+            if not path.is_absolute():
+                raise ValueError(f"Unresolved dyld image: {image}")
+            origin = path.resolve()
+            if origin.is_relative_to("/usr/lib") or origin.is_relative_to("/System/Library"):
+                # System images can live only in the dyld shared cache.
+                continue
+            with os.fdopen(os.open(origin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not S_ISREG(opened.st_mode) or opened.st_ctime_ns > started_ns:
+                    raise ValueError(f"Unstable dyld image: {image}")
+                digest = file_digest(stream, "sha256").hexdigest()
+                stamp = _image_stamp(opened)
+                if stamp != _image_stamp(os.fstat(stream.fileno())) or stamp != _image_stamp(path.stat()):
+                    raise ValueError(f"Dyld image changed while hashing: {image}")
+            files[str(origin)] = digest
+        if images != _dyld_images():
+            raise ValueError("Dyld image list changed while hashing.")
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        print(f"Short speech reuse unavailable: {error}", file=sys.stderr)
+        return None
+    system = os.uname()
+    contents = json.dumps([system.release, system.version, system.machine, files], sort_keys=True).encode()
+    return sha256(contents).hexdigest()
+
+
+def _recognize(args: list[str]) -> None:
+    sys.argv[1:] = args
     try:
         run_path("recognize.py", run_name="__main__")
     except SystemExit as result:
         if result.code != 0:
             raise
-    print(runtime_digest())
+
+
+if __name__ == "__main__":
+    started_ns = int(os.environ["REEL_NATIVE_STARTED_NS"])
+    if sys.argv[1:] == ["--recognize"]:
+        runtime = runtime_digest()
+        _recognize([])
+        Path("recognition-identity.json").write_text(
+            json.dumps([runtime, native_digest(started_ns)]), encoding="utf-8"
+        )
+    else:
+        with redirect_stdout(sys.stderr):
+            _recognize(["--check"])
+        print(json.dumps([runtime_digest(), native_digest(started_ns)]))

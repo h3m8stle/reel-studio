@@ -285,6 +285,11 @@ Recognition runs without script or caption hints. On a Short, assembly and
 evidence extraction can reuse previously verified recognition only when the
 decoded audio, approved script and local recognizer match exactly. If the
 receipt is missing or no longer matches, Reel recognizes the audio again.
+On macOS Reel also checks the non-system native libraries reported by dyld.
+Both speech subprocesses start with the same fixed environment, without
+inherited loader overrides. If the library identity is unavailable, or the
+images observed after recognition differ from the probe's, the result is
+checked normally but cannot seed speech reuse.
 Evidence keeps the words as heard. Comparison allows only the same-tone open
 /i/ spellings in a small set of lowercase two-syllable expressions in prose
 (e.g. `kĩ thuật` and `kỹ thuật`), not a general `i`/`y` substitution. The

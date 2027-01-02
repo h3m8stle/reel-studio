@@ -92,13 +92,16 @@ def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short", narration=NAR
     runtime.parent.mkdir(parents=True)
     runtime.write_text(
         f"""#!{sys.executable}
-import array, json, sys, wave
+import array, json, os, subprocess, sys, wave
 from pathlib import Path
 work = Path(__file__).parent
-if sys.argv[-1] == "short_recognizer_identity.py":
+recognizing = sys.argv[-1] == "--recognize"
+short_runner = sys.argv[-2] if recognizing else sys.argv[-1]
+def short_identity():
     site = work / "fixture-site"
+    native_file = work / "native-identity"
+    native = json.loads(native_file.read_text()) if native_file.exists() else "fixture dyld images"
     if site.exists():
-        import os
         # The shebang wrapper receives -I as an argument; start an isolated
         # interpreter for the actual probe, as the production runtime does.
         code = (
@@ -106,16 +109,29 @@ if sys.argv[-1] == "short_recognizer_identity.py":
             "sys.path[:0] = sys.argv[2:]\\n"
             "print(runpy.run_path(sys.argv[1])['runtime_digest']())\\n"
         )
-        os.execv(sys.executable, [
-            sys.executable, "-I", "-B", "-c", code, sys.argv[-1], str(work / "alternate-site"), str(site)
-        ])
+        result = subprocess.run([
+            sys.executable, "-I", "-B", "-c", code, short_runner, str(work / "alternate-site"), str(site)
+        ], stdout=subprocess.PIPE)
+        if result.returncode:
+            sys.exit(result.returncode)
+        return [result.stdout.decode().strip(), native]
     contract = work / "contract"
-    print(contract.read_text() if contract.exists() else "Fixture recognizer contract")
-    sys.exit(0)
-if (work / "plan-complete").exists() and sys.argv[-1] != 'recognize.py':
+    return [contract.read_text() if contract.exists() else "Fixture recognizer contract", native]
+if short_runner == "short_recognizer_identity.py":
+    # A benign arbitrary setting inherited by the stage must not be inherited
+    # by either Python subprocess executing the Short recognition contract.
+    assert "FIXTURE_STAGE_SETTING" not in os.environ
+    identity = short_identity()
+    if not recognizing:
+        print(json.dumps(identity))
+        sys.exit(0)
+    if (work / "extra-native-image").exists():
+        identity[1] = "an image loaded only during inference"
+    Path("recognition-identity.json").write_text(json.dumps(identity))
+if (work / "plan-complete").exists() and not recognizing and sys.argv[-1] != 'recognize.py':
     sys.exit("Unexpected repeat transcription")
 words = {words!r}
-if sys.argv[-1] == 'recognize.py':
+if recognizing or sys.argv[-1] == 'recognize.py':
     with (work / "recognitions").open("a") as calls:
         calls.write("recognize\\n")
     with wave.open(sys.stdin.buffer, 'rb') as stream:
@@ -881,10 +897,13 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
         "dependency-replaced",
         "dependency-missing",
         "dependency-other-origin",
+        "images-unavailable",
+        "images-inference-only",
     ],
 )
-def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_path, changed):
+def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_path, monkeypatch, changed):
     video, _, pack = scenes
+    monkeypatch.setenv("FIXTURE_STAGE_SETTING", "not part of the recognizer contract")
     runtime = tmp_path / "runtime/bin"
     if changed.startswith(("native-", "dependency-")):
         site = runtime / "fixture-site"
@@ -952,6 +971,11 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
         alternate = runtime / "alternate-site"
         alternate.mkdir()
         shutil.copyfile(site / "fixture_progress_io.py", alternate / "fixture_progress_io.py")
+    elif changed.startswith("images-"):
+        images = "changed fixture dyld images" if changed == "images-inference-only" else None
+        (runtime / "native-identity").write_text(json.dumps(images))
+        if images is not None:
+            (runtime / "extra-native-image").touch()
     elif changed == "receipt":
         receipt = video / "artifacts/extract/speech.json"
         data = json.loads(receipt.read_bytes())
@@ -995,6 +1019,16 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
     else:
         assert "Waiting for gate 'g3'" in invoke("tick", video.name)
         assert calls.read_bytes().startswith(before + b"recognize\n")
+        if changed.startswith("images-"):
+            receipt = video / "artifacts/extract/speech.json"
+            assert json.loads(receipt.read_bytes())["key"] is None
+            after = calls.read_bytes()
+            with extractor.open("a") as script:
+                script.write("\n# Confirm another extraction cannot reuse ambiguous evidence.\n")
+            assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+            # Assembly imports the edited verifier; both it and extraction
+            # must recognize again, not reuse the non-reusable receipt.
+            assert calls.read_bytes() == after + b"recognize\n" * 2
 
 
 def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_srt(scenes, tmp_path):
