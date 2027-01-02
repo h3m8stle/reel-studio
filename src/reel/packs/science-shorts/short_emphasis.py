@@ -58,12 +58,11 @@ def kinetic_track(track: CaptionTrack, evidence: bytes, duration_ms: int) -> Cap
     offset = 0
     for text, count, spans in _phrases(track):
         tokens = list(re.finditer(r"\S+", text))
-        # Lead with the first whole meaning unit, before inspecting its timing.
-        # With no unit, leave short connective phrases quiet.
-        focus = (
-            spans[0]
-            if spans
-            else next(
+        # Select before checking timing. Short connective cues need no fallback
+        # accent, but a protected phrase can still carry one on its own.
+        focus = spans[0] if spans else None
+        if not spans and len(tokens) > 2:
+            focus = next(
                 (
                     m.span()
                     for m in reversed(tokens)
@@ -72,7 +71,6 @@ def kinetic_track(track: CaptionTrack, evidence: bytes, duration_ms: int) -> Cap
                 ),
                 None,
             )
-        )
         targets = []
         if focus:
             a, b = focus

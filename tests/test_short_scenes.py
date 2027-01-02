@@ -281,6 +281,31 @@ def test_kinetic_needs_only_the_selected_phrase(channel, tmp_path, monkeypatch, 
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
+@pytest.mark.parametrize(("tail", "heard_tail"), [("nguội đi.", "gội đi."), ("lắng xuống.", "lắng xuống.")])
+def test_kinetic_keeps_short_connective_cues_quiet(channel, tmp_path, monkeypatch, tail, heard_tail):
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False)
+    narration = f"Mặt ngoài. Chúng đến từ hơi nước trong không khí. {tail}"
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path)
+    heard = narration.removesuffix(tail) + heard_tail
+    rows = [[word, i * 300, i * 300 + 200] for i, word in enumerate(heard.split())]
+    stub_word_times(tmp_path, monkeypatch, rows)
+    select_captions(video, "kinetic")
+
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    artifacts = video / "artifacts"
+    alignment = json.loads((artifacts / "plan/alignment.json").read_bytes())
+    assert alignment["estimated_words"] == ([11] if tail != heard_tail else [])
+    style = artifacts / "style"
+    assert 'data-emphasis="Mặt ngoài"' in (style / "hook.svg").read_text()
+    assert 'data-emphasis="hơi nước"' in (style / "mechanism.svg").read_text()
+    assert f"Caption: {tail}" in (style / "storyboard.md").read_text()
+    assert re.findall(r'data-emphasis="([^"]*)"', (style / "payoff.svg").read_text()) == [""]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
 def test_short_storyboard_loops_approved_kinetic_plates(channel, tmp_path, monkeypatch):
     runner, _ = make_short(channel, tmp_path, monkeypatch, legacy=False, video_format="short-storyboard")
     adapter = SceneAdapter()
