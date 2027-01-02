@@ -864,29 +864,57 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
 
 
 @pytest.mark.parametrize(
-    "changed", ["script", "recognizer", "contract", "receipt", "native-replaced", "native-missing"]
+    "changed",
+    [
+        "script",
+        "recognizer",
+        "contract",
+        "receipt",
+        "native-replaced",
+        "native-missing",
+        "dependency-replaced",
+        "dependency-missing",
+    ],
 )
 def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_path, changed):
     video, _, pack = scenes
     runtime = tmp_path / "runtime/bin"
-    if changed.startswith("native-"):
+    if changed.startswith(("native-", "dependency-")):
         site = runtime / "fixture-site"
-        for name in (
-            "av",
-            "ctranslate2",
-            "faster-whisper",
-            "huggingface-hub",
-            "numpy",
-            "onnxruntime",
-            "tokenizers",
-        ):
+        dependencies = {
+            "faster-whisper": [
+                "av",
+                "ctranslate2",
+                "huggingface-hub",
+                "onnxruntime",
+                "tokenizers",
+                "tqdm; python_version >= '3.12'",
+                "unused; extra == 'test'",
+            ],
+            "ctranslate2": ["numpy"],
+            "tqdm": ["fixture-progress-io"],
+            "av": [],
+            "huggingface-hub": [],
+            "numpy": [],
+            "onnxruntime": [],
+            "tokenizers": [],
+            "fixture-progress-io": [],
+        }
+        for name, requirements in dependencies.items():
             module = name.replace("-", "_")
             package = site / module
             package.mkdir(parents=True)
-            (package / "__init__.py").write_text("")
+            source = ""
+            if name == "faster-whisper":
+                source = "import tqdm\n\nclass WhisperModel: pass\n"
+            elif name == "tqdm":
+                source = "import fixture_progress_io\n"
+            (package / "__init__.py").write_text(source)
             info = site / f"{module}-1.0.dist-info"
             info.mkdir()
-            (info / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+            (info / "METADATA").write_text(
+                f"Name: {name}\nVersion: 1.0\n" + "".join(f"Requires-Dist: {req}\n" for req in requirements)
+            )
             files = f"{module}/__init__.py,,\n"
             if name == "ctranslate2":
                 native = package / "_ext.so"
@@ -906,6 +934,10 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
         native.write_bytes(b"modified native code")
     elif changed == "native-missing":
         native.unlink()
+    elif changed == "dependency-replaced":
+        (site / "fixture_progress_io/__init__.py").write_text("# same version, different code\n")
+    elif changed == "dependency-missing":
+        (site / "tqdm/__init__.py").unlink()
     elif changed == "receipt":
         receipt = video / "artifacts/extract/speech.json"
         data = json.loads(receipt.read_bytes())
@@ -937,7 +969,7 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
     else:
         with extractor.open("a") as script:
             script.write("\n# Re-extract this final through the real speech check.\n")
-    if changed == "native-missing":
+    if changed.endswith("-missing"):
         receipt = video / "artifacts/extract/speech.json"
         approved = receipt.read_bytes()
         failed = invoke("tick", video.name, success=False)
