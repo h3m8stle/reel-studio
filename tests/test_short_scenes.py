@@ -98,11 +98,17 @@ work = Path(__file__).parent
 if sys.argv[-1] == "short_recognizer_identity.py":
     site = work / "fixture-site"
     if site.exists():
-        import runpy
-        sys.path.insert(0, str(site))
-        probe = runpy.run_path(sys.argv[-1])
-        print(probe["runtime_digest"]())
-        sys.exit(0)
+        import os
+        # The shebang wrapper receives -I as an argument; start an isolated
+        # interpreter for the actual probe, as the production runtime does.
+        code = (
+            "import runpy, sys\\n"
+            "sys.path[:0] = sys.argv[2:]\\n"
+            "print(runpy.run_path(sys.argv[1])['runtime_digest']())\\n"
+        )
+        os.execv(sys.executable, [
+            sys.executable, "-I", "-B", "-c", code, sys.argv[-1], str(work / "alternate-site"), str(site)
+        ])
     contract = work / "contract"
     print(contract.read_text() if contract.exists() else "Fixture recognizer contract")
     sys.exit(0)
@@ -874,6 +880,7 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
         "native-missing",
         "dependency-replaced",
         "dependency-missing",
+        "dependency-other-origin",
     ],
 )
 def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_path, changed):
@@ -903,19 +910,20 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
         for name, requirements in dependencies.items():
             module = name.replace("-", "_")
             package = site / module
-            package.mkdir(parents=True)
+            entry = f"{module}.py" if name == "fixture-progress-io" else f"{module}/__init__.py"
+            (site / entry).parent.mkdir(parents=True, exist_ok=True)
             source = ""
             if name == "faster-whisper":
                 source = "import tqdm\n\nclass WhisperModel: pass\n"
             elif name == "tqdm":
                 source = "import fixture_progress_io\n"
-            (package / "__init__.py").write_text(source)
+            (site / entry).write_text(source)
             info = site / f"{module}-1.0.dist-info"
             info.mkdir()
             (info / "METADATA").write_text(
                 f"Name: {name}\nVersion: 1.0\n" + "".join(f"Requires-Dist: {req}\n" for req in requirements)
             )
-            files = f"{module}/__init__.py,,\n"
+            files = f"{entry},,\n"
             if name == "ctranslate2":
                 native = package / "_ext.so"
                 native.write_bytes(b"original native code")
@@ -935,9 +943,15 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
     elif changed == "native-missing":
         native.unlink()
     elif changed == "dependency-replaced":
-        (site / "fixture_progress_io/__init__.py").write_text("# same version, different code\n")
+        (site / "fixture_progress_io.py").write_text("# same version, different code\n")
     elif changed == "dependency-missing":
         (site / "tqdm/__init__.py").unlink()
+    elif changed == "dependency-other-origin":
+        # Another source location provides the same legitimate module. The
+        # installed wheel and its metadata have not changed.
+        alternate = runtime / "alternate-site"
+        alternate.mkdir()
+        shutil.copyfile(site / "fixture_progress_io.py", alternate / "fixture_progress_io.py")
     elif changed == "receipt":
         receipt = video / "artifacts/extract/speech.json"
         data = json.loads(receipt.read_bytes())
@@ -969,11 +983,13 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
     else:
         with extractor.open("a") as script:
             script.write("\n# Re-extract this final through the real speech check.\n")
-    if changed.endswith("-missing"):
+    if changed.endswith(("-missing", "-other-origin")):
         receipt = video / "artifacts/extract/speech.json"
         approved = receipt.read_bytes()
         failed = invoke("tick", video.name, success=False)
         assert "Cannot verify the local Whisper recognition contract" in failed
+        if changed == "dependency-other-origin":
+            assert "Unverified recognition module 'fixture_progress_io'" in failed
         assert calls.read_bytes() == before
         assert receipt.read_bytes() == approved
     else:

@@ -3,10 +3,11 @@
 import csv
 import json
 import sys
+import sysconfig
 from hashlib import file_digest, sha256
 from importlib import import_module
+from importlib.machinery import ModuleSpec
 from importlib.metadata import Distribution, distribution
-from importlib.util import find_spec
 from pathlib import Path
 from runpy import run_path
 
@@ -15,7 +16,7 @@ from packaging.utils import canonicalize_name
 
 # The two roots provisioned in docs/science-production.md and the marker
 # parser already installed as a transitive dependency in that runtime.
-_ROOTS = {"faster-whisper": "faster_whisper", "av": "av", "packaging": "packaging"}
+_ROOTS = ("faster-whisper", "av", "packaging")
 
 
 def _required_distributions() -> dict[str, Distribution]:
@@ -41,7 +42,7 @@ def _required_distributions() -> dict[str, Distribution]:
     return found
 
 
-def _wheel_contents(name: str, dist: Distribution) -> dict[str, str]:
+def _wheel_contents(name: str, dist: Distribution) -> dict[Path, str]:
     # Distribution.files drops missing paths. An incomplete installed wheel
     # must not produce a usable receipt key, even with unchanged versions.
     record = dist.read_text("RECORD")
@@ -58,31 +59,66 @@ def _wheel_contents(name: str, dist: Distribution) -> dict[str, str]:
         path = dist.locate_file(filename)
         if not isinstance(path, Path) or not path.is_file():
             raise ValueError(f"Missing recognition runtime file: {path}.")
-        with path.open("rb") as stream:
-            files[entry.as_posix()] = file_digest(stream, "sha256").hexdigest()
+        origin = path.resolve()
+        with origin.open("rb") as stream:
+            files[origin] = file_digest(stream, "sha256").hexdigest()
     return files
 
 
+def _verified_imports(files: dict[Path, str]) -> dict[str, list[str]]:
+    stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+
+    def is_stdlib(path: Path) -> bool:
+        if not path.is_relative_to(stdlib):
+            return False
+        parts = path.relative_to(stdlib).parts
+        if not parts:
+            return False
+        first = parts[0]
+        # Standard package/extension locations, not site-packages within stdlib.
+        return (
+            first == "lib-dynload"
+            or first.split(".", 1)[0] in sys.stdlib_module_names
+            or (first.startswith("_sysconfigdata_") and path.parent == stdlib)
+        )
+
+    imports = {}
+    for name, module in tuple(sys.modules.items()):
+        if module is None or name == "__main__":  # The probe's own bytes are keyed by Short.
+            continue
+        attributes = vars(module)
+        spec = attributes.get("__spec__")
+        origin = spec.origin if isinstance(spec, ModuleSpec) else None
+        if origin in {"built-in", "frozen"}:
+            continue
+        paths = {Path(path).resolve() for path in (origin, attributes.get("__file__")) if path}
+        for path in paths:
+            if path not in files and not is_stdlib(path):
+                raise ValueError(f"Unverified recognition module {name!r}: {path}")
+        # Namespace packages have search paths but no source file of their own.
+        for location in attributes.get("__path__", ()):
+            directory = Path(location).resolve()
+            if not is_stdlib(directory) and not any(path.is_relative_to(directory) for path in files):
+                raise ValueError(f"Unverified recognition package path {name!r}: {directory}")
+            paths.add(directory)
+        if paths and not all(is_stdlib(path) for path in paths):
+            imports[name] = sorted(map(str, paths))
+    return imports
+
+
 def runtime_digest() -> str:
-    runtime = {}
+    files: dict[Path, str] = {}
+    versions = {}
     for name, dist in _required_distributions().items():
-        files = _wheel_contents(name, dist)
-        if name in _ROOTS:
-            spec = find_spec(_ROOTS[name])
-            root = dist.locate_file("")
-            if (
-                spec is None
-                or spec.origin is None
-                or not isinstance(root, Path)
-                or not (origin := Path(spec.origin).resolve()).is_relative_to(root.resolve())
-                or origin.relative_to(root.resolve()).as_posix() not in files
-            ):
-                raise ValueError(f"Cannot identify the loaded recognition package: {name}.")
-        runtime[name] = (dist.version, files)
-    # Check the real import path without decoding audio or loading the model.
+        files.update(_wheel_contents(name, dist))
+        versions[name] = dist.version
+    # Check what Python actually loaded, without decoding audio or loading a model.
     if not callable(import_module("faster_whisper").WhisperModel):
         raise ValueError("The recognition runtime does not provide WhisperModel.")
-    return sha256(json.dumps([sys.version, runtime], sort_keys=True).encode()).hexdigest()
+    imports = _verified_imports(files)
+    inventory = {str(path): digest for path, digest in files.items()}
+    identity = json.dumps([sys.version, versions, inventory, imports], sort_keys=True).encode()
+    return sha256(identity).hexdigest()
 
 
 if __name__ == "__main__":
