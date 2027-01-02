@@ -95,7 +95,7 @@ def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short", narration=NAR
 import array, json, sys, wave
 from pathlib import Path
 work = Path(__file__).parent
-if sys.argv[-1] == "--check":
+if sys.argv[-1] == "short_recognizer_identity.py":
     contract = work / "contract"
     print(contract.read_text() if contract.exists() else "Fixture recognizer contract")
     sys.exit(0)
@@ -876,7 +876,7 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
         receipt.write_text(json.dumps(data))
     # Force extraction to run again without editing approved G2 or changing the movie.
     # The script case changes only the raw script snapshot at the command boundary.
-    extractor = pack / "final_speech.py"
+    extractor = pack / "short_extract.py"
     if changed == "script":
         wrapper = pack / "read_script_variant.py"
         wrapper.write_text(
@@ -888,7 +888,7 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
             "variant.write_bytes(original.read_bytes() + b'\\n')\n"
             "inputs['script'] = str(variant)\n"
             "os.environ['REEL_INPUTS'] = json.dumps(inputs)\n"
-            "runpy.run_path('final_speech.py', run_name='__main__')\n"
+            "runpy.run_path('short_extract.py', run_name='__main__')\n"
         )
         manifest = pack / "pack.yaml"
         config = yaml.safe_load(manifest.read_text())
@@ -1399,7 +1399,7 @@ def test_builtin_rejects_damaged_staged_final_before_review(scenes, options, rea
         args += options
         options = ["-t", "90.5"]
     args += ["-i", "final.mp4", "-c", "copy", *options, "damaged.mp4"]
-    with (pack / "assemble.py").open("a") as script:
+    with (pack / "short_assemble.py").open("a") as script:
         script.write(
             "\nstaging = Path(os.environ['REEL_STAGING'])\n"
             f"subprocess.run({args!r}, cwd=staging, shell=False, check=True)\n"

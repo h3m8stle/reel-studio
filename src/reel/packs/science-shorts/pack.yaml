@@ -135,9 +135,10 @@ pipelines:
       - &short-final
         id: final
         executor: command
-        command: [python3, -B, assemble.py, --reuse-speech]
-        uses: [assemble.py, final_audio.py, audio_snapshot.py, final_speech.py, short_speech.py,
-               recognize.py, plan.py, script_text.py, voice.py, video_format.py]
+        command: [python3, -B, short_assemble.py]
+        uses: [short_assemble.py, assemble.py, short_extract.py, final_audio.py, audio_snapshot.py,
+               final_speech.py, short_speech.py, short_recognizer_identity.py, recognize.py,
+               plan.py, script_text.py, voice.py, video_format.py]
         params: [recording_sha256]
         needs: [timing, voice, script, subtitles]
         needs_collections: [clip]
@@ -148,9 +149,9 @@ pipelines:
       - &short-extract
         id: extract
         executor: command
-        command: [python3, -B, final_speech.py, --reuse-speech]
-        uses: [final_audio.py, audio_snapshot.py, final_speech.py, short_speech.py,
-               recognize.py, plan.py, script_text.py, voice.py, video_format.py]
+        command: [python3, -B, short_extract.py]
+        uses: [short_extract.py, final_audio.py, audio_snapshot.py, final_speech.py, short_speech.py,
+               short_recognizer_identity.py, recognize.py, plan.py, script_text.py, voice.py, video_format.py]
         needs: [final, script, subtitles, timing]
         needs_collections: [clip]
         produces:

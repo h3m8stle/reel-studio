@@ -1,6 +1,9 @@
 import json
 import re
+import shutil
+from hashlib import sha256
 from html import unescape
+from pathlib import Path
 
 import pytest
 import yaml
@@ -14,6 +17,7 @@ from test_short_scenes import attempts as attempts
 from test_short_scenes import muxes as muxes
 from test_video_review import defect
 
+from reel import pack as pack_module
 from reel.agents import AGENT_ADAPTERS
 from reel.artifacts import Promotion
 from reel.channel import ReelError
@@ -78,6 +82,59 @@ def gate_revision(video, gate, stage, status="waiting"):
     shown = invoke("gate", "show", video.name, gate, "--no-content")
     assert f"{gate} ({stage}): {status}" in shown
     return shown.split("Revision: ", 1)[1].splitlines()[0]
+
+
+@pytest.mark.parametrize("storyboard_video", ["long"], indirect=True)
+def test_completed_long_keeps_g3_across_short_pack_update(storyboard_video, tmp_path, monkeypatch):
+    video, adapter, *_ = storyboard_video
+    installed = video.parents[1] / "packs/science-shorts"
+    previous = installed / "pack.yaml"
+    previous_pack = yaml.safe_load(previous.read_text())
+    del previous_pack["pipelines"]["short-storyboard"]
+    previous.write_text(yaml.safe_dump(previous_pack))
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    invoke("approve", video.name, "storyboard", gate_revision(video, "storyboard", "collect-scenes"))
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    revision = gate_revision(video, "g3", "final")
+    invoke("approve", video.name, "g3", revision)
+    before = invoke("status", video.name)
+    calls = list(adapter.calls)
+
+    kit_source = Path(__file__).resolve().parents[1] / "src/reel/packs/science-shorts"
+    kit = tmp_path / "kit"
+    # Retain the scaled Long test limits, but install the current Short recipes
+    # and shared code from the kit, not an invented edit to a Short-only file.
+    update = kit / "science-shorts"
+    shutil.copytree(kit_source, update, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(installed / "long_format.py", update / "long_format.py")
+    manifest = update / "pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    pack["checks"]["long-final-duration"]["builtin"]["min_seconds"] = 6
+    manifest.write_text(yaml.safe_dump(pack))
+    monkeypatch.setattr(pack_module, "kit_packs_dir", lambda: kit)
+    assert "Updated pack 'science-shorts'" in invoke("pack", "update", "science-shorts", "--force")
+    assert invoke("status", video.name) == before
+    assert gate_revision(video, "g3", "final", "approved") == revision
+    assert "is complete" in invoke("tick", video.name)
+    assert adapter.calls == calls
+
+
+def test_212_preserves_fingerprinted_long_pack_contract():
+    # Frozen from the pre-#212 kit (89da8b2), independent of checkout history.
+    root = Path(__file__).resolve().parents[1] / "src/reel/packs/science-shorts"
+    pack = yaml.safe_load((root / "pack.yaml").read_text())
+    profiles = {name: pack["pipelines"][name] for name in ("long", "long-storyboard")}
+    checks = {name: check for name, check in pack["checks"].items() if name.startswith("long-")}
+    names = {
+        file
+        for profile in profiles.values()
+        for stage in profile["stages"]
+        for file in (*stage.get("uses", []), *([stage["prompt"]] if "prompt" in stage else []))
+    }
+    names.update(file for check in checks.values() for file in check.get("uses", []))
+    digest = {file: sha256((root / file).read_bytes()).hexdigest() for file in names}
+    snapshot = json.dumps([profiles, checks, digest], sort_keys=True).encode()
+    assert sha256(snapshot).hexdigest() == "e5a0439678d76fdb2361dd1973b88034ecb90603424d84c9b3a4df027b2909c4"
 
 
 def assert_storyboard(board, colors):

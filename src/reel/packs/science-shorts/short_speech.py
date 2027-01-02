@@ -58,10 +58,12 @@ def checked_recognition(wav: Path, script: bytes, work: Path) -> Recognition:
     if not root.is_absolute() or not python.is_file():
         raise ValueError("Set REEL_WHISPER_HOME to the pinned local Whisper installation.")
     source = Path(__file__).with_name("recognize.py").read_bytes()
+    probe = Path(__file__).with_name("short_recognizer_identity.py").read_bytes()
     (work / "recognize.py").write_bytes(source)
+    (work / "short_recognizer_identity.py").write_bytes(probe)
     command = [str(python), "-I", "-B", "--", "recognize.py"]
     contract = subprocess.run(
-        [*command, "--check"],
+        [str(python), "-I", "-B", "--", "short_recognizer_identity.py"],
         cwd=work,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -77,6 +79,7 @@ def checked_recognition(wav: Path, script: bytes, work: Path) -> Recognition:
         _digest(wav),
         sha256(script).hexdigest(),
         sha256(source).hexdigest(),
+        sha256(probe).hexdigest(),
         str(python),
         str(python.resolve()),
         _digest(python),

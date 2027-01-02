@@ -5,6 +5,7 @@ import os
 import sys
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from caption_style import CaptionArea, preview
 from scene_plan import unique_object
@@ -27,7 +28,10 @@ def storyboard(inputs: dict[str, str], staging: Path) -> None:
     if sha256(timing_bytes).hexdigest() != metadata["caption-timing"]:
         raise ValueError("Scene timing differs from the approved caption plan.")
     presentation = json.loads(checked)
-    collect(inputs, staging, timing_bytes=timing_bytes)
+    with TemporaryDirectory(dir=staging) as scratch:
+        timing = Path(scratch, "timing.json")
+        timing.write_bytes(timing_bytes)
+        collect({**inputs, "timing": str(timing)}, staging)
     if presentation["style"] == "plain":
         still_preview(staging, canvas)
         return
