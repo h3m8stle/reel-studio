@@ -76,10 +76,24 @@ done
 | `caption-portrait` (9:16) | `preview/review/preview.mp4` | `final/short.mp4` | `captions/short.srt` |
 | `caption-landscape` (16:9) | `screening/screen/preview.mp4` | `release/feature.mp4` | `dialogue/dialogue.srt` |
 
-Paths are relative to `videos/<pack>/artifacts/`. Keep a copy of the stable
-outputs, set `style` to `emphasis` in `packs/caption-portrait/portrait.json`
-and/or `packs/caption-landscape/wide.json`, then tick the same video again.
-The style change must not change the export or voice. Compare
+Paths are relative to `videos/<pack>/artifacts/`. The portrait pipeline uses
+`plain` (stable phrases) when a video omits `caption_style`. To compare with
+the existing static emphasis, create another video on the same pipeline:
+
+```sh
+reel new emphasized --pipeline caption-portrait.sample --brief "$examples/sample.json"
+```
+
+Add this to `videos/emphasized/video.yaml`, leaving `pipeline` unchanged:
+
+```yaml
+params:
+  caption_style: emphasis
+```
+
+Run `reel tick emphasized`. Changing this selection rerenders only that video's
+preview and final; its caption export and voice stay the same. The landscape
+sample still takes its style from `packs/caption-landscape/wide.json`. Compare
 `caption_revision` in the preview folder's `revision.json` with the final MP4's
 `comment` tag:
 

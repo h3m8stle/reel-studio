@@ -5,21 +5,18 @@ from hashlib import file_digest, sha256
 from json import dumps
 from pathlib import Path
 
-from pydantic import FiniteFloat
-
 from reel.artifacts import artifact_hashes
 from reel.channel import ReelError, StagePrerequisiteError
-from reel.pipeline import AgentStage, CommandStage, ResolvedDependency, Stage
+from reel.pipeline import AgentStage, CommandStage, ResolvedDependency, Stage, VideoParam
 from reel.stage_environment import IN_STAGE_ENV
-
-type VideoParam = str | bool | int | FiniteFloat | None
 
 
 def stage_params(stage: Stage, params: dict[str, VideoParam]) -> dict[str, VideoParam]:
-    missing = sorted(set(stage.params) - params.keys())
+    missing = set(stage.params)
+    missing.difference_update(params, stage.param_defaults)
     if missing:
-        raise ReelError(f"Stage {stage.id!r} is missing video parameters: {', '.join(missing)}.")
-    return {name: params[name] for name in stage.params}
+        raise ReelError(f"Stage {stage.id!r} is missing video parameters: {', '.join(sorted(missing))}.")
+    return {name: params[name] if name in params else stage.param_defaults[name] for name in stage.params}
 
 
 def digest_payload(payload: object) -> str:
@@ -93,8 +90,9 @@ def stage_fingerprint(
             continue
         hashes = artifact_hashes(path)
         artifacts[name] = [hashes.kind, hashes.official]
+    # Hash the resolved params below, not the defaults an explicit value can bypass.
+    declaration = stage.model_dump(mode="json", exclude={"param_defaults"})
     # Keep legacy fingerprints when optional artifact flags are off.
-    declaration = stage.model_dump(mode="json")
     for output in declaration["produces"].values():
         if not output["media"]:
             del output["media"]

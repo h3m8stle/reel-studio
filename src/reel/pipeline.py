@@ -211,6 +211,9 @@ class Foreach(StrictModel):
     format: Literal["yaml", "json"]
 
 
+type VideoParam = str | bool | int | FiniteFloat | None
+
+
 class StageDefinition(StrictModel):
     id: Name
     gate: Name | None = None
@@ -222,7 +225,15 @@ class StageDefinition(StrictModel):
     needs_collections: list[Name] = Field(default_factory=list)
     foreach: Foreach | None = None
     params: list[Name] = Field(default_factory=list)
+    param_defaults: dict[Name, VideoParam] = Field(default_factory=dict)
     produces: dict[Name, Artifact] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_param_defaults(self) -> Self:
+        if self.param_defaults and (unknown := self.param_defaults.keys() - self.params):
+            names = ", ".join(sorted(unknown))
+            raise ValueError(f"Stage {self.id!r} has defaults not declared in params: {names}.")
+        return self
 
     @property
     def review_chain(self) -> tuple[str, ...]:

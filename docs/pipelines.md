@@ -22,9 +22,13 @@ the artifact set as one directory.
 
 A stage can list video parameter names under `params` in `pack.yaml`. Set their
 values under `params` in the video's `video.yaml`. Values can be strings,
-booleans, numbers, or null. The command receives only the keys it declared as
-a JSON object in `REEL_PARAMS`. A declared key with no value stops the tick before
-that stage starts.
+booleans, finite numbers, or null. A stage can set defaults in its
+`param_defaults` mapping; each key must also appear in that stage's `params`.
+An explicit video value always wins, including `false`, `0`, `""`, and `null`.
+A declared parameter with neither a video value nor a default stops the tick
+before that stage starts. The command receives only the resolved, declared keys
+as a JSON object in `REEL_PARAMS`. The fingerprint tracks those resolved values:
+changing a default leaves videos with an explicit override for that key current.
 
 ## Cache shared runtime dependencies
 

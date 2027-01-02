@@ -138,6 +138,93 @@ def test_stage_receives_and_tracks_only_its_declared_video_params(channel, tmp_p
     assert (pack / "second-runs").read_text() == "."
 
 
+def test_stage_defaults_yield_to_explicit_falsy_values(channel, tmp_path):
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    stage = config["pipelines"]["text"]["stages"][0]
+    stage.update(
+        command=["sh", "-c", 'printf "%s" "$REEL_PARAMS" > "$REEL_STAGING/script.md"'],
+        params=["size", "captions", "label", "optional", "source"],
+        param_defaults={"size": 9, "captions": True, "label": "draft", "optional": None},
+    )
+    manifest.write_text(yaml.safe_dump(config))
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+    video = channel / "videos/rain"
+    output = video / "artifacts/write/script.md"
+    settings = video / "video.yaml"
+    settings.write_text('pipeline: demo.text\nparams: {label: ""}\n')
+    missing = runner.invoke(main, ["tick", "rain"])
+    assert missing.exit_code == 1, missing.output
+    assert "Stage 'write' is missing video parameters: source." in missing.output
+    assert not output.exists()
+
+    settings.write_text("pipeline: demo.text\nparams: {source: script}\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_bytes()) == {
+        "size": 9,
+        "captions": True,
+        "label": "draft",
+        "optional": None,
+        "source": "script",
+    }
+    settings.write_text(
+        "pipeline: demo.text\n"
+        "params: {size: 9, captions: true, label: draft, optional: null, source: script}\n"
+    )
+    assert "write: complete" in runner.invoke(main, ["status", "rain"]).output
+
+    settings.write_text(
+        'pipeline: demo.text\nparams: {size: 0, captions: false, label: "", source: script}\n'
+    )
+    assert "write: stale" in runner.invoke(main, ["status", "rain"]).output
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_bytes()) == {
+        "size": 0,
+        "captions": False,
+        "label": "",
+        "optional": None,
+        "source": "script",
+    }
+
+    settings.write_text("pipeline: demo.text\nparams: {label: null, source: script}\n")
+    result = runner.invoke(main, ["tick", "rain"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_bytes()) == {
+        "size": 9,
+        "captions": True,
+        "label": None,
+        "optional": None,
+        "source": "script",
+    }
+
+
+@pytest.mark.parametrize(
+    ("defaults", "message"),
+    [
+        ("{typo: 1}", "not declared in params: typo"),
+        ("{'bad name': 1}", "String should match pattern"),
+        ("{size: [1]}", "Input should be a valid number"),
+        ("{size: .inf}", "Input should be a finite number"),
+        ("null", "Input should be a valid dictionary"),
+        ("{size: 1, size: 2}", "Duplicate key 'size'"),
+    ],
+)
+def test_check_rejects_invalid_stage_defaults(channel, defaults, message):
+    manifest = channel / "packs/demo/pack.yaml"
+    contents = manifest.read_text().replace(
+        "        executor: command\n",
+        f"        executor: command\n        params: [size]\n        param_defaults: {defaults}\n",
+    )
+    manifest.write_text(contents)
+    result = CliRunner().invoke(main, ["check"])
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+
+
 def test_tick_detects_a_brief_changed_during_execution(channel, tmp_path):
     writer = channel / "packs/demo/write.sh"
     writer.write_text(

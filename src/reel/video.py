@@ -83,7 +83,7 @@ from reel.cross_review import (
     validate_video_target,
 )
 from reel.dependencies import prepare_dependencies
-from reel.fingerprint import VideoParam, digest_payload, stage_fingerprint, stage_params
+from reel.fingerprint import digest_payload, stage_fingerprint, stage_params
 from reel.foreach import Collection, Item, Member, read_items
 from reel.gates import (
     GateRejection,
@@ -124,6 +124,7 @@ from reel.pipeline import (
     RubricSeverities,
     Stage,
     StrictModel,
+    VideoParam,
     ancestors,
     declared_checks,
     is_review_stage,
