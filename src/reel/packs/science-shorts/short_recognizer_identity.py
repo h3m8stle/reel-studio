@@ -119,6 +119,12 @@ def runtime_digest() -> str:
     # Check what Python actually loaded, without decoding audio or loading a model.
     if not callable(import_module("faster_whisper").WhisperModel):
         raise ValueError("The recognition runtime does not provide WhisperModel.")
+    # PyAV opens the WAV through its stream registry, including the subtitle
+    # stream type. Feature extraction loads NumPy FFT. Verify these lazy
+    # extensions in both modes before taking the native inventory.
+    import_module("av.stream")
+    import_module("av.subtitles.stream")
+    import_module("numpy.fft")
     imports = _verified_imports(files)
     inventory = {str(path): digest for path, digest in files.items()}
     identity = json.dumps([sys.version, versions, inventory, imports], sort_keys=True).encode()

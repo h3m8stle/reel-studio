@@ -105,16 +105,23 @@ def short_identity():
         # The shebang wrapper receives -I as an argument; start an isolated
         # interpreter for the actual probe, as the production runtime does.
         code = (
-            "import runpy, sys\\n"
-            "sys.path[:0] = sys.argv[2:]\\n"
-            "print(runpy.run_path(sys.argv[1])['runtime_digest']())\\n"
+            "import json, runpy, sys\\n"
+            "sys.path[:0] = sys.argv[3:]\\n"
+            "runtime = runpy.run_path(sys.argv[1])['runtime_digest']()\\n"
+            "if sys.argv[2] == 'inference':\\n"
+            "    import av.stream, av.subtitles.stream, numpy.fft\\n"
+            "lazy = ('av.stream', 'av.subtitles.stream', 'numpy.fft')\\n"
+            "images = [name for name in lazy if name in sys.modules]\\n"
+            "print(json.dumps([runtime, images]))\\n"
         )
         result = subprocess.run([
-            sys.executable, "-I", "-B", "-c", code, short_runner, str(work / "alternate-site"), str(site)
+            sys.executable, "-I", "-B", "-c", code, short_runner,
+            "inference" if recognizing else "probe", str(work / "alternate-site"), str(site)
         ], stdout=subprocess.PIPE)
         if result.returncode:
             sys.exit(result.returncode)
-        return [result.stdout.decode().strip(), native]
+        runtime, images = json.loads(result.stdout)
+        return [runtime, json.dumps([native, images])]
     contract = work / "contract"
     return [contract.read_text() if contract.exists() else "Fixture recognizer contract", native]
 if short_runner == "short_recognizer_identity.py":
@@ -389,11 +396,14 @@ def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch, pay
     narration = f"Vì sao mặt ngoài ướt? Hơi lạnh trong không khí kia. {payoff}"
     _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{narration} [C1]")
     voiced_take(video, tmp_path, monkeypatch, narration=narration)
+    if accent == "ngưng tụ":
+        install_recognition_fixture(tmp_path / "runtime/bin/fixture-site")
     artifacts = video / "artifacts"
     assert "Waiting for gate 'style'" in invoke("tick", video.name)
     approve_style(video)
     assert "Waiting for gate 'g3'" in invoke("tick", video.name)
     final = artifacts / "final/final.mp4"
+    assert json.loads((artifacts / "extract/speech.json").read_bytes())["key"] is not None
 
     def sources():
         return [
@@ -885,6 +895,55 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
     assert sum(item["data"]["frames"] for item in items) == 180
 
 
+def install_recognition_fixture(site):
+    """Small wheel inventory with the same two lazy imports as the real recipe."""
+    dependencies = {
+        "faster-whisper": [
+            "av",
+            "ctranslate2",
+            "huggingface-hub",
+            "onnxruntime",
+            "tokenizers",
+            "tqdm; python_version >= '3.12'",
+            "unused; extra == 'test'",
+        ],
+        "ctranslate2": ["numpy"],
+        "tqdm": ["fixture-progress-io"],
+        "av": [],
+        "huggingface-hub": [],
+        "numpy": [],
+        "onnxruntime": [],
+        "tokenizers": [],
+        "fixture-progress-io": [],
+    }
+    for name, requirements in dependencies.items():
+        module = name.replace("-", "_")
+        entry = f"{module}.py" if name == "fixture-progress-io" else f"{module}/__init__.py"
+        sources = {entry: b""}
+        if name == "faster-whisper":
+            sources[entry] = b"import tqdm\n\nclass WhisperModel: pass\n"
+        elif name == "tqdm":
+            sources[entry] = b"import fixture_progress_io\n"
+        elif name == "ctranslate2":
+            sources["ctranslate2/_ext.so"] = b"original native code"
+        elif name == "av":
+            sources["av/stream.py"] = b"\n"
+            sources["av/subtitles/__init__.py"] = b"\n"
+            sources["av/subtitles/stream.py"] = b"\n"
+        elif name == "numpy":
+            sources["numpy/fft.py"] = b"\n"
+        for path, content in sources.items():
+            file = site / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(content)
+        info = site / f"{module}-1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(
+            f"Name: {name}\nVersion: 1.0\n" + "".join(f"Requires-Dist: {req}\n" for req in requirements)
+        )
+        (info / "RECORD").write_text("".join(f"{path},,\n" for path in sources))
+
+
 @pytest.mark.parametrize(
     "changed",
     [
@@ -905,49 +964,10 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
     video, _, pack = scenes
     monkeypatch.setenv("FIXTURE_STAGE_SETTING", "not part of the recognizer contract")
     runtime = tmp_path / "runtime/bin"
+    site = runtime / "fixture-site"
+    native = site / "ctranslate2/_ext.so"
     if changed.startswith(("native-", "dependency-")):
-        site = runtime / "fixture-site"
-        dependencies = {
-            "faster-whisper": [
-                "av",
-                "ctranslate2",
-                "huggingface-hub",
-                "onnxruntime",
-                "tokenizers",
-                "tqdm; python_version >= '3.12'",
-                "unused; extra == 'test'",
-            ],
-            "ctranslate2": ["numpy"],
-            "tqdm": ["fixture-progress-io"],
-            "av": [],
-            "huggingface-hub": [],
-            "numpy": [],
-            "onnxruntime": [],
-            "tokenizers": [],
-            "fixture-progress-io": [],
-        }
-        for name, requirements in dependencies.items():
-            module = name.replace("-", "_")
-            package = site / module
-            entry = f"{module}.py" if name == "fixture-progress-io" else f"{module}/__init__.py"
-            (site / entry).parent.mkdir(parents=True, exist_ok=True)
-            source = ""
-            if name == "faster-whisper":
-                source = "import tqdm\n\nclass WhisperModel: pass\n"
-            elif name == "tqdm":
-                source = "import fixture_progress_io\n"
-            (site / entry).write_text(source)
-            info = site / f"{module}-1.0.dist-info"
-            info.mkdir()
-            (info / "METADATA").write_text(
-                f"Name: {name}\nVersion: 1.0\n" + "".join(f"Requires-Dist: {req}\n" for req in requirements)
-            )
-            files = f"{entry},,\n"
-            if name == "ctranslate2":
-                native = package / "_ext.so"
-                native.write_bytes(b"original native code")
-                files += f"{module}/_ext.so,,\n"
-            (info / "RECORD").write_text(files)
+        install_recognition_fixture(site)
     approve_style(video)
     assert "Waiting for gate 'g3'" in invoke("tick", video.name)
     calls = runtime / "recognitions"
