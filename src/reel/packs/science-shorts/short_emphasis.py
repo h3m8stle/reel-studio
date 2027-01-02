@@ -89,23 +89,9 @@ def kinetic_track(track: CaptionTrack, evidence: bytes, duration_ms: int) -> Cap
                 raise ValueError(f"{message}: {text[a:b]} has no visible frame")
             targets.append(dict(start=a, end=b, start_ms=start, end_ms=end, trusted=True))
         offset += len(tokens)
-        cuts = []
-        if len(_key(text)) > 22:
-            choices = [
-                (abs(len(_key(text[:i])) - len(_key(text[i + 1 :]))), i)
-                for i, c in enumerate(text)
-                if c == " "
-                and not any(a < i < b for a, b in spans)
-                and max(len(_key(text[:i])), len(_key(text[i + 1 :]))) <= 26
-            ]
-            # Character counts only choose a legal break. If none exists, AppKit
-            # measures the intact row with the actual emphasis font.
-            if choices:
-                cuts.append(min(choices)[1])
         groups.append(
             {
                 "cue_count": count,
-                "breaks": cuts,
                 "targets": targets,
                 "protected": [{"start": a, "end": b} for a, b in spans],
             }

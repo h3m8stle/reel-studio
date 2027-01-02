@@ -9,7 +9,7 @@ from html import escape
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
-from reel.captions import CaptionRevisionInputs, CaptionTrack
+from reel.captions import CaptionRange, CaptionRevisionInputs, CaptionTrack
 
 
 class Plate(TypedDict):
@@ -25,6 +25,16 @@ class CaptionArea(NamedTuple):
     width: int
     height: int
     fps: int
+
+
+def _wraps(line: str, focus: CaptionRange | None, cuts: list[int]) -> list[list[list[str]]]:
+    def row(start: int, end: int) -> list[str]:
+        if focus and start <= focus.start < focus.end <= end:
+            return [line[start : focus.start], line[focus.start : focus.end], line[focus.end : end]]
+        return [line[start:end], "", ""]
+
+    end = len(line)
+    return [[row(0, end)], *[[row(0, cut), row(cut + 1, end)] for cut in cuts]]
 
 
 def presentation(
@@ -48,31 +58,37 @@ def presentation(
     visual = track.present("emphasis", inputs=revision)
     if sum(c.emphasis is not None for c in visual.cues) != sum(len(g.targets) for g in track.groups):
         raise ValueError("kinetic requires verified timing inside the source cue")
+    layouts = []
     requests = []
     plates: list[Plate] = []
     accents = iter(c.emphasis for c in visual.cues if c.emphasis)
     cues = iter(visual.cues)
     for group, phrase in zip(track.groups, track.phrases, strict=True):
         focus = next(accents) if group.targets else None
-        rows = [[line, "", ""] for line in phrase.lines]
-        accent = ""
-        if focus:
-            line = phrase.lines[focus.line]
-            accent = line[focus.start : focus.end]
-            rows[focus.line] = [line[: focus.start], accent, line[focus.end :]]
+        (line,) = phrase.lines
+        accent = line[focus.start : focus.end] if focus else ""
+        cuts = [
+            i
+            for i, char in enumerate(line)
+            if char == " " and not any(span.start < i < span.end for span in group.protected)
+        ]
+
+        layouts.append({"text": line, "choices": _wraps(line, focus, cuts)})
         # Entry uses the same measured line geometry, with a small two-frame lift.
         for cue in cues:
             first, stop = frame(cue.start_ms), frame(cue.end_ms)
             active = cue.emphasis is not None
             for lift, end in ((5, min(first + 2, stop) if active else first), (0, stop)):
                 if first < end:
-                    requests.append({"rows": rows, "lift": lift, "active": active})
+                    requests.append({"layout": len(layouts) - 1, "lift": lift, "active": active})
                     plates.append(Plate(first=first, stop=end, emphasis=accent if active else "", png=""))
                     first = end
             if cue.end_ms == phrase.end_ms:
                 break
     (scratch / "kinetic.js").write_bytes(source)
-    (scratch / "plates.json").write_bytes(json.dumps({"layout": area._asdict(), "states": requests}).encode())
+    (scratch / "plates.json").write_bytes(
+        json.dumps({"layout": area._asdict(), "layouts": layouts, "states": requests}).encode()
+    )
     subprocess.run(["osascript", "-l", "JavaScript", "kinetic.js"], cwd=scratch, shell=False, check=True)
     for index, plate in enumerate(plates):
         plate["png"] = base64.b64encode((scratch / f"{index}.png").read_bytes()).decode("ascii")

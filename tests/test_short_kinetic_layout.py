@@ -4,17 +4,23 @@ import sys
 
 import pytest
 from test_science_shorts import add_take, make_short, seed_recording, stub_word_times
-from test_short_scenes import select_captions
+from test_short_scenes import decode, select_captions
 
 from reel.cli import main
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
-@pytest.mark.parametrize(("letter", "fits"), [("i", True), ("W", False)], ids=["fits", "too-wide"])
-def test_kinetic_measures_intact_caption_without_legal_break(channel, tmp_path, monkeypatch, letter, fits):
-    # Equal character counts and a single candidate break, inside the protected
-    # emphasis. Narrow glyphs fit intact; wide glyphs still fail at minimum size.
-    left, right = letter * 18, letter * 20 + "."
+@pytest.mark.parametrize(
+    ("left", "right", "wrapped"),
+    [
+        ("i" * 12, "i" * 16 + ".", False),
+        ("i" * 18, "W" * 20 + ".", True),
+    ],
+    ids=["intact-narrow", "wrap-over-26"],
+)
+def test_kinetic_fits_caption_by_glyph_width(channel, tmp_path, monkeypatch, left, right, wrapped):
+    # The asymmetric cue needs a wrap to fit at readable size, but every break
+    # outside “ngưng tụ” leaves a row longer than 26 characters.
     payoff = f"{left} ngưng tụ {right}"
     narration = f"Vì sao ướt? Hơi lạnh đi. {payoff}"
     runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False)
@@ -27,14 +33,8 @@ def test_kinetic_measures_intact_caption_without_legal_break(channel, tmp_path, 
 
     result = runner.invoke(main, ["tick", video.name])
     artifacts = video / "artifacts"
-    assert f"{left} ngưng\ntụ {right}" in (artifacts / "plan/captions.srt").read_text()
+    assert payoff in " ".join((artifacts / "plan/captions.srt").read_text().split())
     style = artifacts / "style"
-    if not fits:
-        assert result.exit_code == 1, result.output
-        assert f"Kinetic caption cannot fit the phone-safe area: {payoff}" in result.output
-        assert not style.exists()
-        return
-
     assert result.exit_code == 0, result.output
     assert "Waiting for gate 'style'" in result.output
     board = (style / "payoff.svg").read_text()
@@ -43,4 +43,16 @@ def test_kinetic_measures_intact_caption_without_legal_break(channel, tmp_path, 
         board,
     )
     assert [(first, stop) for first, stop, _ in plates] == [("63", "65"), ("65", "78")]
-    assert all(base64.b64decode(png, validate=True).startswith(b"\x89PNG\r\n\x1a\n") for _, _, png in plates)
+    image = tmp_path / "payoff.png"
+    image.write_bytes(base64.b64decode(plates[-1][2], validate=True))
+    rgb = decode(image, "-vf", "format=rgb24")
+    rows = []
+    stride = 960 * 3
+    for y in range(236):
+        stripe = rgb[y * stride : (y + 1) * stride]
+        if any(value > 175 for value in stripe[1::3]):
+            rows.append(y)
+            assert not any(value > 175 for value in stripe[1 : 40 * 3 : 3])
+            assert not any(value > 175 for value in stripe[920 * 3 + 1 :: 3])
+    assert rows
+    assert (max(rows) - min(rows) > 90) == wrapped

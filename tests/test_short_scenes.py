@@ -96,6 +96,13 @@ import array, json, sys, wave
 from pathlib import Path
 work = Path(__file__).parent
 if sys.argv[-1] == "short_recognizer_identity.py":
+    site = work / "fixture-site"
+    if site.exists():
+        import runpy
+        sys.path.insert(0, str(site))
+        probe = runpy.run_path(sys.argv[-1])
+        print(probe["runtime_digest"]())
+        sys.exit(0)
     contract = work / "contract"
     print(contract.read_text() if contract.exists() else "Fixture recognizer contract")
     sys.exit(0)
@@ -856,12 +863,38 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
     assert sum(item["data"]["frames"] for item in items) == 180
 
 
-@pytest.mark.parametrize("changed", ["script", "recognizer", "contract", "receipt"])
+@pytest.mark.parametrize(
+    "changed", ["script", "recognizer", "contract", "receipt", "native-replaced", "native-missing"]
+)
 def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_path, changed):
     video, _, pack = scenes
+    runtime = tmp_path / "runtime/bin"
+    if changed.startswith("native-"):
+        site = runtime / "fixture-site"
+        for name in (
+            "av",
+            "ctranslate2",
+            "faster-whisper",
+            "huggingface-hub",
+            "numpy",
+            "onnxruntime",
+            "tokenizers",
+        ):
+            module = name.replace("-", "_")
+            package = site / module
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("")
+            info = site / f"{module}-1.0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+            files = f"{module}/__init__.py,,\n"
+            if name == "ctranslate2":
+                native = package / "_ext.so"
+                native.write_bytes(b"original native code")
+                files += f"{module}/_ext.so,,\n"
+            (info / "RECORD").write_text(files)
     approve_style(video)
     assert "Waiting for gate 'g3'" in invoke("tick", video.name)
-    runtime = tmp_path / "runtime/bin"
     calls = runtime / "recognitions"
     before = calls.read_bytes()
     if changed == "recognizer":
@@ -869,6 +902,10 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
             script.write("\n# A new recognition recipe.\n")
     elif changed == "contract":
         (runtime / "contract").write_text("changed fixture runtime package version")
+    elif changed == "native-replaced":
+        native.write_bytes(b"modified native code")
+    elif changed == "native-missing":
+        native.unlink()
     elif changed == "receipt":
         receipt = video / "artifacts/extract/speech.json"
         data = json.loads(receipt.read_bytes())
@@ -900,8 +937,16 @@ def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_pat
     else:
         with extractor.open("a") as script:
             script.write("\n# Re-extract this final through the real speech check.\n")
-    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
-    assert calls.read_bytes().startswith(before + b"recognize\n")
+    if changed == "native-missing":
+        receipt = video / "artifacts/extract/speech.json"
+        approved = receipt.read_bytes()
+        failed = invoke("tick", video.name, success=False)
+        assert "Cannot verify the local Whisper recognition contract" in failed
+        assert calls.read_bytes() == before
+        assert receipt.read_bytes() == approved
+    else:
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+        assert calls.read_bytes().startswith(before + b"recognize\n")
 
 
 def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_srt(scenes, tmp_path):

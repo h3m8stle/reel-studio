@@ -61,9 +61,10 @@ def checked_recognition(wav: Path, script: bytes, work: Path) -> Recognition:
     probe = Path(__file__).with_name("short_recognizer_identity.py").read_bytes()
     (work / "recognize.py").write_bytes(source)
     (work / "short_recognizer_identity.py").write_bytes(probe)
-    command = [str(python), "-I", "-B", "--", "recognize.py"]
+    # Run the same sources the probe identified, not an existing site bytecode cache.
+    command = [str(python), "-I", "-B", "-X", f"pycache_prefix={work / 'pycache'}", "--"]
     contract = subprocess.run(
-        [str(python), "-I", "-B", "--", "short_recognizer_identity.py"],
+        [*command, "short_recognizer_identity.py"],
         cwd=work,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -75,7 +76,7 @@ def checked_recognition(wav: Path, script: bytes, work: Path) -> Recognition:
     # The normalized WAV contains the exact PCM, channels and sample clock sent to
     # recognition, including any silence the current MP4 adds to the presentation.
     key = (
-        "short-speech-v1",
+        "short-speech-v2",
         _digest(wav),
         sha256(script).hexdigest(),
         sha256(source).hexdigest(),
@@ -89,7 +90,12 @@ def checked_recognition(wav: Path, script: bytes, work: Path) -> Recognition:
         return Recognition(key, rows)
     with wav.open("rb") as stream:
         result = subprocess.run(
-            command, cwd=work, stdin=stream, stdout=subprocess.PIPE, shell=False, check=False
+            [*command, "recognize.py"],
+            cwd=work,
+            stdin=stream,
+            stdout=subprocess.PIPE,
+            shell=False,
+            check=False,
         )
     if result.returncode:
         raise ValueError("Cannot verify Vietnamese speech in the final MP4. See recognizer error above.")
