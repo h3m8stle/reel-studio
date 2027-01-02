@@ -227,6 +227,8 @@ def status(video: str) -> None:
     for stage, progress in report.stages.items():
         detail = f" — {progress.detail}" if progress.detail else ""
         click.echo(f"{stage}: {progress.status}{detail}")
+    for detail in report.check_details:
+        click.echo(detail)
     for review in report.gates:
         show_review(review)
     if report.error:

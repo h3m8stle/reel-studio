@@ -54,7 +54,7 @@ from reel.channel import (
     open_directory_nofollow,
     validate_name,
 )
-from reel.checks import BlockingCheckError, CheckResult, StageChecks
+from reel.checks import BlockingCheckError, CheckDetails, CheckResult, StageChecks, recorded_check_details
 from reel.cross_review import (
     MAX_REVIEWS,
     MAX_RUNS,
@@ -412,6 +412,16 @@ def find_video(root: Path, name: str) -> Path:
 
 def _channel_video(root: Path, name: str) -> Path:
     return channel_path(root, find_video(root, name))
+
+
+def _check_details(root: Path, video: Path) -> CheckDetails:
+    root = root.resolve()
+    try:
+        relative = _channel_video(root, video.name).relative_to(root)
+    except ReelError:
+        # Other video operations may use external storage; local diagnostics may not.
+        relative = None
+    return CheckDetails(root, relative)
 
 
 def _read_video_state(video: Path) -> VideoState:
@@ -1285,6 +1295,7 @@ def cross_review_summary(
 class StageReport:
     status: StageStatus | Literal["stale", "waiting", "missing", "blocked", "modified"]
     detail: str | None = None
+    failed_items: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1295,6 +1306,7 @@ class VideoStatus:
     # A tick was changing the state, so only recorded progress is shown and no gates.
     deferred: bool = False
     g1_revision: G1Revision | None = None
+    check_details: tuple[str, ...] = ()
 
 
 def stage_input_paths(video: Path, pipeline: ResolvedPipeline) -> dict[str, Path]:
@@ -1496,7 +1508,8 @@ def foreach_report(stage: Stage, plan: ForeachPlan, status: StageStatus) -> Stag
         details.append(detail if detail.startswith(label) else f"{label}: {report.status} ({detail})")
     if len(pending) > 5:
         details.append(f"{len(pending) - 5} more")
-    return StageReport(pending[0][1].status, f"{progress}. {'; '.join(details)}")
+    failed = tuple(item for item, report in pending if report.status == "failed")
+    return StageReport(pending[0][1].status, f"{progress}. {'; '.join(details)}", failed_items=failed)
 
 
 def verify_earlier_gates(
@@ -2095,6 +2108,23 @@ def deferred_status(state: VideoState) -> VideoStatus:
     return VideoStatus(reports, deferred=True, g1_revision=state.g1_revision)
 
 
+def _status_check_details(root: Path, video: Path, state: VideoState, status: VideoStatus) -> VideoStatus:
+    if not state.check_results:
+        return status
+    failures: dict[str, set[str]] = {}
+    for stage, report in status.stages.items():
+        progress = state.stages[stage]
+        if progress.status == "failed" and progress.error:
+            failures.setdefault("", set()).update(progress.error.split("; "))
+        for item in report.failed_items:
+            if error := progress.items[item].error:
+                failures[f"{stage}[{item}]"] = set(error.split("; "))
+    if not failures:
+        return status
+    details = recorded_check_details(_check_details(root, video), state.check_results, failures)
+    return replace(status, check_details=details)
+
+
 # How often `reel status` inspects a v2 video again when its state changed meanwhile.
 STATUS_ATTEMPTS = 3
 
@@ -2114,7 +2144,7 @@ def video_status(root: Path, name: str) -> VideoStatus:
         except (ReelError, OSError) as error:
             status = VideoStatus(recorded_reports(state), error=str(error), g1_revision=state.g1_revision)
         if state.schema_version != 2:
-            return status
+            return _status_check_details(root, video, state, status)
         if tick_active(video):
             return deferred_status(VideoState.load(video))
         if identity != state_identity(video):
@@ -2123,17 +2153,20 @@ def video_status(root: Path, name: str) -> VideoStatus:
         for stage, progress in state.stages.items():
             if progress.status != "running":
                 continue
-            detail = status.stages[stage].detail
+            report = status.stages[stage]
+            detail = report.detail
             if progress.active_items is not None:
                 recorded = foreach_progress_detail(stage, progress)
-                if detail and status.stages[stage].status != "running":
+                if detail and report.status != "running":
                     recorded = f"{recorded}. {detail}"
                 detail = recorded
             interrupted = "Interrupted; run reel tick."
-            status.stages[stage] = StageReport(
-                "blocked", f"{detail.rstrip('.')}. {interrupted}" if detail else interrupted
+            status.stages[stage] = replace(
+                report,
+                status="blocked",
+                detail=f"{detail.rstrip('.')}. {interrupted}" if detail else interrupted,
             )
-        return status
+        return _status_check_details(root, video, state, status)
     return deferred_status(VideoState.load(video))
 
 
@@ -2437,7 +2470,11 @@ def tick_video(
         for check in channel_checks:
             check.validate()
         checks = StageChecks(
-            root, pipeline.pack_dir, (*channel_checks, *pipeline.checks), state.check_results
+            root,
+            _check_details(root, video),
+            pipeline.pack_dir,
+            (*channel_checks, *pipeline.checks),
+            state.check_results,
         )
         declared_gates = {stage.gate for stage in pipeline.stages}
         retired_rejections = [
@@ -2590,7 +2627,12 @@ def decide_gate(
                 channel = ChannelSettings.read(root / "channel.yaml")
                 declarations = (*declared_checks(root, "channel", channel.checks), *pipeline.checks)
                 checks = StageChecks(
-                    root, pipeline.pack_dir, declarations, state.check_results, blocking_only=True
+                    root,
+                    _check_details(root, video),
+                    pipeline.pack_dir,
+                    declarations,
+                    state.check_results,
+                    blocking_only=True,
                 )
                 hashes = check_reviewed_artifacts(
                     video,
@@ -2874,7 +2916,14 @@ def decide_foreach_gate(
 
     channel = ChannelSettings.read(root / "channel.yaml")
     declarations = (*declared_checks(root, "channel", channel.checks), *pipeline.checks)
-    checks = StageChecks(root, pipeline.pack_dir, declarations, state.check_results, blocking_only=True)
+    checks = StageChecks(
+        root,
+        _check_details(root, video),
+        pipeline.pack_dir,
+        declarations,
+        state.check_results,
+        blocking_only=True,
+    )
     try:
         verify_reviewed_items(video, stage, hashes, checks, lock_fd, warn)
         settings = VideoSettings.read(video / "video.yaml")

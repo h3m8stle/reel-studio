@@ -9,7 +9,7 @@ from hashlib import sha256
 import pytest
 import yaml
 from click.testing import CliRunner
-from pipeline_helpers import approve_positioning, replacement_positioning
+from pipeline_helpers import approve_positioning, declare_check, replacement_positioning
 
 from reel import video as video_module
 from reel.artifacts import Promotion
@@ -638,6 +638,82 @@ def add_clip_check(pack):
         "uses": ["check-clip.py"],
     }
     manifest.write_text(yaml.safe_dump(data))
+
+
+def test_cached_check_details_follow_video_and_current_item_scope(channel, scene_pack):
+    pack, plan, brief = scene_pack
+    checker = pack / "check-scope.sh"
+    checker.write_text(
+        "printf '.\\n' >> scope.runs\nprintf 'DETAIL-RUN-%d\\n' \"$(wc -l < scope.runs)\"\nexit 1\n"
+    )
+    declare_check(pack, "pack.yaml", "scoped", "clip", ["sh", checker.name], uses=[checker.name])
+    intro = "- {id: intro, data: {text: same}}\n"
+    end = "- {id: end, data: {text: same}}\n"
+    plan.write_text(intro + end)
+    start(brief)
+
+    assert "DETAIL-RUN-1" in failure("tick", "rain")
+    assert "cached result: DETAIL-RUN-1" in failure("tick", "rain")
+    plan.write_text(end + intro)
+    assert "DETAIL-RUN-2" in failure("tick", "rain")
+
+    invoke("new", "other", "--pipeline", "demo.scenes", "--brief", str(brief))
+    assert "DETAIL-RUN-3" in failure("tick", "other")
+    assert "cached result: DETAIL-RUN-3" in failure("tick", "other")
+    rain = invoke("status", "rain")
+    assert "render[intro]: Check pack demo/scoped did not pass for artifact 'clip': DETAIL-RUN-1" in rain
+    assert "render[end]: Check pack demo/scoped did not pass for artifact 'clip': DETAIL-RUN-2" in rain
+    assert "DETAIL-RUN-3" not in rain
+    other = invoke("status", "other")
+    assert "DETAIL-RUN-3" in other
+    assert "DETAIL-RUN-1" not in other
+    assert "DETAIL-RUN-2" not in other
+    assert (pack / "scope.runs").read_text().splitlines() == [".", ".", "."]
+
+    # Status sees the current list before a tick can prune the retired item's record.
+    (channel / "videos/rain/artifacts/write/scenes.yaml").write_text(end)
+    current = invoke("status", "rain")
+    assert "DETAIL-RUN-2" in current
+    assert "DETAIL-RUN-1" not in current
+
+
+def test_interrupted_foreach_status_keeps_other_failed_item_detail(channel, scene_pack, monkeypatch):
+    pack, plan, brief = scene_pack
+    add_clip_check(pack)
+    intro = "- {id: intro, data: {text: bad intro}}\n"
+    end = "- {id: end, data: {text: end}}\n"
+    plan.write_text(intro + end)
+    start(brief)
+    first = failure("tick", "rain")
+    assert "render[intro]: failed" in first
+    assert "Detailed check output" in first
+
+    plan.write_text(end + intro)
+    install = Promotion.install
+
+    def interrupt(promotion, candidate):
+        if promotion.item == "end":
+            raise KeyboardInterrupt
+        install(promotion, candidate)
+
+    monkeypatch.setattr(Promotion, "install", interrupt)
+    assert "Aborted!" in failure("tick", "rain")
+
+    status = invoke("status", "rain")
+    assert "render: blocked" in status
+    assert "render[end]" in status
+    assert "Interrupted; run reel tick." in status
+    assert (
+        "render[intro]: Check pack demo/clip-ok did not pass for artifact 'clip': Detailed check output"
+        in status
+    )
+
+    (channel / "videos/rain/artifacts/write/scenes.yaml").write_text(end)
+    retired = invoke("status", "rain")
+    assert "Interrupted; run reel tick." in retired
+    assert "render[intro]" not in retired
+    assert "Detailed check output" not in retired
+    assert (pack / "check-log").read_text().splitlines() == ["bad intro", "end"]
 
 
 def test_approval_reruns_only_the_checks_of_edited_items(channel, scene_pack):
