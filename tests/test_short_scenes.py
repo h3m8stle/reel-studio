@@ -281,8 +281,16 @@ def test_kinetic_needs_only_the_selected_phrase(channel, tmp_path, monkeypatch, 
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
-@pytest.mark.parametrize(("tail", "heard_tail"), [("nguội đi.", "gội đi."), ("lắng xuống.", "lắng xuống.")])
-def test_kinetic_keeps_short_connective_cues_quiet(channel, tmp_path, monkeypatch, tail, heard_tail):
+@pytest.mark.parametrize(
+    ("tail", "heard_tail"),
+    [
+        ("nguội đi.", "gội đi."),
+        ("lắng xuống.", "lắng xuống."),
+        ("Nhìn phía bên ngoài,", "Nhìn phía bên ngoài,"),
+        ("Hạt nước tạo thành.", "Hạt nước tạo thành."),
+    ],
+)
+def test_kinetic_leaves_cues_without_meaning_units_quiet(channel, tmp_path, monkeypatch, tail, heard_tail):
     runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False)
     narration = f"Mặt ngoài. Chúng đến từ hơi nước trong không khí. {tail}"
     _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{narration} [C1]")
@@ -328,14 +336,21 @@ def test_short_storyboard_loops_approved_kinetic_plates(channel, tmp_path, monke
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
-def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("payoff", "accent", "accent_frames"),
+    [
+        ("Nước tạo ra những giọt nhỏ xíu.", "giọt nhỏ", (139, 154)),
+        ("Nước ngưng tụ (condensation).", "ngưng tụ", (112, 127)),
+    ],
+)
+def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch, payoff, accent, accent_frames):
     invoke("pack", "add", "science-shorts")
     brief = tmp_path / "brief.md"
     brief.write_text("Why is the glass wet?")
     invoke("new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief))
     adapter = SceneAdapter()
     monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
-    narration = "Vì sao mặt ngoài ướt? Hơi lạnh trong không khí kia. Nước tạo ra những giọt nhỏ xíu."
+    narration = f"Vì sao mặt ngoài ướt? Hơi lạnh trong không khí kia. {payoff}"
     _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{narration} [C1]")
     voiced_take(video, tmp_path, monkeypatch, narration=narration)
     artifacts = video / "artifacts"
@@ -367,6 +382,7 @@ def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch):
     assert "Waiting for gate 'g3'" in invoke("tick", video.name)
     assert sources() == original
     assert audio() == sound
+    assert payoff in " ".join((artifacts / "style/storyboard.md").read_text().split())
     updated = json.loads((video / "state.json").read_bytes())
     assert updated["gates"]["g2"] == state["gates"]["g2"]
     for stage in ("voice", "plan", "illustrate"):
@@ -375,7 +391,7 @@ def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch):
     for role, phrase, onset, offset in (
         ("hook", "mặt ngoài", 22, 37),
         ("mechanism", "không khí", 76, 91),
-        ("payoff", "giọt nhỏ", 139, 154),
+        ("payoff", accent, *accent_frames),
     ):
         board = (artifacts / f"style/{role}.svg").read_text()
         images = [dict(re.findall(r'([\w-]+)="([^"]*)"', tag)) for tag in re.findall(r"<image [^>]+>", board)]

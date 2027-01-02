@@ -11,13 +11,18 @@ from scenes import compact
 
 from reel.captions import CaptionTrack
 
+# These Short-specific terms are editorial additions to the planner's protected
+# meaning units. They do not change the source cue, SRT, or plain style.
+_KINETIC_UNITS = {"giọt nhỏ", "ngưng tụ"}
+_WORD = re.compile(r"[\w\u0300-\u036f]+")
+
 
 def _key(text: str) -> str:
     return normalize("NFC", text).casefold()
 
 
 def _phrases(track: CaptionTrack) -> list[tuple[str, int, list[tuple[int, int]]]]:
-    # Retain the planner's protected spans. A final pair can also straddle two source cues.
+    # Retain the planner's protected spans and hold any added term across a cue cut.
     result: list[tuple[str, int, list[tuple[int, int]]]] = []
     for cue, group in zip(track.phrases, track.groups, strict=True):
         text = " ".join(cue.lines)
@@ -25,18 +30,30 @@ def _phrases(track: CaptionTrack) -> list[tuple[str, int, list[tuple[int, int]]]
         count = group.cue_count
         if (
             result
-            and _key(result[-1][0].split()[-1]) == "giọt"
-            and _key(text.split()[0]).rstrip(".,!?;:") == "nhỏ"
+            and _key(f"{result[-1][0].rsplit(maxsplit=1)[-1]} {text.split(maxsplit=1)[0]}").rstrip(".,!?;:")
+            in _KINETIC_UNITS
         ):
             previous, n, prior = result.pop()
             spans = prior + [(a + len(previous) + 1, b + len(previous) + 1) for a, b in spans]
             text = previous + " " + text
             count += n
-        for left, right in pairwise(re.finditer(r"[\w\u0300-\u036f]+", text)):
-            if _key(text[left.start() : right.end()]) == "giọt nhỏ":
-                spans.append((left.start(), right.end()))
-        result.append((text, count, sorted(spans)))
-    return result
+        result.append((text, count, spans))
+
+    return [
+        (
+            text,
+            count,
+            sorted(
+                set(spans)
+                | {
+                    (left.start(), right.end())
+                    for left, right in pairwise(_WORD.finditer(text))
+                    if _key(text[left.start() : right.end()]) in _KINETIC_UNITS
+                }
+            ),
+        )
+        for text, count, spans in result
+    ]
 
 
 def kinetic_track(track: CaptionTrack, evidence: bytes, duration_ms: int) -> CaptionTrack:
@@ -58,22 +75,11 @@ def kinetic_track(track: CaptionTrack, evidence: bytes, duration_ms: int) -> Cap
     offset = 0
     for text, count, spans in _phrases(track):
         tokens = list(re.finditer(r"\S+", text))
-        # Select before checking timing. Short connective cues need no fallback
-        # accent, but a protected phrase can still carry one on its own.
-        focus = spans[0] if spans else None
-        if not spans and len(tokens) > 2:
-            focus = next(
-                (
-                    m.span()
-                    for m in reversed(tokens)
-                    if len(word := _key(m.group()).strip(".,!?;:")) >= 4
-                    and word not in {"những", "trong", "chúng", "nhưng", "được", "cũng", "theo", "không"}
-                ),
-                None,
-            )
         targets = []
-        if focus:
-            a, b = focus
+        if spans:
+            # Accent the first meaningful phrase regardless of whether its timing
+            # is available. Leave a cue with no such phrase quiet.
+            a, b = spans[0]
             indices = [offset + i for i, token in enumerate(tokens) if token.start() < b and token.end() > a]
             if any(i not in anchors or speech[i].start_ms >= speech[i].end_ms for i in indices):
                 raise ValueError(f"{message}: {text[a:b]}")
