@@ -78,7 +78,7 @@ def verify_frames(directory: Path, expected: int, profile: VideoFormat) -> None:
         raise ValueError(f"Expected {expected} decoded frames at 30 fps without gaps.")
 
 
-def assemble(profile: VideoFormat) -> None:
+def assemble(profile: VideoFormat, *, reuse_speech: bool = False) -> None:
     inputs = json.loads(os.environ["REEL_INPUTS"])
     manifest = Path(json.loads(os.environ["REEL_COLLECTIONS"])["clip"])
     staging = Path(os.environ["REEL_STAGING"])
@@ -100,13 +100,16 @@ def assemble(profile: VideoFormat) -> None:
         )
         verify_frames(directory, frames, profile)
         final = directory / "final.mp4"
-        verify_final(final, Path(inputs["script"]), max_seconds=profile.decoder_seconds)
+        verify_final(
+            final, Path(inputs["script"]), max_seconds=profile.decoder_seconds, reuse_speech=reuse_speech
+        )
         final.replace(staging / "final.mp4")
 
 
 if __name__ == "__main__":
-    profile = video_format(sys.argv[1:])
+    reuse = sys.argv[1:] == ["--reuse-speech"]
+    profile = video_format([] if reuse else sys.argv[1:])
     try:
-        assemble(profile)
+        assemble(profile, reuse_speech=reuse)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Cannot assemble {profile.name}: {error}")

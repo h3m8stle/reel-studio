@@ -4,7 +4,7 @@ import json
 import os
 import sys
 from hashlib import file_digest
-from importlib.metadata import version
+from importlib.metadata import distributions, version
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -72,6 +72,7 @@ def _recognize() -> int:
         raise ValueError("Prepare faster-whisper==1.2.1 with av==16.1.0 in the pack runtime.")
     if sys.argv[1:] == ["--check"]:
         print(f"Verified Turbo checkpoint {REVISION} and runtime versions.")
+        print(json.dumps([sys.version, sorted((dist.name, dist.version) for dist in distributions())]))
         return 0
     if not TYPE_CHECKING:
         from faster_whisper import WhisperModel

@@ -7,6 +7,7 @@ import yaml
 from click.testing import CliRunner
 from pipeline_helpers import approve_positioning, replacement_positioning, set_max_retries
 from test_long_pipeline import LongAdapter, mock_long_raster
+from test_media import git
 from test_science_shorts import NARRATION, SCRIPT
 from test_short_scenes import SceneAdapter, invoke, mock_short_raster, voiced_take
 from test_short_scenes import attempts as attempts
@@ -101,6 +102,67 @@ def assert_storyboard(board, colors):
         start = end
     assert start == 180
     return items
+
+
+@pytest.mark.parametrize("storyboard_video", ["short"], indirect=True)
+def test_short_storyboard_rejects_unapproved_timing_before_promotion(storyboard_video):
+    video, _, _, style = storyboard_video
+    artifacts = video / "artifacts"
+    board = artifacts / "collect-scenes"
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    prior = {name: (board / name).read_bytes() for name in ("render.json", "storyboard.html")}
+
+    timing = artifacts / "prepare-scenes/timing.json"
+    approved = timing.read_bytes()
+    timing.write_bytes(approved + b"\n")  # Identical JSON, different approved bytes.
+    error = invoke("tick", video.name, success=False)
+    assert "Stage 'collect-scenes' failed" in error
+    assert "Scene timing differs from the approved caption plan." in error
+    for name, contents in prior.items():
+        assert (board / name).read_bytes() == contents
+    assert not (artifacts / "render").exists()
+    assert gate_revision(video, "style", "style", "approved") == style
+
+
+def test_short_storyboard_media_rules_for_new_and_existing_videos(channel, tmp_path):
+    invoke("pack", "add", "science-shorts")
+    brief = tmp_path / "brief.md"
+    brief.write_text("Why is the glass wet?")
+    invoke("new", "fresh", "--pipeline", "science-shorts.short-storyboard", "--brief", str(brief))
+    fresh = channel / "videos/fresh"
+    media = {
+        "artifacts/style/presentation.json",
+        "artifacts/collect-scenes/storyboard.html",
+        "artifacts/extract/speech.json",
+    }
+    render_list = "artifacts/collect-scenes/render.json"
+    assert set(git(fresh, "check-ignore", "--", *sorted(media), render_list).splitlines()) == media
+
+    invoke("new", "legacy", "--pipeline", "science-shorts.short-storyboard", "--brief", str(brief))
+    legacy = channel / "videos/legacy"
+    ignore = legacy / ".gitignore"
+    previous = "".join(
+        line for line in ignore.read_text().splitlines(keepends=True) if line[1:-1] not in media
+    )
+    previous += "/owner-notes/\n"
+    ignore.write_text(previous)
+    for path in (*media, render_list):
+        artifact = legacy / path
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text("existing artifact")
+    html = "artifacts/collect-scenes/storyboard.html"
+    git(legacy, "add", "--", html)
+
+    # Apply the documented append-only migration; ignored files already staged
+    # in the channel still need to be removed from the index.
+    with ignore.open("a") as rules:
+        rules.writelines(f"/{path}\n" for path in sorted(media))
+    git(legacy, "rm", "--cached", "--", html)
+    assert ignore.read_text().startswith(previous)
+    assert set(git(legacy, "check-ignore", "--", *sorted(media), render_list).splitlines()) == media
+    git(legacy, "add", "--", "artifacts")
+    assert git(legacy, "ls-files", "--", "artifacts").splitlines() == [render_list]
+    assert (legacy / html).read_text() == "existing artifact"
 
 
 def configure_storyboard_diagnostics(channel):
@@ -306,6 +368,15 @@ def test_storyboard_repairs_wait_for_approval_before_render(storyboard_video, at
     assert gate_revision(video, "g2", "script", "approved") == g2
     assert gate_revision(video, "style", "style", "approved") == style
     assert gate_revision(video, "storyboard", "collect-scenes", "approved") == reopened
+    if yaml.safe_load((video / "video.yaml").read_text())["pipeline"] == "science-shorts.short-storyboard":
+        # The ignored preview is missing after a clone, but its retained
+        # render list and reconstructed approval still match exactly.
+        contents = preview.read_bytes()
+        preview.unlink()
+        assert "is complete" in invoke("tick", video.name)
+        assert preview.read_bytes() == contents
+        assert gate_revision(video, "storyboard", "collect-scenes", "approved") == reopened
+        assert attempts.read_text().splitlines() == [*OWNER_COLORS, "#ffff00"]
 
 
 def test_storyboard_allows_g3_rejection_when_redraw_exhausts(storyboard_video, attempts):

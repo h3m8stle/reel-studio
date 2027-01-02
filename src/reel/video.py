@@ -391,14 +391,16 @@ def new_video(root: Path, name: str, pipeline: str, brief: Path) -> None:
 
 def media_ignore_rules(stages: tuple[Stage, ...]) -> Iterator[str]:
     for stage in stages:
-        if not stage.produces_media:
-            continue
         if stage.foreach:
-            yield f"/artifacts/{stage.id}/items/"
+            if stage.produces_media:
+                yield f"/artifacts/{stage.id}/items/"
             continue
-        for path in official_paths(stage).values():
-            literal = "".join("\\" + char if char in r"\*?[] " else char for char in path.as_posix())
-            yield f"/{literal}"
+        if not any(artifact.media for artifact in stage.produces.values()):
+            continue
+        for name, path in official_paths(stage).items():
+            if stage.produces[name].media:
+                literal = "".join("\\" + char if char in r"\*?[] " else char for char in path.as_posix())
+                yield f"/{literal}"
 
 
 def find_video(root: Path, name: str) -> Path:

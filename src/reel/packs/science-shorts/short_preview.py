@@ -23,8 +23,11 @@ def storyboard(inputs: dict[str, str], staging: Path) -> None:
     checked = Path(inputs["caption-presentation"]).read_bytes()
     if sha256(checked).hexdigest() != metadata["caption-presentation"]:
         raise ValueError("Caption presentation differs from the approved preview.")
+    timing_bytes = Path(inputs["timing"]).read_bytes()
+    if sha256(timing_bytes).hexdigest() != metadata["caption-timing"]:
+        raise ValueError("Scene timing differs from the approved caption plan.")
     presentation = json.loads(checked)
-    collect(inputs, staging)
+    collect(inputs, staging, timing_bytes=timing_bytes)
     if presentation["style"] == "plain":
         still_preview(staging, canvas)
         return

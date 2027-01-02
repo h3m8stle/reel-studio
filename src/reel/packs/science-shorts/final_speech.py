@@ -233,6 +233,7 @@ def verify_final(
     max_seconds: int = VideoFormat.decoder_seconds,
     evidence: tuple[Path, Path] | None = None,
     assembly: tuple[Path, Path] | None = None,
+    reuse_speech: bool = False,
 ) -> None:
     """Verify the final mix; the extractor also writes its review evidence."""
     with TemporaryDirectory(dir=os.environ["REEL_STAGING"]) as work, snapshot(final, Path(work)) as private:
@@ -240,7 +241,15 @@ def verify_final(
         # The maker's staged final is checked before promotion; recheck picture
         # coverage in case the official final changed before evidence extraction.
         duration_ms = decode_final(private, wav, max_seconds=max_seconds, check_picture=evidence is not None)
-        cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav), duration_ms)
+        recognition = None
+        if reuse_speech:
+            from short_speech import checked_recognition
+
+            source = script.read_bytes()
+            recognition = checked_recognition(wav, source, Path(work))
+            cues = verify_words(source.decode("utf-8"), recognition.rows, duration_ms)
+        else:
+            cues = verify_words(script.read_text(encoding="utf-8"), recognize(wav), duration_ms)
         if evidence is not None:
             from reel.video_evidence import SceneSpan, extract_evidence
 
@@ -263,16 +272,20 @@ def verify_final(
             timed = Path(work, "narration.json")
             timed.write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
             extract_evidence(private, timed, subtitles, destination, scene_spans=scene_spans)
+            if recognition is not None:
+                recognition.record(Path(os.environ["REEL_STAGING"], "speech.json"))
 
 
 if __name__ == "__main__":
     inputs = json.loads(os.environ["REEL_INPUTS"])
     try:
-        profile = video_format(sys.argv[1:])
+        reuse = sys.argv[1:] == ["--reuse-speech"]
+        profile = video_format([] if reuse else sys.argv[1:])
         verify_final(
             Path(inputs[profile.final_key]),
             Path(inputs["script"]),
             max_seconds=profile.decoder_seconds,
+            reuse_speech=reuse,
             evidence=(Path(inputs["subtitles"]), Path(os.environ["REEL_STAGING"], "evidence")),
             assembly=(Path(inputs["timing"]), Path(json.loads(os.environ["REEL_COLLECTIONS"])["clip"]))
             if "timing" in inputs

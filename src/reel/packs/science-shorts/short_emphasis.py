@@ -98,9 +98,10 @@ def kinetic_track(track: CaptionTrack, evidence: bytes, duration_ms: int) -> Cap
                 and not any(a < i < b for a, b in spans)
                 and max(len(_key(text[:i])), len(_key(text[i + 1 :]))) <= 26
             ]
-            if not choices:
-                raise ValueError(f"Cannot fit kinetic caption without splitting a phrase: {text}")
-            cuts.append(min(choices)[1])
+            # Character counts only choose a legal break. If none exists, AppKit
+            # measures the intact row with the actual emphasis font.
+            if choices:
+                cuts.append(min(choices)[1])
         groups.append(
             {
                 "cue_count": count,

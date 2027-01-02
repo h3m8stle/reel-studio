@@ -31,10 +31,14 @@ function run() {
                 return {runs, width: runs.reduce((sum, run) => sum + run.width, 0)};
             });
         }
-        let size = 64, rows = measure(size);
-        while (rows.some(row => row.width > width - 80)) {
-            if (--size < 36) throw Error('Kinetic caption cannot fit the phone-safe area');
-            rows = measure(size);
+        const tooWide = row => row.width > width - 80;
+        let size = 64, rows = measure(size), wide = rows.findIndex(tooWide);
+        while (wide !== -1) {
+            if (size === 36) {
+                throw Error('Kinetic caption cannot fit the phone-safe area: ' + state.rows[wide].join(''));
+            }
+            rows = measure(--size);
+            wide = rows.findIndex(tooWide);
         }
         rows.forEach((row, i) => {
             let x = (width - row.width) / 2;

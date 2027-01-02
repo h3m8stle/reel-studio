@@ -81,10 +81,12 @@ def prepare(inputs: dict[str, str], staging: Path, format_args: list[str]) -> No
     (staging / "timing.json").write_bytes(metadata)
 
 
-def collect(inputs: dict[str, str], staging: Path) -> None:
+def collect(inputs: dict[str, str], staging: Path, *, timing_bytes: bytes | None = None) -> None:
     manifest = Path(json.loads(os.environ["REEL_COLLECTIONS"])["drawing"])
     members = json.loads(manifest.read_bytes())["items"]
-    items = json.loads(Path(inputs["timing"]).read_bytes(), object_pairs_hook=unique_object)
+    if timing_bytes is None:
+        timing_bytes = Path(inputs["timing"]).read_bytes()
+    items = json.loads(timing_bytes, object_pairs_hook=unique_object)
     for item, member in zip(items, members, strict=True):
         if item["id"] != member["id"]:
             raise ValueError("Drawing collection is not in plan order.")

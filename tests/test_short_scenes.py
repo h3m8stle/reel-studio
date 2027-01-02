@@ -94,10 +94,17 @@ def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short", narration=NAR
         f"""#!{sys.executable}
 import array, json, sys, wave
 from pathlib import Path
-if Path(__file__).with_name("plan-complete").exists() and sys.argv[-1] != 'recognize.py':
+work = Path(__file__).parent
+if sys.argv[-1] == "--check":
+    contract = work / "contract"
+    print(contract.read_text() if contract.exists() else "Fixture recognizer contract")
+    sys.exit(0)
+if (work / "plan-complete").exists() and sys.argv[-1] != 'recognize.py':
     sys.exit("Unexpected repeat transcription")
 words = {words!r}
 if sys.argv[-1] == 'recognize.py':
+    with (work / "recognitions").open("a") as calls:
+        calls.write("recognize\\n")
     with wave.open(sys.stdin.buffer, 'rb') as stream:
         pcm = array.array('i', stream.readframes(stream.getframerate()))
     hz = sum(a < 0 <= b for a, b in zip(pcm, pcm[1:]))
@@ -374,14 +381,17 @@ def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch, pay
 
     original, sound = sources(), audio()
     state = json.loads((video / "state.json").read_bytes())
-    # The final speech check still runs; the planner must never transcribe a second time.
-    (tmp_path / "runtime/bin/plan-complete").touch()
+    # Both final stages still validate the current movie. No stage needs another ASR call.
+    runtime = tmp_path / "runtime/bin"
+    (runtime / "plan-complete").touch()
+    prior_recognitions = (runtime / "recognitions").read_bytes()
     select_captions(video, "kinetic")
     assert "Waiting for gate 'style'" in invoke("tick", video.name)
     approve_style(video)
     assert "Waiting for gate 'g3'" in invoke("tick", video.name)
     assert sources() == original
     assert audio() == sound
+    assert (runtime / "recognitions").read_bytes() == prior_recognitions
     assert payoff in " ".join((artifacts / "style/storyboard.md").read_text().split())
     updated = json.loads((video / "state.json").read_bytes())
     assert updated["gates"]["g2"] == state["gates"]["g2"]
@@ -846,6 +856,54 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
     assert sum(item["data"]["frames"] for item in items) == 180
 
 
+@pytest.mark.parametrize("changed", ["script", "recognizer", "contract", "receipt"])
+def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_path, changed):
+    video, _, pack = scenes
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    runtime = tmp_path / "runtime/bin"
+    calls = runtime / "recognitions"
+    before = calls.read_bytes()
+    if changed == "recognizer":
+        with (pack / "recognize.py").open("a") as script:
+            script.write("\n# A new recognition recipe.\n")
+    elif changed == "contract":
+        (runtime / "contract").write_text("changed fixture runtime package version")
+    elif changed == "receipt":
+        receipt = video / "artifacts/extract/speech.json"
+        data = json.loads(receipt.read_bytes())
+        data["rows"] = "[]"
+        receipt.write_text(json.dumps(data))
+    # Force extraction to run again without editing approved G2 or changing the movie.
+    # The script case changes only the raw script snapshot at the command boundary.
+    extractor = pack / "final_speech.py"
+    if changed == "script":
+        wrapper = pack / "read_script_variant.py"
+        wrapper.write_text(
+            "import json, os, runpy\n"
+            "from pathlib import Path\n"
+            "inputs = json.loads(os.environ['REEL_INPUTS'])\n"
+            "original = Path(inputs['script'])\n"
+            "variant = Path(os.environ['REEL_STAGING'], 'variant.md')\n"
+            "variant.write_bytes(original.read_bytes() + b'\\n')\n"
+            "inputs['script'] = str(variant)\n"
+            "os.environ['REEL_INPUTS'] = json.dumps(inputs)\n"
+            "runpy.run_path('final_speech.py', run_name='__main__')\n"
+        )
+        manifest = pack / "pack.yaml"
+        config = yaml.safe_load(manifest.read_text())
+        for stage in config["pipelines"]["short"]["stages"]:
+            if stage["id"] == "extract":
+                stage["command"][2] = wrapper.name
+                stage["uses"].append(wrapper.name)
+        manifest.write_text(yaml.safe_dump(config))
+    else:
+        with extractor.open("a") as script:
+            script.write("\n# Re-extract this final through the real speech check.\n")
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert calls.read_bytes().startswith(before + b"recognize\n")
+
+
 def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_srt(scenes, tmp_path):
     video, adapter, _ = scenes
     approve_style(video)
@@ -870,6 +928,8 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert json.loads(original)[0]["text"] == "Vì"
     subtitles = (evidence / "subtitles.srt").read_bytes()
     assert len(adapter.judge.calls) == 1
+    recognition_calls = tmp_path / "runtime/bin/recognitions"
+    before = recognition_calls.read_bytes()
     ffmpeg(
         tmp_path,
         "-i",
@@ -897,6 +957,7 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert "extract" in failed
     assert "G2 word 1" in failed
     assert (artifacts / "plan/captions.srt").read_bytes() == subtitles
+    assert recognition_calls.read_bytes() == before + b"recognize\n"
     assert heard.read_bytes() == original
     assert len(adapter.judge.calls) == 1
 

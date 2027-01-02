@@ -541,7 +541,9 @@ class Pipeline(StrictModel):
             if any(artifact.media for artifact in stage.produces.values()):
                 if isinstance(stage, AgentStage):
                     raise ReelError(f"Agent stage {stage.id!r} cannot produce media artifacts.")
-                if not stage.produces_media:
+                # A storyboard already verifies and recollects its entire promotion before
+                # consumers can use the render list, even after downstream work has run.
+                if not stage.produces_media and storyboard_draw_stage(stage, self.stages) is None:
                     raise ReelError(f"Stage {stage.id!r} must produce only media or only text artifacts.")
 
             if stage.has_diagnostics:
