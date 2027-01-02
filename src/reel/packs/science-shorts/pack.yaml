@@ -76,8 +76,9 @@ pipelines:
         command: [python3, -B, storyboard.py, style]
         uses: [storyboard.py, scenes.py, style.py, scene_plan.py, short_captions.py, voice.py,
                video_format.py, science_shorts_runtime_identity.py, raster.js, render.py, short_render.py,
-               plan.py, script_text.py]
-        params: [recording_sha256, art_direction]
+               plan.py, script_text.py, short_emphasis.py, caption_style.py, kinetic.js]
+        params: [recording_sha256, art_direction, caption_style]
+        param_defaults: {caption_style: plain}
         needs: [art, beats, voice, subtitles, scene-list, alignment, script, storyboard-intent]
         gate: style
         produces:
@@ -85,16 +86,18 @@ pipelines:
           mechanism: {path: mechanism.svg, media: true}
           payoff: {path: payoff.svg, media: true}
           storyboard: {path: storyboard.md, media: true}
+          caption-presentation: {path: presentation.json, media: true}
       - &short-prepare-scenes
         id: prepare-scenes
         executor: command
         command: [python3, -B, storyboard.py, prepare]
         uses: [storyboard.py, scenes.py, style.py, scene_plan.py, short_captions.py, voice.py,
                video_format.py, science_shorts_runtime_identity.py, raster.js, render.py, short_render.py,
-               plan.py, script_text.py]
-        params: [recording_sha256, art_direction]
+               plan.py, script_text.py, short_emphasis.py, caption_style.py, kinetic.js]
+        params: [recording_sha256, art_direction, caption_style]
+        param_defaults: {caption_style: plain}
         needs: [hook, mechanism, payoff, art, beats, voice, subtitles, scene-list,
-                alignment, script, storyboard-intent, storyboard]
+                alignment, script, storyboard-intent, storyboard, caption-presentation]
         produces:
           drawing-list: {path: briefs.json}
           timing: {path: timing.json}
@@ -125,16 +128,17 @@ pipelines:
         executor: command
         command: [python3, -B, short_render.py]
         uses: [short_render.py, render.py, raster.js, scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
-        needs: [hook, timing]
+        needs: [hook, timing, caption-presentation]
         foreach: {artifact: render-list, format: json}
         produces:
           clip: {path: clip.mp4, media: true}
       - &short-final
         id: final
         executor: command
-        command: [python3, -B, assemble.py]
-        uses: [assemble.py, final_audio.py, audio_snapshot.py, final_speech.py,
-               recognize.py, plan.py, script_text.py, voice.py, video_format.py]
+        command: [python3, -B, short_assemble.py]
+        uses: [short_assemble.py, assemble.py, short_extract.py, final_audio.py, audio_snapshot.py,
+               final_speech.py, short_speech.py, short_recognizer_identity.py, recognize.py,
+               plan.py, script_text.py, voice.py, video_format.py]
         params: [recording_sha256]
         needs: [timing, voice, script, subtitles]
         needs_collections: [clip]
@@ -145,13 +149,14 @@ pipelines:
       - &short-extract
         id: extract
         executor: command
-        command: [python3, -B, final_speech.py]
-        uses: [final_audio.py, audio_snapshot.py, final_speech.py,
-               recognize.py, plan.py, script_text.py, voice.py, video_format.py]
+        command: [python3, -B, short_extract.py]
+        uses: [short_extract.py, final_audio.py, audio_snapshot.py, final_speech.py, short_speech.py,
+               short_recognizer_identity.py, recognize.py, plan.py, script_text.py, voice.py, video_format.py]
         needs: [final, script, subtitles, timing]
         needs_collections: [clip]
         produces:
           evidence: {path: evidence, media: true}
+          speech-cache: {path: speech.json, media: true}
       - &short-judge
         id: judge
         executor: agent
@@ -331,14 +336,15 @@ pipelines:
       - *short-draw
       - id: collect-scenes
         executor: command
-        command: [python3, -B, storyboard_preview.py]
-        uses: [storyboard_preview.py, scenes.py, style.py, scene_plan.py, voice.py, video_format.py]
-        needs: [timing]
+        command: [python3, -B, short_preview.py]
+        uses: [short_preview.py, storyboard_preview.py, caption_style.py, scenes.py, style.py,
+               scene_plan.py, voice.py, video_format.py]
+        needs: [timing, hook, caption-presentation]
         needs_collections: [drawing]
         gate: storyboard
         produces:
           render-list: {path: render.json}
-          storyboard-preview: {path: storyboard.html}
+          storyboard-preview: {path: storyboard.html, media: true}
       - *short-render
       - *short-final
       - *short-extract

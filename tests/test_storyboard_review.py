@@ -1,18 +1,23 @@
 import json
 import re
+import shutil
+from hashlib import sha256
 from html import unescape
+from pathlib import Path
 
 import pytest
 import yaml
 from click.testing import CliRunner
 from pipeline_helpers import approve_positioning, replacement_positioning, set_max_retries
 from test_long_pipeline import LongAdapter, mock_long_raster
+from test_media import git
 from test_science_shorts import NARRATION, SCRIPT
 from test_short_scenes import SceneAdapter, invoke, mock_short_raster, voiced_take
 from test_short_scenes import attempts as attempts
 from test_short_scenes import muxes as muxes
 from test_video_review import defect
 
+from reel import pack as pack_module
 from reel.agents import AGENT_ADAPTERS
 from reel.artifacts import Promotion
 from reel.channel import ReelError
@@ -79,6 +84,59 @@ def gate_revision(video, gate, stage, status="waiting"):
     return shown.split("Revision: ", 1)[1].splitlines()[0]
 
 
+@pytest.mark.parametrize("storyboard_video", ["long"], indirect=True)
+def test_completed_long_keeps_g3_across_short_pack_update(storyboard_video, tmp_path, monkeypatch):
+    video, adapter, *_ = storyboard_video
+    installed = video.parents[1] / "packs/science-shorts"
+    previous = installed / "pack.yaml"
+    previous_pack = yaml.safe_load(previous.read_text())
+    del previous_pack["pipelines"]["short-storyboard"]
+    previous.write_text(yaml.safe_dump(previous_pack))
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    invoke("approve", video.name, "storyboard", gate_revision(video, "storyboard", "collect-scenes"))
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    revision = gate_revision(video, "g3", "final")
+    invoke("approve", video.name, "g3", revision)
+    before = invoke("status", video.name)
+    calls = list(adapter.calls)
+
+    kit_source = Path(__file__).resolve().parents[1] / "src/reel/packs/science-shorts"
+    kit = tmp_path / "kit"
+    # Retain the scaled Long test limits, but install the current Short recipes
+    # and shared code from the kit, not an invented edit to a Short-only file.
+    update = kit / "science-shorts"
+    shutil.copytree(kit_source, update, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(installed / "long_format.py", update / "long_format.py")
+    manifest = update / "pack.yaml"
+    pack = yaml.safe_load(manifest.read_text())
+    pack["checks"]["long-final-duration"]["builtin"]["min_seconds"] = 6
+    manifest.write_text(yaml.safe_dump(pack))
+    monkeypatch.setattr(pack_module, "kit_packs_dir", lambda: kit)
+    assert "Updated pack 'science-shorts'" in invoke("pack", "update", "science-shorts", "--force")
+    assert invoke("status", video.name) == before
+    assert gate_revision(video, "g3", "final", "approved") == revision
+    assert "is complete" in invoke("tick", video.name)
+    assert adapter.calls == calls
+
+
+def test_212_preserves_fingerprinted_long_pack_contract():
+    # Frozen from the pre-#212 kit (89da8b2), independent of checkout history.
+    root = Path(__file__).resolve().parents[1] / "src/reel/packs/science-shorts"
+    pack = yaml.safe_load((root / "pack.yaml").read_text())
+    profiles = {name: pack["pipelines"][name] for name in ("long", "long-storyboard")}
+    checks = {name: check for name, check in pack["checks"].items() if name.startswith("long-")}
+    names = {
+        file
+        for profile in profiles.values()
+        for stage in profile["stages"]
+        for file in (*stage.get("uses", []), *([stage["prompt"]] if "prompt" in stage else []))
+    }
+    names.update(file for check in checks.values() for file in check.get("uses", []))
+    digest = {file: sha256((root / file).read_bytes()).hexdigest() for file in names}
+    snapshot = json.dumps([profiles, checks, digest], sort_keys=True).encode()
+    assert sha256(snapshot).hexdigest() == "e5a0439678d76fdb2361dd1973b88034ecb90603424d84c9b3a4df027b2909c4"
+
+
 def assert_storyboard(board, colors):
     items = json.loads((board / "render.json").read_bytes())
     assert [item["id"] for item in items] == SCENES
@@ -103,6 +161,67 @@ def assert_storyboard(board, colors):
     return items
 
 
+@pytest.mark.parametrize("storyboard_video", ["short"], indirect=True)
+def test_short_storyboard_rejects_unapproved_timing_before_promotion(storyboard_video):
+    video, _, _, style = storyboard_video
+    artifacts = video / "artifacts"
+    board = artifacts / "collect-scenes"
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    prior = {name: (board / name).read_bytes() for name in ("render.json", "storyboard.html")}
+
+    timing = artifacts / "prepare-scenes/timing.json"
+    approved = timing.read_bytes()
+    timing.write_bytes(approved + b"\n")  # Identical JSON, different approved bytes.
+    error = invoke("tick", video.name, success=False)
+    assert "Stage 'collect-scenes' failed" in error
+    assert "Scene timing differs from the approved caption plan." in error
+    for name, contents in prior.items():
+        assert (board / name).read_bytes() == contents
+    assert not (artifacts / "render").exists()
+    assert gate_revision(video, "style", "style", "approved") == style
+
+
+def test_short_storyboard_media_rules_for_new_and_existing_videos(channel, tmp_path):
+    invoke("pack", "add", "science-shorts")
+    brief = tmp_path / "brief.md"
+    brief.write_text("Why is the glass wet?")
+    invoke("new", "fresh", "--pipeline", "science-shorts.short-storyboard", "--brief", str(brief))
+    fresh = channel / "videos/fresh"
+    media = {
+        "artifacts/style/presentation.json",
+        "artifacts/collect-scenes/storyboard.html",
+        "artifacts/extract/speech.json",
+    }
+    render_list = "artifacts/collect-scenes/render.json"
+    assert set(git(fresh, "check-ignore", "--", *sorted(media), render_list).splitlines()) == media
+
+    invoke("new", "legacy", "--pipeline", "science-shorts.short-storyboard", "--brief", str(brief))
+    legacy = channel / "videos/legacy"
+    ignore = legacy / ".gitignore"
+    previous = "".join(
+        line for line in ignore.read_text().splitlines(keepends=True) if line[1:-1] not in media
+    )
+    previous += "/owner-notes/\n"
+    ignore.write_text(previous)
+    for path in (*media, render_list):
+        artifact = legacy / path
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text("existing artifact")
+    html = "artifacts/collect-scenes/storyboard.html"
+    git(legacy, "add", "--", html)
+
+    # Apply the documented append-only migration; ignored files already staged
+    # in the channel still need to be removed from the index.
+    with ignore.open("a") as rules:
+        rules.writelines(f"/{path}\n" for path in sorted(media))
+    git(legacy, "rm", "--cached", "--", html)
+    assert ignore.read_text().startswith(previous)
+    assert set(git(legacy, "check-ignore", "--", *sorted(media), render_list).splitlines()) == media
+    git(legacy, "add", "--", "artifacts")
+    assert git(legacy, "ls-files", "--", "artifacts").splitlines() == [render_list]
+    assert (legacy / html).read_text() == "existing artifact"
+
+
 def configure_storyboard_diagnostics(channel):
     manifest = channel / "packs/science-shorts/pack.yaml"
     pack = yaml.safe_load(manifest.read_text())
@@ -111,7 +230,7 @@ def configure_storyboard_diagnostics(channel):
     for output in board["produces"].values():
         output["media"] = True
     board["produces"]["report"] = {"path": "report.txt", "media": True, "diagnostic": True}
-    collector = manifest.parent / "storyboard_preview.py"
+    collector = manifest.parent / board["command"][-1]
     with collector.open("a") as script:
         script.write('\n(staging / "report.txt").write_text("checked")\n')
     # Unlike the bundled foreach renderer, a direct consumer accepts media.
@@ -192,7 +311,7 @@ def test_new_storyboard_producer_regenerates_without_rejecting_stale_pair(channe
     invoke("tick", video.name)
     report = video / "artifacts/collect-scenes/report.txt"
     report.write_text("edited")
-    collector = channel / "packs/science-shorts/storyboard_preview.py"
+    collector = channel / "packs/science-shorts/short_preview.py"
     with collector.open("a") as script:
         script.write('\n(staging / "report.txt").write_text("new producer")\n')
     shown = invoke("gate", "show", video.name, "storyboard")
@@ -306,6 +425,15 @@ def test_storyboard_repairs_wait_for_approval_before_render(storyboard_video, at
     assert gate_revision(video, "g2", "script", "approved") == g2
     assert gate_revision(video, "style", "style", "approved") == style
     assert gate_revision(video, "storyboard", "collect-scenes", "approved") == reopened
+    if yaml.safe_load((video / "video.yaml").read_text())["pipeline"] == "science-shorts.short-storyboard":
+        # The ignored preview is missing after a clone, but its retained
+        # render list and reconstructed approval still match exactly.
+        contents = preview.read_bytes()
+        preview.unlink()
+        assert "is complete" in invoke("tick", video.name)
+        assert preview.read_bytes() == contents
+        assert gate_revision(video, "storyboard", "collect-scenes", "approved") == reopened
+        assert attempts.read_text().splitlines() == [*OWNER_COLORS, "#ffff00"]
 
 
 def test_storyboard_allows_g3_rejection_when_redraw_exhausts(storyboard_video, attempts):

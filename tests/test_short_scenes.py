@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import py_compile
@@ -78,7 +79,7 @@ def invoke(*args, success=True):
     return result.output
 
 
-def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short"):
+def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short", narration=NARRATION):
     ffmpeg(tmp_path, "-f", "lavfi", "-i", "sine=f=440:d=6:r=48000", "take.wav")
     wav = tmp_path / "take.wav"
     digest = sha256(wav.read_bytes()).hexdigest()
@@ -86,14 +87,60 @@ def voiced_take(video, tmp_path, monkeypatch, *, pipeline="short"):
     (video / "video.yaml").write_text(
         f'pipeline: science-shorts.{pipeline}\nparams:\n  recording_sha256: "{digest}"\n  art_direction: ""\n'
     )
-    words = [[word, 105 + i * 301, 300 + i * 301] for i, word in enumerate(NARRATION.split())]
+    words = [[word, 105 + i * 301, 300 + i * 301] for i, word in enumerate(narration.split())]
     runtime = tmp_path / "runtime/bin/python"
     runtime.parent.mkdir(parents=True)
     runtime.write_text(
         f"""#!{sys.executable}
-import array, json, sys, wave
+import array, json, os, subprocess, sys, wave
+from pathlib import Path
+work = Path(__file__).parent
+recognizing = sys.argv[-1] == "--recognize"
+short_runner = sys.argv[-2] if recognizing else sys.argv[-1]
+def short_identity():
+    site = work / "fixture-site"
+    native_file = work / "native-identity"
+    native = json.loads(native_file.read_text()) if native_file.exists() else "fixture dyld images"
+    if site.exists():
+        # The shebang wrapper receives -I as an argument; start an isolated
+        # interpreter for the actual probe, as the production runtime does.
+        code = (
+            "import json, runpy, sys\\n"
+            "sys.path[:0] = sys.argv[3:]\\n"
+            "runtime = runpy.run_path(sys.argv[1])['runtime_digest']()\\n"
+            "if sys.argv[2] == 'inference':\\n"
+            "    import av.stream, av.subtitles.stream, numpy.fft\\n"
+            "lazy = ('av.stream', 'av.subtitles.stream', 'numpy.fft')\\n"
+            "images = [name for name in lazy if name in sys.modules]\\n"
+            "print(json.dumps([runtime, images]))\\n"
+        )
+        result = subprocess.run([
+            sys.executable, "-I", "-B", "-c", code, short_runner,
+            "inference" if recognizing else "probe", str(work / "alternate-site"), str(site)
+        ], stdout=subprocess.PIPE)
+        if result.returncode:
+            sys.exit(result.returncode)
+        runtime, images = json.loads(result.stdout)
+        return [runtime, json.dumps([native, images])]
+    contract = work / "contract"
+    return [contract.read_text() if contract.exists() else "Fixture recognizer contract", native]
+if short_runner == "short_recognizer_identity.py":
+    # A benign arbitrary setting inherited by the stage must not be inherited
+    # by either Python subprocess executing the Short recognition contract.
+    assert "FIXTURE_STAGE_SETTING" not in os.environ
+    identity = short_identity()
+    if not recognizing:
+        print(json.dumps(identity))
+        sys.exit(0)
+    if (work / "extra-native-image").exists():
+        identity[1] = "an image loaded only during inference"
+    Path("recognition-identity.json").write_text(json.dumps(identity))
+if (work / "plan-complete").exists() and not recognizing and sys.argv[-1] != 'recognize.py':
+    sys.exit("Unexpected repeat transcription")
 words = {words!r}
-if sys.argv[-1] == 'recognize.py':
+if recognizing or sys.argv[-1] == 'recognize.py':
+    with (work / "recognitions").open("a") as calls:
+        calls.write("recognize\\n")
     with wave.open(sys.stdin.buffer, 'rb') as stream:
         pcm = array.array('i', stream.readframes(stream.getframerate()))
     hz = sum(a < 0 <= b for a, b in zip(pcm, pcm[1:]))
@@ -218,6 +265,200 @@ def mock_short_raster(tmp_path, monkeypatch):
         )
         raster.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+
+def select_captions(video, style):
+    settings = video / "video.yaml"
+    config = yaml.safe_load(settings.read_text())
+    config["params"]["caption_style"] = style
+    settings.write_text(yaml.safe_dump(config))
+
+
+@pytest.mark.parametrize("style", ["unknown", "kinetic"])
+def test_caption_style_failure_preserves_preview_and_plan(scenes, style):
+    video, _, _ = scenes
+    artifacts = video / "artifacts"
+    hook = artifacts / "style/hook.svg"
+    before = hook.read_bytes()
+    if style == "kinetic":
+        # A replacement has a speech interval but no exact match for the accent.
+        path = artifacts / "plan/alignment.json"
+        evidence = json.loads(path.read_bytes())
+        evidence["heard_ms"][6][0] = "khác"
+        evidence["estimated_words"] = [7]
+        path.write_text(json.dumps(evidence))
+    select_captions(video, style)
+    error = invoke("tick", video.name, success=False)
+    assert ("Unknown caption style" if style == "unknown" else "kinetic requires verified timing") in error
+    assert hook.read_bytes() == before
+    assert not clip(video, 1).exists()
+
+
+@pytest.mark.parametrize("missing", ["Chúng", "nước"])
+def test_kinetic_needs_only_the_selected_phrase(channel, tmp_path, monkeypatch, missing):
+    if missing == "Chúng" and sys.platform != "darwin":
+        pytest.skip("Requires AppKit to draw the successful preview")
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False)
+    narration = "Vì sao ướt? Chúng đến từ hơi nước trong không khí. Nước đọng lại."
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path)
+    rows = [[w, i * 300, i * 300 + 200] for i, w in enumerate(narration.split()) if w != missing]
+    # Overlapping recognized words need not end in start order.
+    next(row for row in rows if row[0] == "hơi")[2] = 2370
+    stub_word_times(tmp_path, monkeypatch, rows)
+    select_captions(video, "kinetic")
+    style = video / "artifacts/style"
+    if missing == "nước":
+        error = invoke("tick", video.name, success=False)
+        assert "kinetic requires verified timing" in error
+        assert "hơi nước" in error
+        assert not style.exists()
+    else:
+        assert "Waiting for gate 'style'" in invoke("tick", video.name)
+        text = " ".join((style / "storyboard.md").read_text().split())
+        assert "Chúng đến từ hơi nước trong không khí." in text
+        board = (style / "mechanism.svg").read_text()
+        assert 'data-first="54" data-stop="56" data-emphasis="hơi nước"' in board
+        assert 'data-stop="72" data-emphasis="hơi nước"' in board
+        assert 'data-emphasis="không khí"' not in board
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
+@pytest.mark.parametrize(
+    ("tail", "heard_tail"),
+    [
+        ("nguội đi.", "gội đi."),
+        ("lắng xuống.", "lắng xuống."),
+        ("Nhìn phía bên ngoài,", "Nhìn phía bên ngoài,"),
+        ("Hạt nước tạo thành.", "Hạt nước tạo thành."),
+    ],
+)
+def test_kinetic_leaves_cues_without_meaning_units_quiet(channel, tmp_path, monkeypatch, tail, heard_tail):
+    runner, adapter = make_short(channel, tmp_path, monkeypatch, legacy=False)
+    narration = f"Mặt ngoài. Chúng đến từ hơi nước trong không khí. {tail}"
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    add_take(video, tmp_path)
+    heard = narration.removesuffix(tail) + heard_tail
+    rows = [[word, i * 300, i * 300 + 200] for i, word in enumerate(heard.split())]
+    stub_word_times(tmp_path, monkeypatch, rows)
+    select_captions(video, "kinetic")
+
+    result = runner.invoke(main, ["tick", video.name])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for gate 'style'" in result.output
+    artifacts = video / "artifacts"
+    alignment = json.loads((artifacts / "plan/alignment.json").read_bytes())
+    assert alignment["estimated_words"] == ([11] if tail != heard_tail else [])
+    style = artifacts / "style"
+    assert 'data-emphasis="Mặt ngoài"' in (style / "hook.svg").read_text()
+    assert 'data-emphasis="hơi nước"' in (style / "mechanism.svg").read_text()
+    assert f"Caption: {tail}" in (style / "storyboard.md").read_text()
+    assert re.findall(r'data-emphasis="([^"]*)"', (style / "payoff.svg").read_text()) == [""]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
+def test_short_storyboard_loops_approved_kinetic_plates(channel, tmp_path, monkeypatch):
+    runner, _ = make_short(channel, tmp_path, monkeypatch, legacy=False, video_format="short-storyboard")
+    adapter = SceneAdapter()
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
+    _, _, video, _ = seed_recording(channel, runner, adapter, tmp_path, monkeypatch, f"{NARRATION} [C1]")
+    voiced_take(video, tmp_path, monkeypatch, pipeline="short-storyboard")
+    select_captions(video, "kinetic")
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    approve_style(video)
+    assert "Waiting for gate 'storyboard'" in invoke("tick", video.name)
+    artifacts = video / "artifacts"
+    page = (artifacts / "collect-scenes/storyboard.html").read_text()
+    for role in ("hook", "mechanism", "payoff"):
+        sample = (artifacts / f"style/{role}.svg").read_text()
+        images = re.findall(r"<image .*?</image>", sample)
+        assert images
+        assert all(image in page for image in images)
+    for scene in json.loads((artifacts / "plan/scenes.json").read_bytes()):
+        assert adapter.draw_items[scene["id"]]["caption"] == scene["data"]["caption"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS AppKit rasterizer")
+@pytest.mark.parametrize(
+    ("payoff", "accent", "accent_frames"),
+    [
+        ("Nước tạo ra những giọt nhỏ xíu.", "giọt nhỏ", (139, 154)),
+        ("Nước ngưng tụ (condensation).", "ngưng tụ", (112, 127)),
+    ],
+)
+def test_kinetic_style_matches_encoded_final(channel, tmp_path, monkeypatch, payoff, accent, accent_frames):
+    invoke("pack", "add", "science-shorts")
+    brief = tmp_path / "brief.md"
+    brief.write_text("Why is the glass wet?")
+    invoke("new", "cold-glass", "--pipeline", "science-shorts.short", "--brief", str(brief))
+    adapter = SceneAdapter()
+    monkeypatch.setitem(AGENT_ADAPTERS, "codex", adapter)
+    narration = f"Vì sao mặt ngoài ướt? Hơi lạnh trong không khí kia. {payoff}"
+    _, _, video, _ = seed_recording(channel, CliRunner(), adapter, tmp_path, monkeypatch, f"{narration} [C1]")
+    voiced_take(video, tmp_path, monkeypatch, narration=narration)
+    if accent == "ngưng tụ":
+        install_recognition_fixture(tmp_path / "runtime/bin/fixture-site")
+    artifacts = video / "artifacts"
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    final = artifacts / "final/final.mp4"
+    assert json.loads((artifacts / "extract/speech.json").read_bytes())["key"] is not None
+
+    def sources():
+        return [
+            sha256((artifacts / path).read_bytes()).hexdigest()
+            for path in ("voice/voice.wav", "plan/captions.srt", "plan/alignment.json")
+        ] + [show_gate(channel, video.name, "g2").revision]
+
+    def audio():
+        return subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", str(final), "-map", "0:a", "-c", "copy", "-f", "adts", "-"],
+            cwd=tmp_path,
+            shell=False,
+        )
+
+    original, sound = sources(), audio()
+    state = json.loads((video / "state.json").read_bytes())
+    # Both final stages still validate the current movie. No stage needs another ASR call.
+    runtime = tmp_path / "runtime/bin"
+    (runtime / "plan-complete").touch()
+    prior_recognitions = (runtime / "recognitions").read_bytes()
+    select_captions(video, "kinetic")
+    assert "Waiting for gate 'style'" in invoke("tick", video.name)
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    assert sources() == original
+    assert audio() == sound
+    assert (runtime / "recognitions").read_bytes() == prior_recognitions
+    assert payoff in " ".join((artifacts / "style/storyboard.md").read_text().split())
+    updated = json.loads((video / "state.json").read_bytes())
+    assert updated["gates"]["g2"] == state["gates"]["g2"]
+    for stage in ("voice", "plan", "illustrate"):
+        assert updated["stages"][stage] == state["stages"][stage]
+    # Sample the actual SVG image states and compare them to decoded final caption pixels.
+    for role, phrase, onset, offset in (
+        ("hook", "mặt ngoài", 22, 37),
+        ("mechanism", "không khí", 76, 91),
+        ("payoff", accent, *accent_frames),
+    ):
+        board = (artifacts / f"style/{role}.svg").read_text()
+        images = [dict(re.findall(r'([\w-]+)="([^"]*)"', tag)) for tag in re.findall(r"<image [^>]+>", board)]
+        for n in (onset - 1, onset, onset + 7, offset):
+            (image,) = [i for i in images if int(i["data-first"]) <= n < int(i["data-stop"])]
+            assert image["data-emphasis"] == (phrase if onset <= n < offset else "")
+            png = tmp_path / f"{role}-{n}.png"
+            png.write_bytes(base64.b64decode(image["href"].split(",")[1]))
+            reference = decode(png, "-vf", "crop=880:180:40:28,scale=440:90")
+            actual = decode(
+                final, "-vf", f"select=eq(n\\,{n}),crop=880:180:100:1408,scale=440:90", "-frames:v", "1"
+            )
+            assert sum(abs(a - b) for a, b in zip(reference, actual, strict=True)) / len(reference) < 6
+            gold = sum(
+                r > 195 and g > 140 and b < 135
+                for r, g, b in zip(actual[::3], actual[1::3], actual[2::3], strict=True)
+            )
+            assert (gold > 80) == (onset <= n < offset)
 
 
 def assert_invalid_plan_blocks_style(video):
@@ -654,6 +895,162 @@ def test_repair_only_invalid_drawing_before_collecting_in_plan_order(scenes, sha
     assert sum(item["data"]["frames"] for item in items) == 180
 
 
+def install_recognition_fixture(site):
+    """Small wheel inventory with the same two lazy imports as the real recipe."""
+    dependencies = {
+        "faster-whisper": [
+            "av",
+            "ctranslate2",
+            "huggingface-hub",
+            "onnxruntime",
+            "tokenizers",
+            "tqdm; python_version >= '3.12'",
+            "unused; extra == 'test'",
+        ],
+        "ctranslate2": ["numpy"],
+        "tqdm": ["fixture-progress-io"],
+        "av": [],
+        "huggingface-hub": [],
+        "numpy": [],
+        "onnxruntime": [],
+        "tokenizers": [],
+        "fixture-progress-io": [],
+    }
+    for name, requirements in dependencies.items():
+        module = name.replace("-", "_")
+        entry = f"{module}.py" if name == "fixture-progress-io" else f"{module}/__init__.py"
+        sources = {entry: b""}
+        if name == "faster-whisper":
+            sources[entry] = b"import tqdm\n\nclass WhisperModel: pass\n"
+        elif name == "tqdm":
+            sources[entry] = b"import fixture_progress_io\n"
+        elif name == "ctranslate2":
+            sources["ctranslate2/_ext.so"] = b"original native code"
+        elif name == "av":
+            sources["av/stream.py"] = b"\n"
+            sources["av/subtitles/__init__.py"] = b"\n"
+            sources["av/subtitles/stream.py"] = b"\n"
+        elif name == "numpy":
+            sources["numpy/fft.py"] = b"\n"
+        for path, content in sources.items():
+            file = site / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(content)
+        info = site / f"{module}-1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(
+            f"Name: {name}\nVersion: 1.0\n" + "".join(f"Requires-Dist: {req}\n" for req in requirements)
+        )
+        (info / "RECORD").write_text("".join(f"{path},,\n" for path in sources))
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "script",
+        "recognizer",
+        "contract",
+        "receipt",
+        "native-replaced",
+        "native-missing",
+        "dependency-replaced",
+        "dependency-missing",
+        "dependency-other-origin",
+        "images-unavailable",
+        "images-inference-only",
+    ],
+)
+def test_final_speech_reuse_misses_when_inputs_or_receipt_change(scenes, tmp_path, monkeypatch, changed):
+    video, _, pack = scenes
+    monkeypatch.setenv("FIXTURE_STAGE_SETTING", "not part of the recognizer contract")
+    runtime = tmp_path / "runtime/bin"
+    site = runtime / "fixture-site"
+    native = site / "ctranslate2/_ext.so"
+    if changed.startswith(("native-", "dependency-")):
+        install_recognition_fixture(site)
+    approve_style(video)
+    assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+    calls = runtime / "recognitions"
+    before = calls.read_bytes()
+    if changed == "recognizer":
+        with (pack / "recognize.py").open("a") as script:
+            script.write("\n# A new recognition recipe.\n")
+    elif changed == "contract":
+        (runtime / "contract").write_text("changed fixture runtime package version")
+    elif changed == "native-replaced":
+        native.write_bytes(b"modified native code")
+    elif changed == "native-missing":
+        native.unlink()
+    elif changed == "dependency-replaced":
+        (site / "fixture_progress_io.py").write_text("# same version, different code\n")
+    elif changed == "dependency-missing":
+        (site / "tqdm/__init__.py").unlink()
+    elif changed == "dependency-other-origin":
+        # Another source location provides the same legitimate module. The
+        # installed wheel and its metadata have not changed.
+        alternate = runtime / "alternate-site"
+        alternate.mkdir()
+        shutil.copyfile(site / "fixture_progress_io.py", alternate / "fixture_progress_io.py")
+    elif changed.startswith("images-"):
+        images = "changed fixture dyld images" if changed == "images-inference-only" else None
+        (runtime / "native-identity").write_text(json.dumps(images))
+        if images is not None:
+            (runtime / "extra-native-image").touch()
+    elif changed == "receipt":
+        receipt = video / "artifacts/extract/speech.json"
+        data = json.loads(receipt.read_bytes())
+        data["rows"] = "[]"
+        receipt.write_text(json.dumps(data))
+    # Force extraction to run again without editing approved G2 or changing the movie.
+    # The script case changes only the raw script snapshot at the command boundary.
+    extractor = pack / "short_extract.py"
+    if changed == "script":
+        wrapper = pack / "read_script_variant.py"
+        wrapper.write_text(
+            "import json, os, runpy\n"
+            "from pathlib import Path\n"
+            "inputs = json.loads(os.environ['REEL_INPUTS'])\n"
+            "original = Path(inputs['script'])\n"
+            "variant = Path(os.environ['REEL_STAGING'], 'variant.md')\n"
+            "variant.write_bytes(original.read_bytes() + b'\\n')\n"
+            "inputs['script'] = str(variant)\n"
+            "os.environ['REEL_INPUTS'] = json.dumps(inputs)\n"
+            "runpy.run_path('short_extract.py', run_name='__main__')\n"
+        )
+        manifest = pack / "pack.yaml"
+        config = yaml.safe_load(manifest.read_text())
+        for stage in config["pipelines"]["short"]["stages"]:
+            if stage["id"] == "extract":
+                stage["command"][2] = wrapper.name
+                stage["uses"].append(wrapper.name)
+        manifest.write_text(yaml.safe_dump(config))
+    else:
+        with extractor.open("a") as script:
+            script.write("\n# Re-extract this final through the real speech check.\n")
+    if changed.endswith(("-missing", "-other-origin")):
+        receipt = video / "artifacts/extract/speech.json"
+        approved = receipt.read_bytes()
+        failed = invoke("tick", video.name, success=False)
+        assert "Cannot verify the local Whisper recognition contract" in failed
+        if changed == "dependency-other-origin":
+            assert "Unverified recognition module 'fixture_progress_io'" in failed
+        assert calls.read_bytes() == before
+        assert receipt.read_bytes() == approved
+    else:
+        assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+        assert calls.read_bytes().startswith(before + b"recognize\n")
+        if changed.startswith("images-"):
+            receipt = video / "artifacts/extract/speech.json"
+            assert json.loads(receipt.read_bytes())["key"] is None
+            after = calls.read_bytes()
+            with extractor.open("a") as script:
+                script.write("\n# Confirm another extraction cannot reuse ambiguous evidence.\n")
+            assert "Waiting for gate 'g3'" in invoke("tick", video.name)
+            # Assembly imports the edited verifier; both it and extraction
+            # must recognize again, not reuse the non-reusable receipt.
+            assert calls.read_bytes() == after + b"recognize\n" * 2
+
+
 def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_srt(scenes, tmp_path):
     video, adapter, _ = scenes
     approve_style(video)
@@ -678,6 +1075,8 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert json.loads(original)[0]["text"] == "Vì"
     subtitles = (evidence / "subtitles.srt").read_bytes()
     assert len(adapter.judge.calls) == 1
+    recognition_calls = tmp_path / "runtime/bin/recognitions"
+    before = recognition_calls.read_bytes()
     ffmpeg(
         tmp_path,
         "-i",
@@ -705,6 +1104,7 @@ def test_final_has_ordered_frames_and_rechecks_replaced_speech_with_unchanged_sr
     assert "extract" in failed
     assert "G2 word 1" in failed
     assert (artifacts / "plan/captions.srt").read_bytes() == subtitles
+    assert recognition_calls.read_bytes() == before + b"recognize\n"
     assert heard.read_bytes() == original
     assert len(adapter.judge.calls) == 1
 
@@ -1146,7 +1546,7 @@ def test_builtin_rejects_damaged_staged_final_before_review(scenes, options, rea
         args += options
         options = ["-t", "90.5"]
     args += ["-i", "final.mp4", "-c", "copy", *options, "damaged.mp4"]
-    with (pack / "assemble.py").open("a") as script:
+    with (pack / "short_assemble.py").open("a") as script:
         script.write(
             "\nstaging = Path(os.environ['REEL_STAGING'])\n"
             f"subprocess.run({args!r}, cwd=staging, shell=False, check=True)\n"

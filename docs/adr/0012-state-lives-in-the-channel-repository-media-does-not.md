@@ -14,10 +14,14 @@ needs a `media: true` artifact. A fresh clone, or media made again with a differ
 reruns `command` stages and never sends an agent to make media; a review stage that read
 that media is stale and reviews again.
 
-A stage that produces media declares all of its outputs as media. The harness
-promotes a stage's outputs together, so this boundary lets it restore missing media
-after a later stage has run while preserving the tracked text that stage used.
-For example, a render stage reads the script from a separate stage.
+A stage that produces media normally declares all of its outputs as media. The
+harness promotes a stage's outputs together, so this boundary lets it restore
+missing media after a later stage has run while preserving the tracked text that
+stage used. For example, a render stage reads the script from a separate stage.
+The storyboard collector can declare an ignored media preview alongside its
+tracked render list. Its gate already verifies and, when necessary, recollects
+the whole promotion even after downstream work. Neither artifact can change
+under the same approval, and the render list remains a text `foreach` source.
 
 ## Considered Options
 

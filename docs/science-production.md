@@ -74,7 +74,8 @@ finished Short once and explain the takeaway in their own words. See the
 
 If you already installed `science-shorts`, review the pack update before
 applying it. Updated prompts and rubrics can make existing G2 work stale;
-this update is not the append-only legacy migration below.
+this update is not the append-only legacy migration below. For existing Shorts,
+also [update the video's media ignore rules](#keep-short-media-out-of-git-after-a-pack-update).
 
 ### Preview Vietnamese narration and style after G2
 
@@ -185,6 +186,19 @@ params:
   art_direction: ""
 ```
 
+For `short` and `short-storyboard`, add `caption_style: kinetic` under this
+video's `params` to preview restrained, speech-timed emphasis. Omit it or set
+`caption_style: plain` for the original still captions. Changing only this
+setting keeps G2, the recording, the transcription plan and SRT. Review the
+new style before rendering. The normal checks on the finished audio still run.
+
+Open the three kinetic SVGs in a browser to watch each sample loop at its
+scene timing. The final uses the same caption images and frame intervals from
+`style/presentation.json`. A phrase may stay quiet; an accent needs measured
+speech for every word it covers. If timing is missing, inspect
+`plan/alignment.json` and the take. Reel won't estimate an accent or silently
+switch styles. Like final rendering, kinetic preview requires macOS AppKit.
+
 Run `reel tick cold-glass`, then `reel gate show cold-glass style`. Fix missing
 files or a wrong runtime before retrying: command failures use the retry budget.
 The gate shows the ordered storyboard and lists three style stills. On macOS,
@@ -267,7 +281,15 @@ review evidence. Missing, uncertain or different words block the run even when
 the subtitles are correct. Check the reported word against the recording;
 the local recognizer can reject a correct take.
 
-Each check transcribes the decoded audio once, without script or caption hints.
+Recognition runs without script or caption hints. On a Short, assembly and
+evidence extraction can reuse previously verified recognition only when the
+decoded audio, approved script and local recognizer match exactly. If the
+receipt is missing or no longer matches, Reel recognizes the audio again.
+On macOS Reel also checks the non-system native libraries reported by dyld.
+Both speech subprocesses start with the same fixed environment, without
+inherited loader overrides. If the library identity is unavailable, or the
+images observed after recognition differ from the probe's, the result is
+checked normally but cannot seed speech reuse.
 Evidence keeps the words as heard. Comparison allows only the same-tone open
 /i/ spellings in a small set of lowercase two-syllable expressions in prose
 (e.g. `kĩ thuật` and `kỹ thuật`), not a general `i`/`y` substitution. The
@@ -280,6 +302,35 @@ before G3. A blocking drawing defect goes back to the matching scene. Run
 `reel gate show cold-glass g3` to inspect the review and any unresolved defects.
 Watch and listen to `videos/cold-glass/artifacts/final/final.mp4` in full:
 the sheets are samples, not a substitute for owner review.
+
+### Keep Short media out of Git after a pack update
+
+`reel new` adds the media rules for new videos. A pack update does not change
+an existing video's `.gitignore`. Before ticking an existing `short` or
+`short-storyboard` with the updated pack, append these lines to that video's
+`.gitignore` if they are missing. Keep your existing rules.
+
+```gitignore
+/artifacts/style/presentation.json
+/artifacts/extract/speech.json
+```
+
+For `short-storyboard` only, also append `/artifacts/collect-scenes/storyboard.html`.
+The HTML can contain embedded caption images. Keep
+`artifacts/collect-scenes/render.json` tracked: it is the render list covered
+by the same storyboard approval.
+
+If Git already tracks any of these media files, ignoring them is not enough.
+For each tracked media path, run `git rm --cached --` with that path from the
+channel root. For example:
+
+```sh
+git rm --cached -- videos/cold-glass/artifacts/collect-scenes/storyboard.html
+```
+
+This removes the file from Git's index without deleting the local copy.
+Commit the updated `.gitignore` and the index removals. Do not edit
+`state.json` or remove the render list.
 
 ## Run a separate science Long
 
@@ -338,8 +389,9 @@ open videos/cold-glass/artifacts/collect-scenes/storyboard.html
 Open the local HTML file in a browser (`open` on macOS). It shows every scene
 in render order, with its ID, artwork, caption and absolute scene and caption
 ranges from the 30 fps render timeline. Inspect whether the drawings explain
-the right ideas in order. This is a still preview, not the final caption
-typesetting, sound or playback. The revision binds both the preview and the
+the right ideas in order. With `kinetic`, each Short illustration loops its
+checked captions. Other styles show stills with text alongside. There is no
+audio or continuous playback. The revision binds both the preview and the
 render list; changes to scene order, timing, captions or artwork require new
 approval before rendering.
 
