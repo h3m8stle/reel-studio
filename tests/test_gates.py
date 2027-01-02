@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -83,6 +84,103 @@ def test_tick_pauses_at_each_pipeline_gate(channel, tmp_path):
     )
     assert approved.exit_code == 0, approved.output
     assert "is complete" in runner.invoke(main, ["tick", "rain"]).output
+
+
+def test_legacy_fingerprints_and_approved_g2_survive_empty_defaults(channel, tmp_path):
+    add_pipeline_gates(channel)
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    def reel(*args):
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    # Recorded via the CLI on main at 9b6a1f72f91d67dd2a5a288a7204792c0ff8aa63.
+    revision = "91c9c2925537b81b80316d461d73ce31cf7f47475aedd790f13d0e85926d1c55"
+    reel("tick", "rain")
+    assert shown_revision(runner) == revision
+    reel("approve", "rain", "script-review", revision)
+    reel("tick", "rain")
+    state_path = channel / "videos/rain/state.json"
+    baseline = state_path.read_bytes()
+    assert {name: stage["fingerprint"] for name, stage in json.loads(baseline)["stages"].items()} == {
+        "write": "ddae80d7371a2b9d8d7efe4782c21ee2eb77f7f8e96bbb44839f719518833a23",
+        "finish": "6ccc77e68c2a27288b8f509d66d11b1f4e21026f11fcca6b42f818b3f4783411",
+    }
+
+    manifest = channel / "packs/demo/pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    for stage in config["pipelines"]["text"]["stages"]:
+        stage["param_defaults"] = {}
+    manifest.write_text(yaml.safe_dump(config))
+    status = reel("status", "rain")
+    assert "script-review (write): approved" in status
+    assert "write: complete" in status
+    assert "finish: complete" in status
+    assert "Waiting for gate 'final-review'" in reel("tick", "rain")
+    assert state_path.read_bytes() == baseline
+
+
+def test_live_downstream_default_only_stales_the_video_that_uses_it(channel, tmp_path):
+    add_pipeline_gates(channel)
+    pack = channel / "packs/demo"
+    manifest = pack / "pack.yaml"
+    config = yaml.safe_load(manifest.read_text())
+    finish = config["pipelines"]["text"]["stages"][1]
+    finish.update(params=["style"], param_defaults={"style": "plain"}, uses=["finish.sh"])
+    manifest.write_text(yaml.safe_dump(config))
+    runs = pack / "finish-runs"
+    (pack / "finish.sh").write_text(
+        'printf . >> finish-runs\nprintf "%s" "$REEL_PARAMS" > "$REEL_STAGING/final.md"\n'
+    )
+    runner = CliRunner()
+    start_video(tmp_path, runner)
+
+    def reel(*args):
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    reel("new", "explicit", "--pipeline", "demo.text", "--brief", str(tmp_path / "idea.md"))
+    rain = channel / "videos/rain"
+    explicit = channel / "videos/explicit"
+    (explicit / "video.yaml").write_text("pipeline: demo.text\nparams: {style: plain}\n")
+    final_path = "artifacts/finish/final.md"
+    for name in ("rain", "explicit"):
+        reel("tick", name)
+        gate = reel("gate", "show", name, "script-review")
+        revision = next(line.split()[1] for line in gate.splitlines() if line.startswith("Revision: "))
+        reel("approve", name, "script-review", revision)
+        assert "Waiting for gate 'final-review'" in reel("tick", name)
+        assert json.loads((channel / "videos" / name / final_path).read_bytes()) == {"style": "plain"}
+
+    explicit_final = (explicit / final_path).read_bytes()
+    explicit_state = (explicit / "state.json").read_bytes()
+    finish["param_defaults"]["style"] = "emphasis"
+    manifest.write_text(yaml.safe_dump(config))
+
+    status = reel("status", "explicit")
+    assert "script-review (write): approved" in status
+    assert "finish: complete" in status
+    assert "Waiting for gate 'final-review'" in reel("tick", "explicit")
+    assert (explicit / final_path).read_bytes() == explicit_final
+    assert (explicit / "state.json").read_bytes() == explicit_state
+    assert runs.read_text() == ".."
+
+    status = reel("status", "rain")
+    assert "script-review (write): approved" in status
+    assert "write: complete" in status
+    assert "finish: stale" in status
+    assert "Waiting for gate 'final-review'" in reel("tick", "rain")
+    assert json.loads((rain / final_path).read_bytes()) == {"style": "emphasis"}
+    assert runs.read_text() == "..."
+
+    (rain / "video.yaml").write_text("pipeline: demo.text\nparams: {style: plain}\n")
+    assert "finish: stale" in reel("status", "rain")
+    assert "Waiting for gate 'final-review'" in reel("tick", "rain")
+    assert "script-review (write): approved" in reel("status", "rain")
+    assert json.loads((rain / final_path).read_bytes()) == {"style": "plain"}
 
 
 def test_switch_requires_an_explicit_gate_after_rejecting_a_prior_approval(channel, tmp_path):

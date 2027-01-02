@@ -88,17 +88,20 @@ def test_two_caption_packs_install_and_promote_on_a_portable_executor(tmp_path, 
     reel("g1", "approve", sha256(positioning).hexdigest(), "--by", "Owner")
     voice = tmp_path / "voice.wav"
     _make_voice(voice)
+    source = CAPTIONS / "sample.json"
     for pack, final_path, export_path in (
         ("caption-portrait", "final/short.mp4", "captions/short.srt"),
         ("caption-landscape", "release/feature.mp4", "dialogue/dialogue.srt"),
     ):
         _run(sys.executable, str(CAPTIONS / "install.py"), str(channel), pack, str(voice))
         reel("check")
-        reel("new", pack, "--pipeline", f"{pack}.sample", "--brief", str(CAPTIONS / "sample.json"))
+        reel("new", pack, "--pipeline", f"{pack}.sample", "--brief", str(source))
         reel("tick", pack)
         artifacts = Path("videos", pack, "artifacts")
         movie = (artifacts / final_path).read_text()
-        visible = {tuple(cue["lines"]) for frame in movie.splitlines() if (cue := json.loads(frame))}
+        cues = [cue for frame in movie.splitlines() if (cue := json.loads(frame))]
+        assert not any(cue["emphasis"] for cue in cues)
+        visible = {tuple(cue["lines"]) for cue in cues}
         assert visible == {
             ("Bạn từng thấy giọt nước đổ", "ở mặt ngoài chưa?"),
             ("Ta đang nói về", "không khí quanh ly."),
@@ -106,6 +109,38 @@ def test_two_caption_packs_install_and_promote_on_a_portable_executor(tmp_path, 
         assert "00:00:00,000 --> 00:00:03,140" in (artifacts / export_path).read_text()
         if pack == "caption-portrait":
             _reject_stale_or_invalid_inputs(tmp_path, Path("packs", pack), artifacts)
+            preview = "preview/review/preview.mp4"
+            revision = "preview/review/revision.json"
+            kept_media = (preview, revision, final_path)
+            kept_sources = ("voice/sample-voice.wav", export_path)
+            sources = [(artifacts / path).read_bytes() for path in kept_sources]
+
+            reel("new", "also-plain", "--pipeline", f"{pack}.sample", "--brief", str(source))
+            reel("tick", "also-plain")
+            other = Path("videos/also-plain")
+            other_paths = [other / "artifacts" / path for path in (*kept_media, *kept_sources)]
+            other_paths.append(other / "state.json")
+            other_snapshot = [path.read_bytes() for path in other_paths]
+
+            settings = artifacts.parent / "video.yaml"
+            settings.write_text(f"pipeline: {pack}.sample\nparams: {{caption_style: emphasis}}\n")
+            reel("tick", pack)
+            rendered = (artifacts / final_path).read_text()
+            assert any(cue["emphasis"] for line in rendered.splitlines() if (cue := json.loads(line)))
+            assert (artifacts / preview).read_text() == rendered
+            assert [(artifacts / path).read_bytes() for path in kept_sources] == sources
+            status = runner.invoke(main, ["status", "also-plain"])
+            assert status.exit_code == 0, status.output
+            assert "preview: complete" in status.output
+            assert "final: complete" in status.output
+            assert [path.read_bytes() for path in other_paths] == other_snapshot
+
+            promoted = [(artifacts / path).read_bytes() for path in kept_media]
+            settings.write_text(f"pipeline: {pack}.sample\nparams: {{caption_style: unknown}}\n")
+            failed = runner.invoke(main, ["tick", pack])
+            assert failed.exit_code == 1, failed.output
+            assert "Unknown caption style 'unknown'" in failed.output
+            assert [(artifacts / path).read_bytes() for path in kept_media] == promoted
 
     reel("new", "legacy", "--pipeline", "demo.text", "--brief", str(CAPTIONS / "sample.json"))
     reel("tick", "legacy")
@@ -293,10 +328,43 @@ def test_two_packs_render_real_preview_and_final_from_one_caption_source(tmp_pat
         original_export = export.read_bytes()
         exports.append(original_export)
 
-        settings = copied / layout_path
-        recipe = json.loads(settings.read_bytes())
-        recipe["style"] = "emphasis"
-        settings.write_text(json.dumps(recipe))
+        if pack == "caption-portrait":
+            reel("new", "emphasized", "--pipeline", f"{pack}.sample", "--brief", str(source))
+            other = Path("videos/emphasized")
+            override = f"pipeline: {pack}.sample\nparams: {{caption_style: emphasis}}\n"
+            (other / "video.yaml").write_text(override)
+            reel("tick", "emphasized")
+
+            other_artifacts = other / "artifacts"
+            other_preview = other_artifacts / preview_path / "preview.mp4"
+            other_final = other_artifacts / final_path
+            speech = Path("voice/sample-voice.wav")
+            original_voice = sha256((artifacts / speech).read_bytes()).digest()
+            other_files = [
+                other_preview,
+                other_final,
+                other_artifacts / export_path,
+                other_artifacts / speech,
+            ]
+            other_hashes = [sha256(path.read_bytes()).digest() for path in other_files]
+            other_state = (other / "state.json").read_bytes()
+            other_frame = _frame(other_final, "11.4")
+            assert _frame(other_preview, "11.4") == other_frame
+            assert _visible_changes(other_frame, stable_frame) > 8
+            assert _audio_hash(other_preview) == _audio_hash(other_final) == original_audio
+            assert (other_artifacts / export_path).read_bytes() == original_export
+            assert other_hashes[-1] == original_voice
+
+            (artifacts.parent / "video.yaml").write_text(override)
+            pending = runner.invoke(main, ["status", pack])
+            assert pending.exit_code == 0, pending.output
+            for expected in ("voice: complete", "captions: complete", "preview: stale", "final: waiting"):
+                assert expected in pending.output
+        else:
+            settings = copied / layout_path
+            recipe = json.loads(settings.read_bytes())
+            recipe["style"] = "emphasis"
+            settings.write_text(json.dumps(recipe))
         reel("tick", pack)
         revised = json.loads((review / "revision.json").read_bytes())["caption_revision"]
         assert revised != initial_revision
@@ -315,6 +383,15 @@ def test_two_packs_render_real_preview_and_final_from_one_caption_source(tmp_pat
         assert _audio_hash(final) == original_audio
 
         if pack == "caption-portrait":
+            assert emphasized == other_frame
+            assert sha256((artifacts / speech).read_bytes()).digest() == original_voice
+            assert [sha256(path.read_bytes()).digest() for path in other_files] == other_hashes
+            assert (other / "state.json").read_bytes() == other_state
+            other_status = runner.invoke(main, ["status", "emphasized"])
+            assert other_status.exit_code == 0, other_status.output
+            assert "preview: complete" in other_status.output
+            assert "final: complete" in other_status.output
+
             brief = artifacts.parent / "brief.md"
             timing_update = json.loads(brief.read_bytes())
             timing_update["groups"][1]["targets"][0]["start_ms"] = 11500

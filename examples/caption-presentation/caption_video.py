@@ -173,8 +173,15 @@ def _preview(
 
 def _recipe(settings: Path, renderer: Path, speech: Path) -> tuple[Layout, CaptionRevisionInputs]:
     layout_bytes = settings.read_bytes()
+    layout = Layout.model_validate_json(layout_bytes)
+    params = json.loads(os.environ.get("REEL_PARAMS", "{}"))
+    if "caption_style" in params:
+        style = params["caption_style"]
+        if style not in ("plain", "emphasis"):
+            raise ReelError(f"Unknown caption style {style!r}; expected 'plain' or 'emphasis'.")
+        layout = layout.model_copy(update={"style": "stable" if style == "plain" else "emphasis"})
     renderer_recipe = bytes.fromhex(_digest(Path(__file__))) + bytes.fromhex(_digest(renderer))
-    return Layout.model_validate_json(layout_bytes), CaptionRevisionInputs(
+    return layout, CaptionRevisionInputs(
         layout=sha256(layout_bytes).hexdigest(),
         renderer=sha256(renderer_recipe).hexdigest(),
         speech=_digest(speech),

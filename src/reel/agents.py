@@ -10,9 +10,8 @@ from subprocess import DEVNULL, PIPE, STDOUT, CompletedProcess, Popen, TimeoutEx
 from typing import Protocol, TextIO
 
 from reel.channel import ReelError, StagePrerequisiteError, open_directory_nofollow
-from reel.fingerprint import VideoParam
 from reel.integrity import ArtifactCopy, FileCopy
-from reel.pipeline import BLOCKED_FILENAME, REVIEW_FILENAME, AgentStage
+from reel.pipeline import BLOCKED_FILENAME, REVIEW_FILENAME, AgentStage, VideoParam
 from reel.stage_environment import IN_STAGE_ENV
 
 BLOCKED_LIMIT = 4096

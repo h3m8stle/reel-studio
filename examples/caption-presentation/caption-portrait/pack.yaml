@@ -19,6 +19,8 @@ pipelines:
         command: [python3, -B, caption_video.py, preview, portrait.json, portrait.js, speech, review]
         uses: [caption_video.py, portrait.json, portrait.js]
         needs: [brief, speech]
+        params: [caption_style]
+        param_defaults: {caption_style: plain}
         produces:
           caption-preview: {path: review, media: true}
       - id: final
@@ -26,5 +28,7 @@ pipelines:
         command: [python3, -B, caption_video.py, final, portrait.json, portrait.js, speech, caption-preview, subtitles, short.mp4]
         uses: [caption_video.py, portrait.json, portrait.js]
         needs: [brief, speech, caption-preview, subtitles]
+        params: [caption_style]
+        param_defaults: {caption_style: plain}
         produces:
           short: {path: short.mp4, media: true}
